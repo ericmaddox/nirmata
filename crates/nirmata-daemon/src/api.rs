@@ -139,6 +139,24 @@ pub struct GlobalKillResponse {
     pub global_killed: bool,
 }
 
+/// Response returned by `POST /api/bots/{id}/reset`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotResetResponse {
+    /// Reset bot identifier.
+    pub bot_id: String,
+    /// New bot status (`idle`).
+    pub status: BotStatus,
+}
+
+/// Response returned by `POST /api/reset-all`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GlobalResetResponse {
+    /// All bot IDs reset and revived back to `idle`.
+    pub reset_bots: Vec<String>,
+    /// Confirms global kill switch is cleared (`false`).
+    pub global_killed: bool,
+}
+
 /// Verified audit tape response returned by `GET /api/bots/{id}/tape`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotTapeResponse {
@@ -219,7 +237,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/approvals/{token}/approve", post(approve_handler))
         .route("/api/approvals/{token}/deny", post(deny_handler))
         .route("/api/bots/{id}/kill", post(kill_bot_handler))
+        .route("/api/bots/{id}/reset", post(reset_bot_handler))
         .route("/api/kill-all", post(kill_all_handler))
+        .route("/api/reset-all", post(reset_all_handler))
         .route("/api/bots/{id}/tape", get(tape_handler))
         .route("/api/handoffs", post(handoff_handler))
         .route(
@@ -267,7 +287,7 @@ async fn health_handler(State(state): State<Arc<DaemonState>>) -> Result<Json<He
     Ok(Json(HealthResponse {
         status: "ok".to_string(),
         bots_loaded,
-        global_killed: state.global_kill.is_killed(),
+        global_killed: state.is_global_killed(),
         host_os: std::env::consts::OS.to_string(),
         sandbox_capability: state.sandbox.capability(),
     }))
@@ -400,6 +420,27 @@ async fn kill_all_handler(
     Ok(Json(GlobalKillResponse {
         killed_bots,
         global_killed: true,
+    }))
+}
+
+async fn reset_bot_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BotResetResponse>, DaemonError> {
+    state.reset_bot(&id)?;
+    Ok(Json(BotResetResponse {
+        bot_id: id,
+        status: BotStatus::Idle,
+    }))
+}
+
+async fn reset_all_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<GlobalResetResponse>, DaemonError> {
+    let reset_bots = state.reset_all()?;
+    Ok(Json(GlobalResetResponse {
+        reset_bots,
+        global_killed: false,
     }))
 }
 

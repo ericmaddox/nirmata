@@ -48,4 +48,8 @@ pub enum EgressError {
     /// Underlying HTTP client error.
     #[error("HTTP client error: {0}")]
     HttpClient(#[from] reqwest::Error),
+
+    /// OS keychain or secret store operation failed.
+    #[error("keychain error: {0}")]
+    Keychain(String),
 }

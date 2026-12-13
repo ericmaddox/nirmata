@@ -12,6 +12,7 @@ use reqwest::header::{HeaderName, HeaderValue};
 
 use crate::allowlist::{normalize_host, validate_host_only};
 use crate::error::EgressError;
+use crate::keychain::KeychainStore;
 
 /// Redaction placeholder used in `Debug` output so secret values are never leaked to logs.
 const REDACTED_DEBUG: &str = "[REDACTED]";
@@ -202,6 +203,26 @@ impl SecretVault {
         entries.sort_by_key(|(a, _)| *a);
         entries.into_iter().map(|(_, val)| val).collect()
     }
+
+    /// Loads a secret stored under `name` from `store` into this vault with the given
+    /// `header_name` and exact `allowed_hosts`, without exposing secret material to bots.
+    ///
+    /// Returns `Ok(true)` if the secret was found in `store` and inserted into the vault,
+    /// or `Ok(false)` if no secret was stored under `name`.
+    pub fn load_from_keychain(
+        &mut self,
+        store: &dyn KeychainStore,
+        name: &str,
+        header_name: &str,
+        allowed_hosts: Vec<String>,
+    ) -> Result<bool, EgressError> {
+        let Some(value) = store.get_secret(name)? else {
+            return Ok(false);
+        };
+        let rule = SecretRule::new(header_name, value, allowed_hosts);
+        self.insert(name, rule)?;
+        Ok(true)
+    }
 }
 
 #[cfg(test)]
@@ -332,6 +353,64 @@ mod tests {
             .insert(
                 "k4",
                 SecretRule::new("Bad Header", "val", vec!["example.com".to_string()])
+            )
+            .is_err());
+    }
+
+    #[test]
+    fn load_from_keychain_populates_vault_and_never_leaks_in_debug() {
+        use crate::keychain::InMemoryKeychain;
+
+        let keychain = InMemoryKeychain::new();
+        let secret_val = "Bearer ghp_keychain_secret_do_not_leak";
+        keychain.set_secret("github_pat", secret_val).unwrap();
+
+        let mut vault = SecretVault::new();
+
+        // Missing key returns Ok(false)
+        let loaded_missing = vault
+            .load_from_keychain(
+                &keychain,
+                "nonexistent",
+                "Authorization",
+                vec!["api.github.com".to_string()],
+            )
+            .unwrap();
+        assert!(!loaded_missing);
+        assert!(vault.is_empty());
+
+        // Present key returns Ok(true) and injects only for exact allowed host
+        let loaded = vault
+            .load_from_keychain(
+                &keychain,
+                "github_pat",
+                "Authorization",
+                vec!["API.GitHub.com".to_string()],
+            )
+            .unwrap();
+        assert!(loaded);
+        assert_eq!(vault.len(), 1);
+        assert_eq!(
+            vault.headers_for_host("api.github.com"),
+            vec![("Authorization".to_string(), secret_val.to_string())]
+        );
+        assert!(vault.headers_for_host("evil.github.com").is_empty());
+
+        // Debug on both keychain and vault must never leak secret material
+        let vault_dbg = format!("{vault:?}");
+        let kc_dbg = format!("{keychain:?}");
+        assert!(!vault_dbg.contains(secret_val));
+        assert!(!kc_dbg.contains(secret_val));
+        assert!(vault_dbg.contains("github_pat"));
+
+        // Invalid allowed_hosts (wildcard) still fails closed
+        let mut bad_vault = SecretVault::new();
+        assert!(bad_vault
+            .load_from_keychain(
+                &keychain,
+                "github_pat",
+                "Authorization",
+                vec!["*.github.com".to_string()],
             )
             .is_err());
     }

@@ -1,4 +1,5 @@
 import type { PendingApproval } from "../types";
+import { formatDisplayPath } from "../utils";
 
 interface ApprovalCardProps {
   approval: PendingApproval;
@@ -60,7 +61,9 @@ export function ApprovalCard({
           <div className="tool-section-label">RESOLVED PATHS</div>
           <ul className="resolved-paths-list mono">
             {approval.resolved_paths.map((p) => (
-              <li key={p}>{p}</li>
+              <li key={p} title={p}>
+                {formatDisplayPath(p)}
+              </li>
             ))}
           </ul>
         </div>

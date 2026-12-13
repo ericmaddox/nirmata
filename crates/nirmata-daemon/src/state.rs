@@ -2,6 +2,7 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nirmata_core::{
@@ -362,6 +363,8 @@ pub struct DaemonState {
     pub global_kill: KillHandle,
     /// Anchored receiver ensuring `global_kill.kill()` always updates the watch state.
     _global_kill_rx: watch::Receiver<bool>,
+    /// Tracks whether `reset_all` has explicitly revived the daemon after a global kill.
+    global_kill_revived: AtomicBool,
     /// Pending human approvals keyed by `token_id`.
     pub(crate) pending_approvals: RwLock<HashMap<String, PendingApprovalRecord>>,
     /// Broadcast channel streaming [`DaemonEvent`]s to WebSocket clients.
@@ -380,7 +383,7 @@ impl std::fmt::Debug for DaemonState {
         f.debug_struct("DaemonState")
             .field("bots", &bot_ids)
             .field("sandbox", &self.sandbox.name())
-            .field("global_killed", &self.global_kill.is_killed())
+            .field("global_killed", &self.is_global_killed())
             .finish()
     }
 }
@@ -409,6 +412,7 @@ impl DaemonState {
             redaction_secrets: RwLock::new(Vec::new()),
             global_kill,
             _global_kill_rx,
+            global_kill_revived: AtomicBool::new(false),
             pending_approvals: RwLock::new(HashMap::new()),
             event_tx,
             scheduler: Arc::new(Scheduler::new()),
@@ -463,7 +467,7 @@ impl DaemonState {
             .bots
             .write()
             .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
-        if self.global_kill.is_killed() {
+        if self.is_global_killed() {
             runtime.kill_handle.kill();
         }
         guard.insert(bot_id.clone(), Arc::new(Mutex::new(runtime)));
@@ -591,10 +595,17 @@ impl DaemonState {
         Ok(())
     }
 
+    /// Returns `true` if the global kill switch is currently active and has not been reset.
+    #[must_use]
+    pub fn is_global_killed(&self) -> bool {
+        self.global_kill.is_killed() && !self.global_kill_revived.load(Ordering::SeqCst)
+    }
+
     /// Triggers the global kill switch AND every loaded bot's [`KillHandle`], transitions
     /// every bot to [`BotStatus::Killed`], logs `KillSwitchTriggered` to every bot's tape,
     /// and broadcasts [`DaemonEvent::KillSwitchTriggered`].
     pub fn trigger_global_kill(&self, reason: &str) -> Result<Vec<String>, DaemonError> {
+        self.global_kill_revived.store(false, Ordering::SeqCst);
         self.global_kill.kill();
 
         let bot_entries: Vec<(String, Arc<Mutex<BotRuntime>>)> = {
@@ -647,6 +658,82 @@ impl DaemonState {
         });
 
         Ok(killed_bots)
+    }
+
+    /// Resets a bot's live session state and revives a per-bot killed bot back to [`BotStatus::Idle`].
+    ///
+    /// Clears conversation messages, tool cards, workbench state, context budget, loop breaker,
+    /// and any pending approvals belonging to `bot_id`. Replaces the bot's [`KillHandle`] with a
+    /// fresh untriggered handle, logs `TapeEventType::SessionStarted` (`{"reason": "session_reset"}`)
+    /// to its hash-chained audit tape, and broadcasts `BotStatusChanged` + `WorkbenchUpdated`.
+    pub fn reset_bot(&self, bot_id: &str) -> Result<(), DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+        let workbench_snapshot = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            let max_ctx = bot.folder.config.model.max_context_tokens;
+
+            bot.messages.clear();
+            bot.tool_cards.clear();
+            bot.workbench = WorkbenchState::new(max_ctx);
+            bot.context_budget = ContextBudget::new(max_ctx);
+            bot.loop_breaker = LoopBreaker::from_budgets(&bot.folder.config.budgets);
+            bot.kill_handle = KillHandle::new();
+            bot._kill_rx = bot.kill_handle.subscribe();
+            bot.status = BotStatus::Idle;
+
+            bot.log_tape(
+                TapeEventType::SessionStarted,
+                json!({
+                    "reason": "session_reset",
+                    "bot_id": bot_id,
+                }),
+                &secret_refs,
+            )?;
+
+            bot.workbench.clone()
+        };
+
+        // Remove any pending approvals belonging to this bot.
+        if let Ok(mut pending) = self.pending_approvals.write() {
+            pending.retain(|_, rec| rec.approval.bot_id != bot_id);
+        }
+
+        self.emit(DaemonEvent::BotStatusChanged {
+            bot_id: bot_id.to_string(),
+            status: BotStatus::Idle,
+        });
+        self.emit(DaemonEvent::WorkbenchUpdated {
+            bot_id: bot_id.to_string(),
+            workbench: workbench_snapshot,
+        });
+
+        Ok(())
+    }
+
+    /// Clears the global kill switch state (if active) and resets every loaded bot back to
+    /// [`BotStatus::Idle`], returning the sorted list of reset bot IDs.
+    pub fn reset_all(&self) -> Result<Vec<String>, DaemonError> {
+        self.global_kill_revived.store(true, Ordering::SeqCst);
+
+        let mut bot_ids: Vec<String> = {
+            let guard = self
+                .bots
+                .read()
+                .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
+            guard.keys().cloned().collect()
+        };
+        bot_ids.sort();
+
+        for bot_id in &bot_ids {
+            self.reset_bot(bot_id)?;
+        }
+
+        Ok(bot_ids)
     }
 
     /// Toggles (or explicitly sets) a skill on a bot and returns the new enabled state.
@@ -803,5 +890,156 @@ allowed_paths = ["{ws_escaped}"]
 
         let err = state.toggle_skill("bot-1", "missing", None).unwrap_err();
         assert!(matches!(err, DaemonError::SkillNotFound { .. }));
+    }
+
+    #[test]
+    fn reset_bot_clears_session_revives_kill_handle_and_logs_tape() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let b1 = create_sample_bot(tmp.path(), "bot-1", &workspace);
+
+        let state = DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::default()),
+        );
+        state.load_bot_folder(&b1, workspace).unwrap();
+
+        // Populate session state, add a pending approval, and trigger per-bot kill.
+        {
+            let bot_arc = state.get_bot("bot-1").unwrap();
+            let mut bot = bot_arc.lock().unwrap();
+            bot.messages.push(ChatMessage::user("hello"));
+            bot.tool_cards.push(ToolCard {
+                id: "card-1".to_string(),
+                tool_name: "file_read".to_string(),
+                args: json!({"path": "a.txt"}),
+                status: "completed".to_string(),
+                output: Some("ok".to_string()),
+                exit_code: Some(0),
+                changed_files: Vec::new(),
+                risk_class: RiskClass::ReadOnly,
+            });
+            bot.workbench.upsert_diff(FileDiff {
+                path: "a.txt".to_string(),
+                sha256: "deadbeef".to_string(),
+                preview: "hello".to_string(),
+            });
+            bot.workbench.terminal_lines.push("line 1".to_string());
+            bot.workbench.prompt_tokens = 100;
+            bot.context_budget.record_usage(&nirmata_model::TokenUsage {
+                prompt_tokens: 100,
+                completion_tokens: 50,
+                reasoning_tokens: 10,
+                total_tokens: 160,
+            });
+            bot.loop_breaker.record_step();
+        }
+        state.pending_approvals.write().unwrap().insert(
+            "tok-1".to_string(),
+            PendingApprovalRecord {
+                approval: PendingApproval {
+                    token_id: "tok-1".to_string(),
+                    bot_id: "bot-1".to_string(),
+                    tool_name: "shell".to_string(),
+                    argv: Some(vec!["rm".to_string(), "a.txt".to_string()]),
+                    resolved_paths: Vec::new(),
+                    raw_args: json!({}),
+                    reason: "destructive".to_string(),
+                    is_repaired: false,
+                    proposal: ToolProposal {
+                        tool_name: "shell".to_string(),
+                        argv: Some(vec!["rm".to_string(), "a.txt".to_string()]),
+                        resolved_paths: Vec::new(),
+                        raw_args: json!({}),
+                        is_repaired: false,
+                    },
+                },
+                tool_call_id: "tc-1".to_string(),
+                card_id: "card-1".to_string(),
+                remaining_tool_calls: Vec::new(),
+                collected_changed_files: Vec::new(),
+                allowed_paths_override: None,
+                tool_scope_override: None,
+            },
+        );
+        state.trigger_bot_kill("bot-1", "test kill").unwrap();
+
+        let mut rx = state.subscribe_events();
+        state.reset_bot("bot-1").unwrap();
+
+        let bot_arc = state.get_bot("bot-1").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert_eq!(bot.status, BotStatus::Idle);
+        assert!(!bot.kill_handle.is_killed());
+        assert!(bot.messages.is_empty());
+        assert!(bot.tool_cards.is_empty());
+        assert!(bot.workbench.diffs.is_empty());
+        assert!(bot.workbench.terminal_lines.is_empty());
+        assert_eq!(bot.workbench.prompt_tokens, 0);
+        assert_eq!(bot.context_budget.total_used_tokens(), 0);
+        assert_eq!(bot.loop_breaker.steps_taken(), 0);
+        assert!(state.list_pending_approvals(Some("bot-1")).is_empty());
+
+        // Verify SessionStarted with reason = "session_reset" was appended and chain is valid.
+        let last_event = bot.tape.events().last().unwrap();
+        assert_eq!(last_event.event_type, TapeEventType::SessionStarted);
+        assert_eq!(last_event.payload["reason"], "session_reset");
+        assert!(TapeLog::verify_events(bot.tape.events()).is_ok());
+
+        // Verify DaemonEvent::BotStatusChanged and DaemonEvent::WorkbenchUpdated were broadcast.
+        let mut saw_status = false;
+        let mut saw_workbench = false;
+        while let Ok(evt) = rx.try_recv() {
+            match evt {
+                DaemonEvent::BotStatusChanged { bot_id, status }
+                    if bot_id == "bot-1" && status == BotStatus::Idle =>
+                {
+                    saw_status = true;
+                }
+                DaemonEvent::WorkbenchUpdated { bot_id, workbench }
+                    if bot_id == "bot-1" && workbench.diffs.is_empty() =>
+                {
+                    saw_workbench = true;
+                }
+                _ => {}
+            }
+        }
+        assert!(saw_status);
+        assert!(saw_workbench);
+    }
+
+    #[test]
+    fn reset_all_clears_global_kill_and_revives_all_bots() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let b1 = create_sample_bot(tmp.path(), "bot-1", &workspace);
+        let b2 = create_sample_bot(tmp.path(), "bot-2", &workspace);
+
+        let state = DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::default()),
+        );
+        state.load_bot_folder(&b1, workspace.clone()).unwrap();
+        state.load_bot_folder(&b2, workspace).unwrap();
+
+        state.trigger_global_kill("emergency").unwrap();
+        assert!(state.is_global_killed());
+
+        let revived = state.reset_all().unwrap();
+        assert_eq!(revived, vec!["bot-1".to_string(), "bot-2".to_string()]);
+        assert!(!state.is_global_killed());
+
+        for id in ["bot-1", "bot-2"] {
+            let bot_arc = state.get_bot(id).unwrap();
+            let bot = bot_arc.lock().unwrap();
+            assert_eq!(bot.status, BotStatus::Idle);
+            assert!(!bot.kill_handle.is_killed());
+        }
     }
 }

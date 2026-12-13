@@ -9,7 +9,9 @@ interface TopBarProps {
   activeBot: BotSummary | null;
   tokensPerSec: number;
   killingAll: boolean;
+  revivingAll: boolean;
   onKillAll: () => void;
+  onReviveAll: () => void;
 }
 
 interface SandboxDisplay {
@@ -71,7 +73,9 @@ export function TopBar({
   activeBot,
   tokensPerSec,
   killingAll,
+  revivingAll,
   onKillAll,
+  onReviveAll,
 }: TopBarProps) {
   const [editingUrl, setEditingUrl] = useState(false);
   const [draftUrl, setDraftUrl] = useState(daemonUrl);
@@ -103,6 +107,8 @@ export function TopBar({
           {editingUrl ? (
             <form className="daemon-url-form" onSubmit={handleSaveUrl}>
               <input
+                id="daemon-url-input"
+                name="daemonUrl"
                 type="text"
                 className="daemon-url-input"
                 value={draftUrl}
@@ -134,7 +140,7 @@ export function TopBar({
               }}
               title="Click to configure daemon URL"
             >
-              <span className="mono">{daemonUrl}</span>
+              <span className="daemon-url-text mono">{daemonUrl}</span>
               <span className="conn-label">{connectionState}</span>
             </button>
           )}
@@ -142,13 +148,19 @@ export function TopBar({
       </div>
 
       <div className="topbar-center">
-        <div className="telemetry-pill" title="Active bot local model">
+        <div
+          className="telemetry-pill telemetry-pill-model"
+          title={activeBot ? `Active bot local model: ${activeBot.model}` : "Active bot local model"}
+        >
           <span className="pill-key">MODEL</span>
           <span className="pill-val mono">
             {activeBot ? activeBot.model : "no bot selected"}
           </span>
         </div>
-        <div className="telemetry-pill" title="Observed generation throughput">
+        <div
+          className="telemetry-pill telemetry-pill-speed"
+          title="Observed generation throughput"
+        >
           <span className="pill-key">SPEED</span>
           <span className="pill-val mono">
             {tokensPerSec > 0 ? `${tokensPerSec.toFixed(1)} tok/s` : "0.0 tok/s"}
@@ -164,6 +176,20 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        {isGlobalKilled && (
+          <button
+            type="button"
+            className="revive-all-btn"
+            onClick={onReviveAll}
+            disabled={revivingAll}
+            title="Clear global kill switch and revive all bots to idle (POST /api/reset-all)"
+          >
+            <span className="revive-icon" aria-hidden="true">
+              ↻
+            </span>
+            {revivingAll ? "REVIVING..." : "REVIVE ALL"}
+          </button>
+        )}
         <button
           type="button"
           className={`kill-all-btn ${isGlobalKilled ? "kill-all-active" : ""}`}

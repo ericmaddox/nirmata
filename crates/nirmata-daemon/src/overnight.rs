@@ -88,7 +88,7 @@ impl OvernightSession {
                 "overnight session requires at least one task".to_string(),
             ));
         }
-        if state.global_kill.is_killed() {
+        if state.is_global_killed() {
             return Err(DaemonError::BotKilled(
                 "global kill switch is active".to_string(),
             ));

@@ -8,9 +8,9 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nirmata_core::{HandoffRequest, HandoffStatus, TapeEventType, TapeLog};
 use nirmata_daemon::{
-    serve, BotKillResponse, BotSchedule, BotSessionResponse, BotStatus, BotTapeResponse,
-    DaemonState, GlobalKillResponse, GoldenCase, HealthResponse, MorningReport, ReplayReport,
-    ToggleSkillResponse, TurnResult,
+    serve, BotKillResponse, BotResetResponse, BotSchedule, BotSessionResponse, BotStatus,
+    BotTapeResponse, DaemonState, GlobalKillResponse, GlobalResetResponse, GoldenCase,
+    HealthResponse, MorningReport, ReplayReport, ToggleSkillResponse, TurnResult,
 };
 use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
 use nirmata_policy::{PolicyEngine, ToolProposal};
@@ -851,6 +851,201 @@ async fn http_schedules_and_replay_endpoints_work_end_to_end() {
     assert_eq!(replay.regressions[0].expected_decision, "allow");
     assert_eq!(replay.regressions[0].actual_decision, "ask");
     assert_eq!(replay.model_digest, "sha256:test-digest");
+
+    server_handle.abort();
+}
+
+/// Test 8: `POST /api/bots/{id}/reset` and `POST /api/reset-all` clear session state,
+/// revive killed bots back to `idle`, log `SessionStarted` (`session_reset`), and allow
+/// subsequent chat turns to succeed.
+#[tokio::test]
+async fn reset_bot_and_reset_all_revive_killed_populated_bots_for_new_chat_turns() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let target = ws.join("notes.txt");
+    fs::write(&target, "initial\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "reset-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "file_edit"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-1",
+            "file_edit",
+            r#"{"path":"notes.txt","old_text":"initial","new_text":"updated"}"#,
+        ),
+        ScriptedResponse::text("Updated notes.txt."),
+        ScriptedResponse::text("Fresh session reply after per-bot reset."),
+        ScriptedResponse::text("Fresh session reply after global reset-all."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Populate messages, tool_cards, and workbench diffs with a real turn.
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/reset-bot/chat"))
+        .json(&json!({ "message": "Update notes.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn1, TurnResult::Completed { .. }));
+
+    let session_before: BotSessionResponse = http
+        .get(format!("{base}/api/bots/reset-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!session_before.messages.is_empty());
+    assert!(!session_before.tool_cards.is_empty());
+    assert_eq!(session_before.workbench.diffs.len(), 1);
+
+    // 2. Trigger per-bot kill -> chat must fail closed with 409 Conflict.
+    let killed: BotKillResponse = http
+        .post(format!("{base}/api/bots/reset-bot/kill"))
+        .json(&json!({ "reason": "operator stop" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(killed.status, BotStatus::Killed);
+
+    let conflict_resp = http
+        .post(format!("{base}/api/bots/reset-bot/chat"))
+        .json(&json!({ "message": "Are you alive?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(conflict_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // 3. Reset the bot via POST /api/bots/{id}/reset -> returns idle and clears session.
+    let reset_resp: BotResetResponse = http
+        .post(format!("{base}/api/bots/reset-bot/reset"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.bot_id, "reset-bot");
+    assert_eq!(reset_resp.status, BotStatus::Idle);
+
+    let session_after: BotSessionResponse = http
+        .get(format!("{base}/api/bots/reset-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_after.status, BotStatus::Idle);
+    assert!(session_after.messages.is_empty());
+    assert!(session_after.tool_cards.is_empty());
+    assert!(session_after.workbench.diffs.is_empty());
+    assert!(session_after.pending_approvals.is_empty());
+
+    // 4. Bot can now accept a new chat turn cleanly.
+    let turn2: TurnResult = http
+        .post(format!("{base}/api/bots/reset-bot/chat"))
+        .json(&json!({ "message": "Hello again" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match turn2 {
+        TurnResult::Completed { reply, .. } => {
+            assert!(reply.contains("per-bot reset"));
+        }
+        other => panic!("expected Completed after per-bot reset, got {other:?}"),
+    }
+
+    // 5. Trigger global kill-all -> chat fails with 409, then POST /api/reset-all revives it.
+    let global_kill: GlobalKillResponse = http
+        .post(format!("{base}/api/kill-all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(global_kill.global_killed);
+
+    let global_conflict = http
+        .post(format!("{base}/api/bots/reset-bot/chat"))
+        .json(&json!({ "message": "Blocked by global kill" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(global_conflict.status(), reqwest::StatusCode::CONFLICT);
+
+    let global_reset: GlobalResetResponse = http
+        .post(format!("{base}/api/reset-all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!global_reset.global_killed);
+    assert_eq!(global_reset.reset_bots, vec!["reset-bot".to_string()]);
+
+    let turn3: TurnResult = http
+        .post(format!("{base}/api/bots/reset-bot/chat"))
+        .json(&json!({ "message": "Hello after global reset" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match turn3 {
+        TurnResult::Completed { reply, .. } => {
+            assert!(reply.contains("global reset-all"));
+        }
+        other => panic!("expected Completed after global reset-all, got {other:?}"),
+    }
+
+    // Verify audit tape contains SessionStarted(session_reset) and passes hash-chain verification.
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/reset-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+    assert!(tape.events.iter().any(|e| {
+        e.event_type == TapeEventType::SessionStarted
+            && e.payload.get("reason").and_then(|v| v.as_str()) == Some("session_reset")
+    }));
 
     server_handle.abort();
 }

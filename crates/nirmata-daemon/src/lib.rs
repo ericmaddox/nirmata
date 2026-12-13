@@ -18,9 +18,10 @@ pub use agent_loop::{
     TurnResult,
 };
 pub use api::{
-    build_router, serve, serve_with_listener, BotKillResponse, BotSessionResponse, BotSummary,
-    BotTapeResponse, ChatTurnRequest, CreateScheduleRequest, GlobalKillResponse, HealthResponse,
-    KillRequest, OvernightRunRequest, ReplayRequest, ToggleSkillRequest, ToggleSkillResponse,
+    build_router, serve, serve_with_listener, BotKillResponse, BotResetResponse,
+    BotSessionResponse, BotSummary, BotTapeResponse, ChatTurnRequest, CreateScheduleRequest,
+    GlobalKillResponse, GlobalResetResponse, HealthResponse, KillRequest, OvernightRunRequest,
+    ReplayRequest, ToggleSkillRequest, ToggleSkillResponse,
 };
 pub use error::DaemonError;
 pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};

@@ -1,5 +1,6 @@
 # Nirmata
 
+[![CI](https://github.com/ericmaddox/nirmata/actions/workflows/ci.yml/badge.svg)](https://github.com/ericmaddox/nirmata/actions/workflows/ci.yml)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows-blue)](#cross-platform-os-sandboxing)

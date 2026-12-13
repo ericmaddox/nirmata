@@ -30,6 +30,7 @@ export interface HealthResponse {
   status: string;
   bots_loaded: number;
   global_killed: boolean;
+  host_os?: string;
   sandbox_capability?: SandboxCapability | null;
 }
 
@@ -143,6 +144,76 @@ export interface BotKillResponse {
 export interface GlobalKillResponse {
   killed_bots: string[];
   global_killed: boolean;
+}
+
+export interface BotResetResponse {
+  bot_id: string;
+  status: BotStatus;
+}
+
+export interface GlobalResetResponse {
+  reset_bots: string[];
+  global_killed: boolean;
+}
+
+export type TapeEventType =
+  | "session_started"
+  | "tool_proposed"
+  | "policy_evaluated"
+  | "tool_approved"
+  | "tool_denied"
+  | "tool_executed"
+  | "tool_repaired"
+  | "handoff_dispatched"
+  | "handoff_completed"
+  | "kill_switch_triggered"
+  | "overnight_paused"
+  | "premise_check_triggered"
+  | string;
+
+export interface TapeEvent {
+  seq: number;
+  prev_hash: string;
+  event_hash: string;
+  timestamp_utc: string;
+  bot_id: string;
+  model_digest?: string | null;
+  runtime_version: string;
+  host_os: string;
+  event_type: TapeEventType;
+  payload: unknown;
+  redacted_fields: string[];
+  passport_sig?: string | null;
+}
+
+export interface BotTapeResponse {
+  bot_id: string;
+  verified_count: number;
+  chain_valid: boolean;
+  events: TapeEvent[];
+}
+
+export interface TapeRange {
+  start_seq: number;
+  end_seq: number;
+}
+
+export interface CompletedOvernightTask {
+  prompt: string;
+  reply: string;
+  steps: number;
+}
+
+export interface MorningReport {
+  bot_id: string;
+  started_at: string;
+  ended_at: string;
+  completed_tasks: CompletedOvernightTask[];
+  held_actions: PendingApproval[];
+  changed_files: ChangedFile[];
+  failures: string[];
+  tape_range: TapeRange;
+  final_status: BotStatus;
 }
 
 export type TurnResult =

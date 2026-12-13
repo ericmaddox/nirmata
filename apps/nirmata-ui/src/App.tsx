@@ -12,9 +12,12 @@ import { TopBar } from "./components/TopBar";
 import type {
   BotSessionResponse,
   BotSummary,
+  BotTapeResponse,
   ConnectionState,
   DaemonEvent,
+  HandoffRequest,
   HealthResponse,
+  MorningReport,
 } from "./types";
 
 const STORAGE_URL_KEY = "nirmata.daemonUrl";
@@ -39,16 +42,28 @@ export function App() {
   const [bots, setBots] = useState<BotSummary[]>([]);
   const [selectedBotId, setSelectedBotId] = useState<string | null>(null);
   const [sessions, setSessions] = useState<Record<string, BotSessionResponse>>({});
+  const [tapes, setTapes] = useState<Record<string, BotTapeResponse>>({});
+  const [tapeLoading, setTapeLoading] = useState(false);
+  const [tapeError, setTapeError] = useState<string | null>(null);
 
   const [sending, setSending] = useState(false);
   const [resolvingToken, setResolvingToken] = useState<string | null>(null);
   const [togglingSkillKey, setTogglingSkillKey] = useState<string | null>(null);
   const [killingBotId, setKillingBotId] = useState<string | null>(null);
+  const [resettingBotId, setResettingBotId] = useState<string | null>(null);
   const [killingAll, setKillingAll] = useState(false);
+  const [revivingAll, setRevivingAll] = useState(false);
+  const [runningOvernight, setRunningOvernight] = useState(false);
+  const [dispatchingHandoff, setDispatchingHandoff] = useState(false);
+  const [morningReport, setMorningReport] = useState<MorningReport | null>(null);
+  const [handoffResult, setHandoffResult] = useState<HandoffRequest | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
 
   const selectedBotIdRef = useRef<string | null>(selectedBotId);
   selectedBotIdRef.current = selectedBotId;
+
+  const refreshInFlightRef = useRef<Promise<void> | null>(null);
+  const hasBootstrappedRef = useRef(false);
 
   const api = useMemo(() => new DaemonApiClient(daemonUrl), [daemonUrl]);
 
@@ -66,32 +81,60 @@ export function App() {
     [api],
   );
 
+  const fetchTape = useCallback(
+    async (botId: string) => {
+      setTapeLoading(true);
+      setTapeError(null);
+      try {
+        const tape = await api.getTape(botId);
+        setTapes((prev) => ({ ...prev, [botId]: tape }));
+      } catch (err) {
+        setTapeError(
+          `Failed to verify tape for ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        setTapeLoading(false);
+      }
+    },
+    [api],
+  );
+
   const refreshAll = useCallback(async () => {
-    try {
-      const [h, botList] = await Promise.all([api.getHealth(), api.listBots()]);
-      setHealth(h);
-      setBots(botList);
-      setErrorMessage(null);
-
-      const currentSelected = selectedBotIdRef.current;
-      const nextSelected =
-        currentSelected && botList.some((b) => b.id === currentSelected)
-          ? currentSelected
-          : botList[0]?.id ?? null;
-
-      if (nextSelected !== currentSelected) {
-        setSelectedBotId(nextSelected);
-      }
-      if (nextSelected) {
-        await fetchSession(nextSelected);
-      }
-    } catch (err) {
-      setHealth(null);
-      setErrorMessage(
-        `Unable to reach daemon at ${daemonUrl}: ${err instanceof Error ? err.message : String(err)}`,
-      );
+    if (refreshInFlightRef.current) {
+      return refreshInFlightRef.current;
     }
-  }, [api, daemonUrl, fetchSession]);
+
+    const work = (async () => {
+      try {
+        const [h, botList] = await Promise.all([api.getHealth(), api.listBots()]);
+        setHealth(h);
+        setBots(botList);
+        setErrorMessage(null);
+
+        const currentSelected = selectedBotIdRef.current;
+        const nextSelected =
+          currentSelected && botList.some((b) => b.id === currentSelected)
+            ? currentSelected
+            : botList[0]?.id ?? null;
+
+        if (nextSelected !== currentSelected) {
+          setSelectedBotId(nextSelected);
+        } else if (nextSelected) {
+          await Promise.all([fetchSession(nextSelected), fetchTape(nextSelected)]);
+        }
+      } catch (err) {
+        setHealth(null);
+        setErrorMessage(
+          `Unable to reach daemon at ${daemonUrl}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        refreshInFlightRef.current = null;
+      }
+    })();
+
+    refreshInFlightRef.current = work;
+    return work;
+  }, [api, daemonUrl, fetchSession, fetchTape]);
 
   const handleDaemonEvent = useCallback(
     (event: DaemonEvent) => {
@@ -238,6 +281,7 @@ export function App() {
           break;
         }
         case "handoff_completed": {
+          setHandoffResult(event.handoff);
           void refreshAll();
           break;
         }
@@ -248,13 +292,18 @@ export function App() {
 
   // Connect WebSocket and bootstrap state whenever daemonUrl changes.
   useEffect(() => {
+    let wasDisconnected = false;
+    hasBootstrappedRef.current = true;
     void refreshAll();
 
     const ws = new DaemonWsClient(daemonUrl, {
       onEvent: handleDaemonEvent,
       onStateChange: (state) => {
         setConnectionState(state);
-        if (state === "connected") {
+        if (state === "disconnected") {
+          wasDisconnected = true;
+        } else if (state === "connected" && wasDisconnected) {
+          wasDisconnected = false;
           void refreshAll();
         }
       },
@@ -266,12 +315,13 @@ export function App() {
     };
   }, [daemonUrl, handleDaemonEvent, refreshAll]);
 
-  // Load session whenever user switches selected bot.
+  // Load session & audit tape whenever user switches selected bot.
   useEffect(() => {
     if (selectedBotId) {
       void fetchSession(selectedBotId);
+      void fetchTape(selectedBotId);
     }
-  }, [selectedBotId, fetchSession]);
+  }, [selectedBotId, fetchSession, fetchTape]);
 
   const handleChangeDaemonUrl = (rawUrl: string) => {
     const normalized = normalizeBaseUrl(rawUrl);
@@ -325,14 +375,16 @@ export function App() {
     setErrorMessage(null);
     try {
       await api.sendChat(selectedBotId, message);
-      await fetchSession(selectedBotId);
-      const updatedBots = await api.listBots();
-      setBots(updatedBots);
+      await Promise.all([
+        fetchSession(selectedBotId),
+        fetchTape(selectedBotId),
+        api.listBots().then(setBots),
+      ]);
     } catch (err) {
       setErrorMessage(
         `Chat turn failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      await fetchSession(selectedBotId);
+      await Promise.all([fetchSession(selectedBotId), fetchTape(selectedBotId)]);
     } finally {
       setSending(false);
     }
@@ -344,7 +396,7 @@ export function App() {
     try {
       await api.approveToken(tokenId);
       if (selectedBotId) {
-        await fetchSession(selectedBotId);
+        await Promise.all([fetchSession(selectedBotId), fetchTape(selectedBotId)]);
       }
       const updatedBots = await api.listBots();
       setBots(updatedBots);
@@ -363,7 +415,7 @@ export function App() {
     try {
       await api.denyToken(tokenId);
       if (selectedBotId) {
-        await fetchSession(selectedBotId);
+        await Promise.all([fetchSession(selectedBotId), fetchTape(selectedBotId)]);
       }
       const updatedBots = await api.listBots();
       setBots(updatedBots);
@@ -391,6 +443,22 @@ export function App() {
     }
   };
 
+  const handleResetBot = async (botId: string) => {
+    setResettingBotId(botId);
+    setErrorMessage(null);
+    try {
+      await api.resetBot(botId);
+      setMorningReport((prev) => (prev?.bot_id === botId ? null : prev));
+      await refreshAll();
+    } catch (err) {
+      setErrorMessage(
+        `Failed to reset bot ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setResettingBotId(null);
+    }
+  };
+
   const handleKillAll = async () => {
     setKillingAll(true);
     setErrorMessage(null);
@@ -406,8 +474,62 @@ export function App() {
     }
   };
 
+  const handleReviveAll = async () => {
+    setRevivingAll(true);
+    setErrorMessage(null);
+    try {
+      await api.resetAll();
+      setMorningReport(null);
+      await refreshAll();
+    } catch (err) {
+      setErrorMessage(
+        `Revive all failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setRevivingAll(false);
+    }
+  };
+
+  const handleRunOvernight = async (botId: string, tasks: string[]) => {
+    setRunningOvernight(true);
+    setErrorMessage(null);
+    try {
+      const report = await api.runOvernight(botId, tasks);
+      setMorningReport(report);
+      await Promise.all([
+        fetchSession(botId),
+        fetchTape(botId),
+        api.listBots().then(setBots),
+      ]);
+    } catch (err) {
+      setErrorMessage(
+        `Overnight run failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+      await Promise.all([fetchSession(botId), fetchTape(botId)]);
+    } finally {
+      setRunningOvernight(false);
+    }
+  };
+
+  const handleDispatchHandoff = async (req: HandoffRequest) => {
+    setDispatchingHandoff(true);
+    setErrorMessage(null);
+    try {
+      const completed = await api.dispatchHandoff(req);
+      setHandoffResult(completed);
+      await refreshAll();
+    } catch (err) {
+      setErrorMessage(
+        `Handoff failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setDispatchingHandoff(false);
+    }
+  };
+
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
+  const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
 
   return (
     <div className="app-shell">
@@ -419,7 +541,9 @@ export function App() {
         activeBot={activeBot}
         tokensPerSec={activeSession?.workbench.tokens_per_sec ?? 0}
         killingAll={killingAll}
+        revivingAll={revivingAll}
         onKillAll={handleKillAll}
+        onReviveAll={handleReviveAll}
       />
 
       <div className="workspace-grid">
@@ -428,24 +552,48 @@ export function App() {
           selectedBotId={selectedBotId}
           onSelectBot={setSelectedBotId}
           onKillBot={handleKillBot}
+          onReviveBot={handleResetBot}
           onToggleSkill={handleToggleSkill}
           togglingSkillKey={togglingSkillKey}
           killingBotId={killingBotId}
+          resettingBotId={resettingBotId}
         />
 
         <CenterChat
           bot={activeBot}
+          bots={bots}
           session={activeSession}
           sending={sending}
           resolvingToken={resolvingToken}
+          resettingBotId={resettingBotId}
+          runningOvernight={runningOvernight}
+          dispatchingHandoff={dispatchingHandoff}
+          morningReport={morningReport}
+          handoffResult={handoffResult}
           errorMessage={errorMessage}
           onDismissError={() => setErrorMessage(null)}
+          onDismissMorningReport={() => setMorningReport(null)}
+          onDismissHandoffResult={() => setHandoffResult(null)}
           onSendMessage={handleSendMessage}
           onApprove={handleApprove}
           onDeny={handleDeny}
+          onResetBot={handleResetBot}
+          onRunOvernight={handleRunOvernight}
+          onDispatchHandoff={handleDispatchHandoff}
         />
 
-        <RightWorkbench workbench={activeSession?.workbench ?? null} />
+        <RightWorkbench
+          botId={selectedBotId}
+          workbench={activeSession?.workbench ?? null}
+          tape={activeTape}
+          tapeLoading={tapeLoading}
+          tapeError={tapeError}
+          onRefreshTape={() => {
+            if (selectedBotId) {
+              void fetchTape(selectedBotId);
+            }
+          }}
+        />
       </div>
     </div>
   );

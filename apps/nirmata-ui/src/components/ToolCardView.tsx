@@ -1,5 +1,6 @@
 import { useState } from "react";
 import type { ToolCard } from "../types";
+import { copyToClipboard, formatDisplayPath } from "../utils";
 
 interface ToolCardViewProps {
   card: ToolCard;
@@ -35,6 +36,17 @@ export function ToolCardView({ card }: ToolCardViewProps) {
   const [expanded, setExpanded] = useState(
     card.status === "running" || card.status === "error" || card.status === "denied",
   );
+  const [copiedHash, setCopiedHash] = useState<string | null>(null);
+
+  const handleCopySha = async (sha: string) => {
+    const ok = await copyToClipboard(sha);
+    if (ok) {
+      setCopiedHash(sha);
+      window.setTimeout(() => {
+        setCopiedHash((prev) => (prev === sha ? null : prev));
+      }, 1500);
+    }
+  };
 
   const argv = extractArgv(card.args);
 
@@ -91,14 +103,29 @@ export function ToolCardView({ card }: ToolCardViewProps) {
             <div className="tool-section">
               <div className="tool-section-label">CHANGED FILES (SHA-256)</div>
               <div className="changed-files-list">
-                {card.changed_files.map((file) => (
-                  <div key={`${file.path}:${file.sha256}`} className="changed-file-row">
-                    <span className="changed-file-path mono">{file.path}</span>
-                    <span className="changed-file-hash mono" title={file.sha256}>
-                      {file.sha256.slice(0, 16)}…
-                    </span>
-                  </div>
-                ))}
+                {card.changed_files.map((file) => {
+                  const isCopied = copiedHash === file.sha256;
+                  return (
+                    <div key={`${file.path}:${file.sha256}`} className="changed-file-row">
+                      <span className="changed-file-path mono" title={file.path}>
+                        {formatDisplayPath(file.path)}
+                      </span>
+                      <div className="changed-file-hash-group">
+                        <span className="changed-file-hash mono" title={file.sha256}>
+                          {file.sha256.slice(0, 16)}…
+                        </span>
+                        <button
+                          type="button"
+                          className={`copy-hash-btn ${isCopied ? "copy-hash-copied" : ""}`}
+                          onClick={() => void handleCopySha(file.sha256)}
+                          title={`Copy full SHA-256: ${file.sha256}`}
+                        >
+                          {isCopied ? "Copied" : "Copy SHA-256"}
+                        </button>
+                      </div>
+                    </div>
+                  );
+                })}
               </div>
             </div>
           )}

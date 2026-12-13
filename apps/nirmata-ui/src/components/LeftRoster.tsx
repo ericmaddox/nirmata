@@ -5,9 +5,11 @@ interface LeftRosterProps {
   selectedBotId: string | null;
   onSelectBot: (botId: string) => void;
   onKillBot: (botId: string) => void;
+  onReviveBot: (botId: string) => void;
   onToggleSkill: (botId: string, skill: string, nextEnabled: boolean) => void;
   togglingSkillKey: string | null;
   killingBotId: string | null;
+  resettingBotId: string | null;
 }
 
 function getInitials(name: string): string {
@@ -31,9 +33,11 @@ export function LeftRoster({
   selectedBotId,
   onSelectBot,
   onKillBot,
+  onReviveBot,
   onToggleSkill,
   togglingSkillKey,
   killingBotId,
+  resettingBotId,
 }: LeftRosterProps) {
   const selectedBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const skillEntries = selectedBot
@@ -60,52 +64,61 @@ export function LeftRoster({
             return (
               <div
                 key={bot.id}
-                className={`roster-item ${isSelected ? "roster-item-selected" : ""}`}
-                onClick={() => onSelectBot(bot.id)}
-                role="button"
-                tabIndex={0}
-                onKeyDown={(e) => {
-                  if (e.key === "Enter" || e.key === " ") {
-                    e.preventDefault();
-                    onSelectBot(bot.id);
-                  }
-                }}
+                className={`bot-item roster-item ${isSelected ? "roster-item-selected" : ""}`}
               >
-                <div className="bot-avatar" aria-hidden="true">
-                  {getInitials(bot.name)}
-                </div>
-
-                <div className="bot-meta">
-                  <div className="bot-name-row">
-                    <span className="bot-name">{bot.name}</span>
-                    {bot.role === "lead" && <span className="lead-badge">LEAD</span>}
-                  </div>
-                  <div className="bot-desc" title={bot.description}>
-                    {bot.description || bot.id}
-                  </div>
-                  <div className="bot-status-row">
-                    <span className={`status-dot status-${bot.status}`} />
-                    <span className="status-text mono">
-                      {formatStatusLabel(bot.status)}
-                    </span>
-                    <span className="bot-actions-cap mono">
-                      {bot.daily_actions}/{bot.daily_action_cap}
-                    </span>
-                  </div>
-                </div>
-
                 <button
                   type="button"
-                  className="bot-kill-btn"
-                  disabled={isKilled || killingBotId === bot.id}
-                  title={isKilled ? "Bot is killed" : `Kill ${bot.name}`}
-                  onClick={(e) => {
-                    e.stopPropagation();
-                    onKillBot(bot.id);
-                  }}
+                  className="bot-select-btn"
+                  onClick={() => onSelectBot(bot.id)}
+                  aria-current={isSelected ? "true" : undefined}
                 >
-                  {killingBotId === bot.id ? "…" : "✕"}
+                  <div className="bot-avatar" aria-hidden="true">
+                    {getInitials(bot.name)}
+                  </div>
+
+                  <div className="bot-meta">
+                    <div className="bot-name-row">
+                      <span className="bot-name">{bot.name}</span>
+                      {bot.role === "lead" && <span className="lead-badge">LEAD</span>}
+                    </div>
+                    <div className="bot-desc" title={bot.description}>
+                      {bot.description || bot.id}
+                    </div>
+                    <div className="bot-status-row">
+                      <span className={`status-dot status-${bot.status}`} />
+                      <span className="status-text mono">
+                        {formatStatusLabel(bot.status)}
+                      </span>
+                      <span className="bot-actions-cap mono">
+                        {bot.daily_actions}/{bot.daily_action_cap}
+                      </span>
+                    </div>
+                  </div>
                 </button>
+
+                {isKilled ? (
+                  <button
+                    type="button"
+                    className="bot-revive-btn"
+                    disabled={resettingBotId === bot.id}
+                    title={`Revive ${bot.name} (POST /api/bots/${bot.id}/reset)`}
+                    aria-label={`Revive ${bot.name}`}
+                    onClick={() => onReviveBot(bot.id)}
+                  >
+                    {resettingBotId === bot.id ? "…" : "↻"}
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="bot-kill-btn"
+                    disabled={killingBotId === bot.id}
+                    title={`Kill ${bot.name}`}
+                    aria-label={`Kill ${bot.name}`}
+                    onClick={() => onKillBot(bot.id)}
+                  >
+                    {killingBotId === bot.id ? "…" : "✕"}
+                  </button>
+                )}
               </div>
             );
           })

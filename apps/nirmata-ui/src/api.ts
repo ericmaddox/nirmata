@@ -1,11 +1,16 @@
 import type {
   BotKillResponse,
+  BotResetResponse,
   BotSessionResponse,
   BotSummary,
+  BotTapeResponse,
   ConnectionState,
   DaemonEvent,
   GlobalKillResponse,
+  GlobalResetResponse,
+  HandoffRequest,
   HealthResponse,
+  MorningReport,
   ToggleSkillResponse,
   TurnResult,
 } from "./types";
@@ -155,6 +160,47 @@ export class DaemonApiClient {
       body: JSON.stringify(reason ? { reason } : {}),
     });
   }
+
+  resetBot(botId: string): Promise<BotResetResponse> {
+    return requestJson<BotResetResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/reset`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  resetAll(): Promise<GlobalResetResponse> {
+    return requestJson<GlobalResetResponse>(this.baseUrl, "/api/reset-all", {
+      method: "POST",
+    });
+  }
+
+  getTape(botId: string): Promise<BotTapeResponse> {
+    return requestJson<BotTapeResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/tape`,
+    );
+  }
+
+  runOvernight(botId: string, tasks: string[]): Promise<MorningReport> {
+    return requestJson<MorningReport>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/overnight`,
+      {
+        method: "POST",
+        body: JSON.stringify({ tasks }),
+      },
+    );
+  }
+
+  dispatchHandoff(req: HandoffRequest): Promise<HandoffRequest> {
+    return requestJson<HandoffRequest>(this.baseUrl, "/api/handoffs", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
 }
 
 export interface DaemonWsCallbacks {
@@ -187,12 +233,24 @@ export class DaemonWsClient {
       this.reconnectTimer = null;
     }
     if (this.socket) {
-      this.socket.onopen = null;
-      this.socket.onmessage = null;
-      this.socket.onerror = null;
-      this.socket.onclose = null;
-      this.socket.close();
+      const ws = this.socket;
       this.socket = null;
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      if (ws.readyState === WebSocket.CONNECTING) {
+        // Defer close until handshake opens to avoid browser StrictMode warning:
+        // "WebSocket is closed before the connection is established."
+        ws.onopen = () => {
+          ws.onopen = null;
+          ws.close();
+        };
+      } else {
+        ws.onopen = null;
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.close();
+        }
+      }
     }
     this.callbacks.onStateChange("disconnected");
   }

@@ -152,7 +152,7 @@ async fn run_scoped_bot_turn(
     tool_scope_override: Option<Vec<String>>,
     overnight_mode: bool,
 ) -> Result<TurnResult, DaemonError> {
-    if state.global_kill.is_killed() {
+    if state.is_global_killed() {
         return Err(DaemonError::BotKilled(
             "global kill switch is active".to_string(),
         ));
@@ -210,7 +210,7 @@ pub async fn resolve_approval(
     token_id: &str,
     approve: bool,
 ) -> Result<TurnResult, DaemonError> {
-    if state.global_kill.is_killed() {
+    if state.is_global_killed() {
         return Err(DaemonError::BotKilled(
             "global kill switch is active".to_string(),
         ));
@@ -396,7 +396,7 @@ async fn drive_agent_loop(
         }
 
         // Check kill handles before calling the model.
-        if state.global_kill.is_killed() {
+        if state.is_global_killed() {
             return Err(DaemonError::BotKilled(
                 "global kill switch is active".to_string(),
             ));
@@ -578,7 +578,7 @@ async fn process_tool_calls(
 
     let total_calls = tool_calls.len();
     for (idx, tc) in tool_calls.iter().enumerate() {
-        if state.global_kill.is_killed() {
+        if state.is_global_killed() {
             return Err(DaemonError::BotKilled(
                 "global kill switch is active".to_string(),
             ));
@@ -1406,7 +1406,7 @@ pub async fn execute_handoff(
 ) -> Result<HandoffRequest, DaemonError> {
     req.validate()?;
 
-    if state.global_kill.is_killed() {
+    if state.is_global_killed() {
         return Err(DaemonError::BotKilled(
             "global kill switch is active".to_string(),
         ));

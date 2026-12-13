@@ -1,11 +1,17 @@
 import { useState } from "react";
-import type { WorkbenchState } from "../types";
+import type { BotTapeResponse, TapeEvent, WorkbenchState } from "../types";
+import { copyToClipboard, formatDisplayPath } from "../utils";
 
 interface RightWorkbenchProps {
+  botId: string | null;
   workbench: WorkbenchState | null;
+  tape: BotTapeResponse | null;
+  tapeLoading: boolean;
+  tapeError: string | null;
+  onRefreshTape: () => void;
 }
 
-type WorkbenchTab = "diffs" | "terminal" | "browser";
+type WorkbenchTab = "diffs" | "terminal" | "browser" | "tape";
 
 function formatNumber(n: number): string {
   return n.toLocaleString();
@@ -19,8 +25,77 @@ function normalizeImageSrc(b64: string): string {
   return `data:image/png;base64,${trimmed}`;
 }
 
-export function RightWorkbench({ workbench }: RightWorkbenchProps) {
+function formatTapeTimestamp(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    return d.toLocaleTimeString([], {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+      hour12: false,
+    });
+  } catch {
+    return iso;
+  }
+}
+
+function formatJson(value: unknown): string {
+  try {
+    return JSON.stringify(value, null, 2);
+  } catch {
+    return String(value);
+  }
+}
+
+function TapeEventRow({ event }: { event: TapeEvent }) {
+  const [expanded, setExpanded] = useState(false);
+
+  return (
+    <div className="tape-event-card">
+      <button
+        type="button"
+        className="tape-event-header"
+        onClick={() => setExpanded((prev) => !prev)}
+        aria-expanded={expanded}
+      >
+        <span className="tool-chevron">{expanded ? "▾" : "▸"}</span>
+        <span className="tape-seq mono">#{event.seq}</span>
+        <span className="tape-type mono">{event.event_type}</span>
+        {event.redacted_fields.length > 0 && (
+          <span
+            className="tape-redacted-badge mono"
+            title={`Redacted fields: ${event.redacted_fields.join(", ")}`}
+          >
+            REDACTED ({event.redacted_fields.length})
+          </span>
+        )}
+        <span className="tape-time mono" title={event.timestamp_utc}>
+          {formatTapeTimestamp(event.timestamp_utc)}
+        </span>
+      </button>
+      {expanded && (
+        <div className="tape-event-body">
+          <div className="tape-hash-meta mono" title={event.event_hash}>
+            hash: {event.event_hash.slice(0, 16)}… · prev: {event.prev_hash.slice(0, 12)}…
+          </div>
+          <pre className="code-block code-output mono">{formatJson(event.payload)}</pre>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function RightWorkbench({
+  botId,
+  workbench,
+  tape,
+  tapeLoading,
+  tapeError,
+  onRefreshTape,
+}: RightWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("diffs");
+  const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   const promptTokens = workbench?.prompt_tokens ?? 0;
   const completionTokens = workbench?.completion_tokens ?? 0;
@@ -48,6 +123,18 @@ export function RightWorkbench({ workbench }: RightWorkbenchProps) {
   const diffs = workbench?.diffs ?? [];
   const terminalLines = workbench?.terminal_lines ?? [];
   const screenshot = workbench?.browser_screenshot_b64 ?? null;
+  const tapeEvents = tape?.events ?? [];
+  const reversedTapeEvents = [...tapeEvents].reverse();
+
+  const handleCopySha = async (sha: string) => {
+    const ok = await copyToClipboard(sha);
+    if (ok) {
+      setCopiedHash(sha);
+      window.setTimeout(() => {
+        setCopiedHash((prev) => (prev === sha ? null : prev));
+      }, 1500);
+    }
+  };
 
   return (
     <aside className="col-right">
@@ -118,9 +205,10 @@ export function RightWorkbench({ workbench }: RightWorkbenchProps) {
           role="tab"
           aria-selected={activeTab === "diffs"}
           className={`wb-tab ${activeTab === "diffs" ? "wb-tab-active" : ""}`}
+          title="File Diffs"
           onClick={() => setActiveTab("diffs")}
         >
-          File Diffs <span className="tab-count mono">{diffs.length}</span>
+          Diffs <span className="tab-count mono">{diffs.length}</span>
         </button>
         <button
           type="button"
@@ -140,39 +228,75 @@ export function RightWorkbench({ workbench }: RightWorkbenchProps) {
         >
           Browser {screenshot ? <span className="tab-dot" /> : null}
         </button>
+        <button
+          type="button"
+          role="tab"
+          aria-selected={activeTab === "tape"}
+          className={`wb-tab ${activeTab === "tape" ? "wb-tab-active" : ""}`}
+          title="Audit Tape"
+          onClick={() => {
+            setActiveTab("tape");
+            if (botId) {
+              onRefreshTape();
+            }
+          }}
+        >
+          Tape <span className="tab-count mono">{tapeEvents.length}</span>
+        </button>
       </div>
 
       <div className="workbench-content">
         {activeTab === "diffs" && (
-          <div className="diffs-list">
+          <div className={diffs.length === 0 ? "workbench-empty-wrap" : "diffs-list"}>
             {diffs.length === 0 ? (
-              <div className="empty-state">
-                No modified files recorded in this session yet.
+              <div className="workbench-empty-card">
+                <div className="placeholder-title">No File Diffs</div>
+                <div className="placeholder-sub">
+                  Modified files with verified SHA-256 digests will appear here live.
+                </div>
               </div>
             ) : (
-              diffs.map((diff) => (
-                <article key={diff.path} className="diff-card">
-                  <div className="diff-card-header">
-                    <span className="diff-path mono" title={diff.path}>
-                      {diff.path}
-                    </span>
-                    <span className="diff-hash mono" title={diff.sha256}>
-                      sha256:{diff.sha256.slice(0, 12)}
-                    </span>
-                  </div>
-                  <pre className="diff-preview mono">
-                    {diff.preview || "(empty file)"}
-                  </pre>
-                </article>
-              ))
+              diffs.map((diff) => {
+                const isCopied = copiedHash === diff.sha256;
+                return (
+                  <article key={diff.path} className="diff-card">
+                    <div className="diff-card-header">
+                      <span className="diff-path mono" title={diff.path}>
+                        {formatDisplayPath(diff.path)}
+                      </span>
+                      <div className="diff-hash-group">
+                        <span className="diff-hash mono" title={diff.sha256}>
+                          sha256:{diff.sha256.slice(0, 12)}
+                        </span>
+                        <button
+                          type="button"
+                          className={`copy-hash-btn ${isCopied ? "copy-hash-copied" : ""}`}
+                          onClick={() => void handleCopySha(diff.sha256)}
+                          title={`Copy full SHA-256: ${diff.sha256}`}
+                        >
+                          {isCopied ? "Copied" : "Copy SHA-256"}
+                        </button>
+                      </div>
+                    </div>
+                    <pre className="diff-preview mono">
+                      {diff.preview || "(empty file)"}
+                    </pre>
+                  </article>
+                );
+              })
             )}
           </div>
         )}
 
         {activeTab === "terminal" && (
-          <div className="terminal-view mono">
+          <div className={terminalLines.length === 0 ? "workbench-empty-wrap" : "terminal-view mono"}>
             {terminalLines.length === 0 ? (
-              <div className="empty-state">No terminal output captured yet.</div>
+              <div className="workbench-empty-card">
+                <div className="placeholder-title">No Terminal Output</div>
+                <div className="placeholder-sub">
+                  Command stdout and stderr captured from sandboxed tools will appear here.
+                </div>
+              </div>
             ) : (
               terminalLines.map((line, idx) => (
                 <div key={idx} className="terminal-line">
@@ -185,7 +309,7 @@ export function RightWorkbench({ workbench }: RightWorkbenchProps) {
         )}
 
         {activeTab === "browser" && (
-          <div className="browser-view">
+          <div className="workbench-empty-wrap">
             {screenshot ? (
               <img
                 src={normalizeImageSrc(screenshot)}
@@ -193,11 +317,60 @@ export function RightWorkbench({ workbench }: RightWorkbenchProps) {
                 className="browser-screenshot"
               />
             ) : (
-              <div className="browser-placeholder">
+              <div className="workbench-empty-card">
                 <div className="placeholder-title">No Browser Capture</div>
                 <div className="placeholder-sub">
                   Screenshots emitted by browser tools will appear here live.
                 </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {activeTab === "tape" && (
+          <div className="tape-view">
+            <div className="tape-toolbar">
+              {tape ? (
+                <span
+                  className={`tape-chain-badge mono ${
+                    tape.chain_valid ? "tape-chain-valid" : "tape-chain-tampered"
+                  }`}
+                >
+                  {tape.chain_valid ? "CHAIN VERIFIED" : "TAMPERED"} · {tape.verified_count}
+                </span>
+              ) : (
+                <span className="tape-chain-badge tape-chain-pending mono">
+                  {tapeLoading ? "VERIFYING…" : "NO TAPE LOADED"}
+                </span>
+              )}
+              <button
+                type="button"
+                className="btn-xs btn-neutral"
+                disabled={!botId || tapeLoading}
+                onClick={onRefreshTape}
+              >
+                {tapeLoading ? "Refreshing…" : "Refresh"}
+              </button>
+            </div>
+
+            {tapeError && (
+              <div className="tape-error-banner mono">{tapeError}</div>
+            )}
+
+            {reversedTapeEvents.length === 0 ? (
+              <div className="workbench-empty-wrap">
+                <div className="workbench-empty-card">
+                  <div className="placeholder-title">No Audit Tape Events</div>
+                  <div className="placeholder-sub">
+                    Hash-chained audit events for this bot will appear here as actions execute.
+                  </div>
+                </div>
+              </div>
+            ) : (
+              <div className="tape-events-list">
+                {reversedTapeEvents.map((event) => (
+                  <TapeEventRow key={`${event.seq}-${event.event_hash}`} event={event} />
+                ))}
               </div>
             )}
           </div>
