@@ -94,6 +94,7 @@ impl EmbeddedDaemon {
                         sandbox,
                         model_client,
                     ));
+                    state.set_bots_dir(bots_dir.clone());
 
                     let loaded_count = load_bots_from_dir(&bots_dir, &state);
 

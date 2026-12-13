@@ -178,15 +178,44 @@ impl Scheduler {
         Ok(guard.remove(schedule_id).is_some())
     }
 
+    /// Toggles (or explicitly sets) the `enabled` flag on a schedule, returning the updated [`BotSchedule`].
+    pub fn toggle_schedule(
+        &self,
+        id: &str,
+        enabled: Option<bool>,
+    ) -> Result<BotSchedule, DaemonError> {
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        let sched = guard
+            .get_mut(id)
+            .ok_or_else(|| DaemonError::ScheduleNotFound(id.to_string()))?;
+        sched.enabled = enabled.unwrap_or(!sched.enabled);
+        Ok(sched.clone())
+    }
+
+    /// Deletes a schedule by ID, returning [`DaemonError::ScheduleNotFound`] if it does not exist.
+    pub fn delete_schedule(&self, id: &str) -> Result<(), DaemonError> {
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        if guard.remove(id).is_none() {
+            return Err(DaemonError::ScheduleNotFound(id.to_string()));
+        }
+        Ok(())
+    }
+
     /// Human operator reset: clears `auto_paused` and resets `consecutive_failures` to `0`.
     pub fn reset_auto_pause(&self, schedule_id: &str) -> Result<BotSchedule, DaemonError> {
         let mut guard = self
             .schedules
             .write()
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
-        let sched = guard.get_mut(schedule_id).ok_or_else(|| {
-            DaemonError::InvalidRequest(format!("schedule '{schedule_id}' not found"))
-        })?;
+        let sched = guard
+            .get_mut(schedule_id)
+            .ok_or_else(|| DaemonError::ScheduleNotFound(schedule_id.to_string()))?;
         sched.auto_paused = false;
         sched.consecutive_failures = 0;
         Ok(sched.clone())

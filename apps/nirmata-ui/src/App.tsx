@@ -10,11 +10,15 @@ import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
 import { TopBar } from "./components/TopBar";
 import type {
+  BotSchedule,
   BotSessionResponse,
   BotSummary,
   BotTapeResponse,
   ConnectionState,
+  CreateBotRequest,
+  CreateScheduleRequest,
   DaemonEvent,
+  DeleteScheduleResponse,
   HandoffRequest,
   HealthResponse,
   MorningReport,
@@ -58,6 +62,11 @@ export function App() {
   const [morningReport, setMorningReport] = useState<MorningReport | null>(null);
   const [handoffResult, setHandoffResult] = useState<HandoffRequest | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
+  const [composerDraft, setComposerDraft] = useState<{
+    text: string;
+    seq: number;
+  } | null>(null);
 
   const selectedBotIdRef = useRef<string | null>(selectedBotId);
   selectedBotIdRef.current = selectedBotId;
@@ -285,9 +294,20 @@ export function App() {
           void refreshAll();
           break;
         }
+        case "bots_updated": {
+          void api
+            .listBots()
+            .then((botList) => {
+              setBots(botList);
+            })
+            .catch(() => {
+              // Ignore transient list errors; reconnect/refresh handles recovery.
+            });
+          break;
+        }
       }
     },
-    [refreshAll],
+    [api, refreshAll],
   );
 
   // Connect WebSocket and bootstrap state whenever daemonUrl changes.
@@ -527,6 +547,53 @@ export function App() {
     }
   };
 
+  const handleCreateBot = async (req: CreateBotRequest): Promise<BotSummary> => {
+    const created = await api.createBot(req);
+    const updatedBots = await api.listBots();
+    setBots(updatedBots);
+    setSelectedBotId(created.id);
+    setCreateDrawerOpen(false);
+    return created;
+  };
+
+  const handleDraftWithLoom = () => {
+    setCreateDrawerOpen(false);
+    if (bots.some((b) => b.id === "loom")) {
+      setSelectedBotId("loom");
+    }
+    setComposerDraft((prev) => ({
+      text: "Help me design a new Nirmata agent. Ask me about its goal, then propose a minimal bot.toml (id, role, permission profile, enabled tools, named-host network allowlist) and SOUL.md instructions.",
+      seq: (prev?.seq ?? 0) + 1,
+    }));
+  };
+
+  const handleListSchedules = useCallback(
+    (botId: string): Promise<BotSchedule[]> => api.listSchedules(botId),
+    [api],
+  );
+
+  const handleCreateSchedule = useCallback(
+    (req: CreateScheduleRequest): Promise<BotSchedule> =>
+      api.createSchedule(req),
+    [api],
+  );
+
+  const handleToggleSchedule = useCallback(
+    (id: string, enabled?: boolean): Promise<BotSchedule> =>
+      api.toggleSchedule(id, enabled),
+    [api],
+  );
+
+  const handleResetSchedule = useCallback(
+    (id: string): Promise<BotSchedule> => api.resetSchedule(id),
+    [api],
+  );
+
+  const handleDeleteSchedule = useCallback(
+    (id: string): Promise<DeleteScheduleResponse> => api.deleteSchedule(id),
+    [api],
+  );
+
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
   const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
@@ -550,7 +617,9 @@ export function App() {
         <LeftRoster
           bots={bots}
           selectedBotId={selectedBotId}
+          createDrawerOpen={createDrawerOpen}
           onSelectBot={setSelectedBotId}
+          onToggleCreateDrawer={() => setCreateDrawerOpen((prev) => !prev)}
           onKillBot={handleKillBot}
           onReviveBot={handleResetBot}
           onToggleSkill={handleToggleSkill}
@@ -563,6 +632,8 @@ export function App() {
           bot={activeBot}
           bots={bots}
           session={activeSession}
+          createDrawerOpen={createDrawerOpen}
+          composerDraft={composerDraft}
           sending={sending}
           resolvingToken={resolvingToken}
           resettingBotId={resettingBotId}
@@ -571,6 +642,14 @@ export function App() {
           morningReport={morningReport}
           handoffResult={handoffResult}
           errorMessage={errorMessage}
+          onCloseCreateDrawer={() => setCreateDrawerOpen(false)}
+          onCreateBot={handleCreateBot}
+          onDraftWithLoom={handleDraftWithLoom}
+          onListSchedules={handleListSchedules}
+          onCreateSchedule={handleCreateSchedule}
+          onToggleSchedule={handleToggleSchedule}
+          onResetSchedule={handleResetSchedule}
+          onDeleteSchedule={handleDeleteSchedule}
           onDismissError={() => setErrorMessage(null)}
           onDismissMorningReport={() => setMorningReport(null)}
           onDismissHandoffResult={() => setHandoffResult(null)}

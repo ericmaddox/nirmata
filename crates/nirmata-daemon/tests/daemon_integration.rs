@@ -9,8 +9,9 @@ use async_trait::async_trait;
 use nirmata_core::{HandoffRequest, HandoffStatus, TapeEventType, TapeLog};
 use nirmata_daemon::{
     serve, BotKillResponse, BotResetResponse, BotSchedule, BotSessionResponse, BotStatus,
-    BotTapeResponse, DaemonState, GlobalKillResponse, GlobalResetResponse, GoldenCase,
-    HealthResponse, MorningReport, ReplayReport, ToggleSkillResponse, TurnResult,
+    BotSummary, BotTapeResponse, DaemonEvent, DaemonState, DeleteScheduleResponse,
+    GlobalKillResponse, GlobalResetResponse, GoldenCase, HealthResponse, MorningReport,
+    ReplayReport, ToggleSkillResponse, TurnResult,
 };
 use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
 use nirmata_policy::{PolicyEngine, ToolProposal};
@@ -1319,6 +1320,334 @@ async fn worker_bot_is_denied_handoff_tool_enforcing_one_hop_ceiling() {
         .await
         .unwrap();
     assert!(session2.messages.is_empty());
+
+    server_handle.abort();
+}
+
+/// Test: `POST /api/bots` fails closed on wildcard `*` allowlist, Lead+`shell`, invalid IDs,
+/// and duplicates (writing zero folders to disk on rejection); succeeds on valid config,
+/// scaffolds `bot.toml`/`SOUL.md`/`skills/`, emits `BotsUpdated`, hot-loads into `GET /api/bots`,
+/// and accepts chat immediately.
+#[tokio::test]
+async fn create_bot_endpoint_enforces_fail_closed_validation_and_hot_loads_valid_bot() {
+    let tmp = TempDir::new().unwrap();
+    let bots_dir = tmp.path().join("bots");
+    fs::create_dir_all(&bots_dir).unwrap();
+
+    let mock_client = Arc::new(MockModelClient::new([ScriptedResponse::text(
+        "Hello from newly hot-loaded bot!",
+    )]));
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.set_bots_dir(bots_dir.clone());
+
+    let mut event_rx = state.subscribe_events();
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Reject wildcard `*` in network_allowlist — must return 400 and create no folder on disk.
+    let resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "wild-bot",
+            "name": "Wild Bot",
+            "role": "worker",
+            "description": "Should be rejected",
+            "model": "qwen3-coder:30b",
+            "profile": "read_only",
+            "tools_enabled": ["file_read", "web_fetch"],
+            "network_allowlist": ["*"],
+            "soul_markdown": "# Wild Bot\nTest"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!bots_dir.join("wild-bot").exists());
+
+    // 2. Reject Lead + `shell` — must return 400 and create no folder on disk.
+    let resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "bad-lead",
+            "name": "Bad Lead",
+            "role": "lead",
+            "description": "Should be rejected",
+            "model": "qwen3-coder:30b",
+            "profile": "lead_coordinator",
+            "tools_enabled": ["file_read", "shell"],
+            "network_allowlist": [],
+            "soul_markdown": "# Bad Lead\nTest"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+    assert!(!bots_dir.join("bad-lead").exists());
+
+    // 3. Reject path traversal ID — must return 400.
+    let resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "../escape",
+            "name": "Escape Bot",
+            "role": "worker",
+            "description": "Should be rejected",
+            "model": "qwen3-coder:30b",
+            "profile": "read_only",
+            "tools_enabled": ["file_read"],
+            "network_allowlist": [],
+            "soul_markdown": "# Escape\nTest"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 4. Valid bot creation — must return 201 Created, write files, hot-load, emit BotsUpdated.
+    let resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "analyst-1",
+            "name": "Analyst One",
+            "role": "worker",
+            "description": "Read-only analyst bot",
+            "model": "qwen3-coder:30b",
+            "windows_override": "qwen2.5-coder:3b",
+            "profile": "read_only",
+            "tools_enabled": ["file_read", "search_files", "web_fetch"],
+            "network_allowlist": ["docs.rs"],
+            "soul_markdown": "# Analyst One\nBe concise and accurate.",
+            "initial_skill_name": "triage",
+            "initial_skill_markdown": "# Triage Skill\nVerify all facts.",
+            "max_steps_per_run": 20,
+            "daily_action_cap": 100
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::CREATED);
+    let created: BotSummary = resp.json().await.unwrap();
+    assert_eq!(created.id, "analyst-1");
+    assert_eq!(created.name, "Analyst One");
+    assert_eq!(created.daily_action_cap, 100);
+    assert_eq!(created.skills.get("triage"), Some(&true));
+
+    // Verify on-disk scaffolded files.
+    let bot_dir = bots_dir.join("analyst-1");
+    assert!(bot_dir.join("bot.toml").is_file());
+    assert!(bot_dir.join("SOUL.md").is_file());
+    assert!(bot_dir.join("skills").join("triage.md").is_file());
+    assert!(bot_dir.join("workspace").join("README.md").is_file());
+    assert!(bot_dir.join("memory").is_dir());
+
+    // Verify BotsUpdated event was emitted.
+    let evt = event_rx.try_recv().expect("expected BotsUpdated event");
+    assert!(matches!(evt, DaemonEvent::BotsUpdated));
+
+    // Verify duplicate creation is rejected with 409 Conflict.
+    let dup_resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "analyst-1",
+            "name": "Duplicate",
+            "role": "worker",
+            "description": "Dup",
+            "model": "qwen3-coder:30b",
+            "profile": "read_only",
+            "tools_enabled": ["file_read"],
+            "network_allowlist": [],
+            "soul_markdown": "# Dup"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(dup_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    // Verify hot-loaded bot appears in GET /api/bots.
+    let bots: Vec<BotSummary> = http
+        .get(format!("{base}/api/bots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(bots.iter().any(|b| b.id == "analyst-1"));
+
+    // Verify hot-loaded bot accepts chat immediately.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/analyst-1/chat"))
+        .json(&json!({ "message": "Say hello!" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match turn {
+        TurnResult::Completed { reply, .. } => {
+            assert!(reply.contains("Hello from newly hot-loaded bot!"));
+        }
+        other => panic!("expected TurnResult::Completed, got {other:?}"),
+    }
+
+    server_handle.abort();
+}
+
+/// Test: Schedule management lifecycle end-to-end:
+/// `POST /api/schedules` -> `GET /api/schedules?bot_id=` -> `POST /toggle` -> `POST /reset` -> `DELETE`.
+#[tokio::test]
+async fn schedule_management_lifecycle_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let ws1 = tmp.path().join("ws1");
+    let ws2 = tmp.path().join("ws2");
+    fs::create_dir_all(&ws1).unwrap();
+    fs::create_dir_all(&ws2).unwrap();
+
+    let bot1_dir = create_bot_dir(tmp.path(), "bot-a", "worker", "read_only", &ws1, &["file_read"], &[]);
+    let bot2_dir = create_bot_dir(tmp.path(), "bot-b", "worker", "read_only", &ws2, &["file_read"], &[]);
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        Arc::new(MockModelClient::default()),
+    ));
+    state.load_bot_folder(&bot1_dir, ws1).unwrap();
+    state.load_bot_folder(&bot2_dir, ws2).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Create two schedules for different bots.
+    let sched_a: BotSchedule = http
+        .post(format!("{base}/api/schedules"))
+        .json(&json!({
+            "id": "sched-a",
+            "bot_id": "bot-a",
+            "interval_secs": 300,
+            "cron_expr": "*/5 * * * *",
+            "prompt": "Check status A",
+            "enabled": true,
+            "max_consecutive_failures": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(sched_a.id, "sched-a");
+    assert!(sched_a.enabled);
+
+    let _sched_b: BotSchedule = http
+        .post(format!("{base}/api/schedules"))
+        .json(&json!({
+            "id": "sched-b",
+            "bot_id": "bot-b",
+            "interval_secs": 600,
+            "prompt": "Check status B",
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // GET /api/schedules?bot_id=bot-a filters cleanly.
+    let filtered: Vec<BotSchedule> = http
+        .get(format!("{base}/api/schedules?bot_id=bot-a"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(filtered.len(), 1);
+    assert_eq!(filtered[0].id, "sched-a");
+
+    // POST /api/schedules/sched-a/toggle with explicit false.
+    let toggled_off: BotSchedule = http
+        .post(format!("{base}/api/schedules/sched-a/toggle"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!toggled_off.enabled);
+
+    // POST /api/schedules/sched-a/toggle with empty body flips back to true.
+    let toggled_on: BotSchedule = http
+        .post(format!("{base}/api/schedules/sched-a/toggle"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(toggled_on.enabled);
+
+    // Simulate auto-paused state, then verify POST /api/schedules/sched-a/reset clears it.
+    state
+        .scheduler
+        .add_schedule(BotSchedule {
+            auto_paused: true,
+            consecutive_failures: 2,
+            ..toggled_on
+        })
+        .unwrap();
+    let reset: BotSchedule = http
+        .post(format!("{base}/api/schedules/sched-a/reset"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!reset.auto_paused);
+    assert_eq!(reset.consecutive_failures, 0);
+
+    // DELETE /api/schedules/sched-a removes it and returns { "deleted": "sched-a" }.
+    let deleted: DeleteScheduleResponse = http
+        .delete(format!("{base}/api/schedules/sched-a"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted, "sched-a");
+
+    // Deleting again returns 404 Not Found.
+    let missing_resp = http
+        .delete(format!("{base}/api/schedules/sched-a"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(missing_resp.status(), reqwest::StatusCode::NOT_FOUND);
+
+    // Only sched-b remains.
+    let remaining: Vec<BotSchedule> = http
+        .get(format!("{base}/api/schedules"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(remaining.len(), 1);
+    assert_eq!(remaining[0].id, "sched-b");
 
     server_handle.abort();
 }

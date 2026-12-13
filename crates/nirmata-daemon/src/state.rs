@@ -216,6 +216,8 @@ pub enum DaemonEvent {
         /// Completed handoff request containing its populated [`nirmata_core::HandoffResult`].
         handoff: HandoffRequest,
     },
+    /// The daemon's bot roster changed (e.g., a new bot was created and hot-loaded).
+    BotsUpdated,
 }
 
 /// Per-bot mutable runtime state managed by [`DaemonState`].
@@ -372,6 +374,8 @@ pub struct DaemonState {
     pub event_tx: broadcast::Sender<DaemonEvent>,
     /// Per-bot recurring schedule manager with consecutive-failure auto-pause.
     pub scheduler: Arc<Scheduler>,
+    /// Optional root directory where bot folders are stored and newly created bots are scaffolded.
+    pub bots_dir: RwLock<Option<PathBuf>>,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -417,7 +421,21 @@ impl DaemonState {
             pending_approvals: RwLock::new(HashMap::new()),
             event_tx,
             scheduler: Arc::new(Scheduler::new()),
+            bots_dir: RwLock::new(None),
         }
+    }
+
+    /// Configures the root directory used when scaffolding and hot-loading new bots via `POST /api/bots`.
+    pub fn set_bots_dir(&self, dir: PathBuf) {
+        if let Ok(mut guard) = self.bots_dir.write() {
+            *guard = Some(dir);
+        }
+    }
+
+    /// Returns the configured bots directory, if set.
+    #[must_use]
+    pub fn bots_dir(&self) -> Option<PathBuf> {
+        self.bots_dir.read().ok().and_then(|g| g.clone())
     }
 
     /// Attaches an [`EgressClient`] and optional loopback proxy port to the daemon state.

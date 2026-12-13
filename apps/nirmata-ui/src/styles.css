@@ -550,6 +550,12 @@ button:disabled {
   flex-shrink: 0;
 }
 
+.section-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .section-label {
   font-size: 11.5px;
   font-weight: 500;
@@ -561,6 +567,36 @@ button:disabled {
   font-size: 11px;
   color: var(--text-muted);
   font-family: var(--font-mono);
+}
+
+.section-action-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  height: 22px;
+  padding: 0 7px;
+  background: transparent;
+  color: var(--text-secondary);
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.section-action-btn:hover:not(:disabled) {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-hairline);
+}
+
+.section-action-btn-active {
+  background: var(--bg-selected);
+  color: var(--text-primary);
+  border-color: var(--border-default);
 }
 
 .sidebar-divider {
@@ -1005,6 +1041,200 @@ button:disabled {
 .inline-drawer-footer {
   display: flex;
   justify-content: flex-end;
+}
+
+.inline-drawer-footer-actions {
+  gap: 8px;
+}
+
+.inline-drawer-scrollable {
+  max-height: 62vh;
+  overflow-y: auto;
+}
+
+.drawer-title-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.drawer-grid-2 {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+
+.drawer-shortcut-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+}
+
+.drawer-shortcut-text {
+  font-size: 12px;
+  color: var(--text-secondary);
+}
+
+.drawer-error-banner {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  background: rgba(248, 113, 113, 0.08);
+  border: 1px solid rgba(248, 113, 113, 0.24);
+  border-radius: var(--radius-sm);
+  color: var(--semantic-red);
+  font-size: 11.5px;
+  line-height: 1.45;
+  word-break: break-word;
+}
+
+.drawer-error-banner svg {
+  flex-shrink: 0;
+  margin-top: 2px;
+}
+
+.drawer-field-helper {
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.tool-checkbox-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(132px, 1fr));
+  gap: 6px;
+}
+
+.tool-checkbox-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  padding: 6px 8px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.tool-checkbox-item:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.tool-checkbox-checked {
+  border-color: var(--border-focus);
+  color: var(--text-primary);
+  background: var(--bg-elevated);
+}
+
+.tool-checkbox-item input[type="checkbox"] {
+  margin: 0;
+  accent-color: var(--accent-primary-bg);
+  cursor: pointer;
+}
+
+/* Schedules Drawer */
+
+.schedules-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.schedules-empty {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 2px;
+  font-size: 12px;
+  color: var(--text-muted);
+}
+
+.schedule-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 10px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+}
+
+.schedule-row-disabled {
+  opacity: 0.65;
+}
+
+.schedule-row-main {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+}
+
+.schedule-prompt {
+  font-size: 12.5px;
+  color: var(--text-primary);
+  line-height: 1.4;
+  word-break: break-word;
+}
+
+.schedule-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.schedule-autopause {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--semantic-amber);
+  font-weight: 500;
+}
+
+.schedule-row-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.schedule-action-reset {
+  color: var(--semantic-amber);
+}
+
+.schedule-action-reset:hover:not(:disabled) {
+  background: rgba(245, 158, 11, 0.12);
+  color: var(--semantic-amber);
+}
+
+.schedule-action-delete:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.12);
+  color: var(--semantic-red);
+}
+
+.schedules-add-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border-hairline);
 }
 
 /* Inline Alerts */

@@ -1,10 +1,12 @@
-import { Loader2, OctagonX, RotateCcw } from "lucide-react";
+import { Loader2, OctagonX, Plus, RotateCcw } from "lucide-react";
 import type { BotSummary } from "../types";
 
 interface LeftRosterProps {
   bots: BotSummary[];
   selectedBotId: string | null;
+  createDrawerOpen: boolean;
   onSelectBot: (botId: string) => void;
+  onToggleCreateDrawer: () => void;
   onKillBot: (botId: string) => void;
   onReviveBot: (botId: string) => void;
   onToggleSkill: (botId: string, skill: string, nextEnabled: boolean) => void;
@@ -32,7 +34,9 @@ function formatStatusLabel(status: BotSummary["status"]): string {
 export function LeftRoster({
   bots,
   selectedBotId,
+  createDrawerOpen,
   onSelectBot,
+  onToggleCreateDrawer,
   onKillBot,
   onReviveBot,
   onToggleSkill,
@@ -49,8 +53,21 @@ export function LeftRoster({
     <aside className="col-left">
       <div className="sidebar-section roster-section">
         <div className="section-header">
-          <span className="section-label">Agents</span>
-          <span className="section-count tabular">{bots.length}</span>
+          <div className="section-header-title">
+            <span className="section-label">Agents</span>
+            <span className="section-count tabular">{bots.length}</span>
+          </div>
+          <button
+            type="button"
+            className={`section-action-btn ${
+              createDrawerOpen ? "section-action-btn-active" : ""
+            }`}
+            onClick={onToggleCreateDrawer}
+            title="Create new agent (POST /api/bots)"
+          >
+            <Plus size={12} strokeWidth={1.6} aria-hidden="true" />
+            <span>New</span>
+          </button>
         </div>
 
         <div className="roster-list">

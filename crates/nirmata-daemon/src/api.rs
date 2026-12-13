@@ -1,17 +1,26 @@
 //! HTTP/JSON and WebSocket API for the headless Nirmata daemon.
 
 use std::collections::HashMap;
+use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
+use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use nirmata_core::{BotRole, HandoffRequest, PermissionProfile, TapeEvent, TapeLog};
+use nirmata_core::bot::{
+    DEFAULT_DAILY_ACTION_CAP, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_CONTEXT_TOKENS,
+    DEFAULT_MAX_REFILLS, DEFAULT_MAX_STEPS_PER_RUN,
+};
+use nirmata_core::{
+    BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, ModelConfig, PermissionProfile,
+    PermissionsConfig, TapeEvent, TapeLog, ToolsConfig,
+};
 use nirmata_model::ChatMessage;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
@@ -23,8 +32,11 @@ use crate::agent_loop::{execute_handoff, resolve_approval, run_bot_turn, TurnRes
 use crate::error::DaemonError;
 use crate::overnight::{MorningReport, OvernightSession};
 use crate::replay::{GoldenCase, GoldenTapeSuite, ReplayReport};
-use crate::scheduler::{BotSchedule, DEFAULT_MAX_CONSECUTIVE_FAILURES};
-use crate::state::{BotStatus, DaemonState, PendingApproval, ToolCard, WorkbenchState};
+use crate::scheduler::{BotSchedule, DEFAULT_MAX_CONSECUTIVE_FAILURES as DEFAULT_SCHED_MAX_FAILURES};
+use crate::state::{BotStatus, DaemonEvent, DaemonState, PendingApproval, ToolCard, WorkbenchState};
+
+/// Default local OpenAI-compatible model endpoint used when scaffolding new bots via `POST /api/bots`.
+const DEFAULT_BOT_MODEL_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
 
 /// Health check response returned by `GET /api/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -64,6 +76,70 @@ pub struct BotSummary {
     pub daily_actions: u32,
     /// Configured daily action cap.
     pub daily_action_cap: u32,
+}
+
+/// Request body for `POST /api/bots` to scaffold, validate, and hot-load a new bot.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CreateBotRequest {
+    /// Unique bot identifier matching `^[a-z0-9][a-z0-9_-]{0,47}$`.
+    pub id: String,
+    /// Human-readable display name.
+    pub name: String,
+    /// Bot role (`worker` or `lead`).
+    pub role: BotRole,
+    /// Short description of the bot's purpose.
+    #[serde(default)]
+    pub description: String,
+    /// Primary model identifier.
+    pub model: String,
+    /// Optional Windows model override.
+    #[serde(default)]
+    pub windows_override: Option<String>,
+    /// Permission profile (`read_only`, `workspace_writer`, `lead_coordinator`, `power_user`).
+    pub profile: PermissionProfile,
+    /// Explicit allowlist of enabled tool names.
+    #[serde(default)]
+    pub tools_enabled: Vec<String>,
+    /// Named host allowlist (optional `:port`). Wildcards (`*`) and schemes are forbidden.
+    #[serde(default)]
+    pub network_allowlist: Vec<String>,
+    /// Markdown contents of `SOUL.md`.
+    pub soul_markdown: String,
+    /// Optional initial skill filename stem (written to `skills/<name>.md`).
+    #[serde(default)]
+    pub initial_skill_name: Option<String>,
+    /// Optional Markdown contents for the initial skill file.
+    #[serde(default)]
+    pub initial_skill_markdown: Option<String>,
+    /// Optional override for `budgets.max_steps_per_run`.
+    #[serde(default)]
+    pub max_steps_per_run: Option<u32>,
+    /// Optional override for `budgets.daily_action_cap`.
+    #[serde(default)]
+    pub daily_action_cap: Option<u32>,
+}
+
+/// Optional query parameters for `GET /api/schedules`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListSchedulesQuery {
+    /// Optional bot identifier filter (`?bot_id=<id>`).
+    #[serde(default)]
+    pub bot_id: Option<String>,
+}
+
+/// Optional JSON body for `POST /api/schedules/{id}/toggle`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ToggleScheduleRequest {
+    /// Explicit target state; if omitted, flips the current `enabled` flag.
+    #[serde(default)]
+    pub enabled: Option<bool>,
+}
+
+/// Response returned by `DELETE /api/schedules/{id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteScheduleResponse {
+    /// Identifier of the deleted schedule.
+    pub deleted: String,
 }
 
 /// Optional JSON body for `POST /api/bots/{id}/skills/{skill}/toggle`.
@@ -209,7 +285,7 @@ fn default_true() -> bool {
 }
 
 fn default_max_failures() -> u32 {
-    DEFAULT_MAX_CONSECUTIVE_FAILURES
+    DEFAULT_SCHED_MAX_FAILURES
 }
 
 /// Request body for `POST /api/replay`.
@@ -226,7 +302,7 @@ pub struct ReplayRequest {
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
-        .route("/api/bots", get(list_bots_handler))
+        .route("/api/bots", get(list_bots_handler).post(create_bot_handler))
         .route(
             "/api/bots/{id}/skills/{skill}/toggle",
             post(toggle_skill_handler),
@@ -246,6 +322,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/schedules",
             get(list_schedules_handler).post(create_schedule_handler),
         )
+        .route("/api/schedules/{id}", delete(delete_schedule_handler))
+        .route("/api/schedules/{id}/toggle", post(toggle_schedule_handler))
+        .route("/api/schedules/{id}/reset", post(reset_schedule_handler))
         .route("/api/replay", post(replay_handler))
         .route("/api/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
@@ -324,6 +403,205 @@ async fn list_bots_handler(
     }
     summaries.sort_by(|a, b| a.id.cmp(&b.id));
     Ok(Json(summaries))
+}
+
+fn validate_bot_id(id: &str) -> Result<(), DaemonError> {
+    if id.is_empty() || id.len() > 48 {
+        return Err(DaemonError::InvalidRequest(
+            "bot id must be 1..=48 characters matching ^[a-z0-9][a-z0-9_-]{0,47}$".to_string(),
+        ));
+    }
+    let mut chars = id.chars();
+    let first = chars.next().unwrap_or_default();
+    if !matches!(first, 'a'..='z' | '0'..='9')
+        || !chars.all(|c| matches!(c, 'a'..='z' | '0'..='9' | '_' | '-'))
+    {
+        return Err(DaemonError::InvalidRequest(format!(
+            "bot id '{id}' must match ^[a-z0-9][a-z0-9_-]{{0,47}}$"
+        )));
+    }
+    Ok(())
+}
+
+fn validate_skill_name(name: &str) -> Result<(), DaemonError> {
+    if name.is_empty() || name.len() > 64 {
+        return Err(DaemonError::InvalidRequest(
+            "initial_skill_name must be 1..=64 ASCII alphanumeric/'-'/'_' characters".to_string(),
+        ));
+    }
+    let mut chars = name.chars();
+    let first = chars.next().unwrap_or_default();
+    if !first.is_ascii_alphanumeric()
+        || !chars.all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return Err(DaemonError::InvalidRequest(format!(
+            "initial_skill_name '{name}' contains invalid characters"
+        )));
+    }
+    Ok(())
+}
+
+async fn create_bot_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<CreateBotRequest>,
+) -> Result<(StatusCode, Json<BotSummary>), DaemonError> {
+    let bots_dir = state.bots_dir().ok_or_else(|| {
+        DaemonError::InvalidRequest(
+            "daemon bots_dir is not configured; cannot create new bots".to_string(),
+        )
+    })?;
+
+    validate_bot_id(&req.id)?;
+
+    if req.soul_markdown.trim().is_empty() {
+        return Err(DaemonError::InvalidRequest(
+            "soul_markdown must not be empty".to_string(),
+        ));
+    }
+
+    let skill_entry = match (
+        req.initial_skill_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty()),
+        req.initial_skill_markdown
+            .as_deref()
+            .filter(|s| !s.trim().is_empty()),
+    ) {
+        (Some(name), Some(markdown)) => {
+            validate_skill_name(name)?;
+            Some((name.to_string(), markdown.to_string()))
+        }
+        (Some(name), None) => {
+            validate_skill_name(name)?;
+            return Err(DaemonError::InvalidRequest(
+                "initial_skill_markdown must not be empty when initial_skill_name is provided"
+                    .to_string(),
+            ));
+        }
+        (None, Some(_)) => {
+            return Err(DaemonError::InvalidRequest(
+                "initial_skill_name must be provided when initial_skill_markdown is set"
+                    .to_string(),
+            ));
+        }
+        (None, None) => None,
+    };
+
+    // Fail-closed duplicate check against live registry and disk.
+    {
+        let guard = state
+            .bots
+            .read()
+            .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
+        if guard.contains_key(&req.id) {
+            return Err(DaemonError::Conflict(format!(
+                "bot '{}' already exists",
+                req.id
+            )));
+        }
+    }
+
+    let bot_dir = bots_dir.join(&req.id);
+    if bot_dir.exists() {
+        return Err(DaemonError::Conflict(format!(
+            "bot folder '{}' already exists on disk",
+            req.id
+        )));
+    }
+
+    // Build and validate BotConfig BEFORE writing anything to disk (fail-closed).
+    let config = BotConfig {
+        bot: BotMetadata {
+            id: req.id.clone(),
+            name: req.name.trim().to_string(),
+            role: req.role,
+            description: req.description.trim().to_string(),
+        },
+        model: ModelConfig {
+            provider: "ollama".to_string(),
+            endpoint: DEFAULT_BOT_MODEL_ENDPOINT.to_string(),
+            model: req.model.trim().to_string(),
+            windows_override: req
+                .windows_override
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
+            pinned_digest: None,
+            max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
+        },
+        tools: ToolsConfig {
+            enabled: req
+                .tools_enabled
+                .into_iter()
+                .map(|t| t.trim().to_string())
+                .filter(|t| !t.is_empty())
+                .collect(),
+        },
+        permissions: PermissionsConfig {
+            profile: req.profile,
+            allowed_paths: vec![PathBuf::from("workspace")],
+            network_allowlist: req.network_allowlist,
+        },
+        budgets: BudgetsConfig {
+            max_steps_per_run: req.max_steps_per_run.unwrap_or(DEFAULT_MAX_STEPS_PER_RUN),
+            max_refills: DEFAULT_MAX_REFILLS,
+            daily_action_cap: req.daily_action_cap.unwrap_or(DEFAULT_DAILY_ACTION_CAP),
+            max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
+        },
+    };
+    config.validate()?;
+
+    let bot_toml = toml::to_string_pretty(&config)
+        .map_err(|e| DaemonError::Internal(format!("failed to serialize bot.toml: {e}")))?;
+
+    // All validation passed; scaffold bot directory on disk.
+    fs::create_dir_all(bot_dir.join("skills"))?;
+    fs::create_dir_all(bot_dir.join("workspace"))?;
+    fs::create_dir_all(bot_dir.join("memory"))?;
+
+    fs::write(bot_dir.join("bot.toml"), bot_toml)?;
+    fs::write(bot_dir.join("SOUL.md"), &req.soul_markdown)?;
+    if let Some((skill_name, skill_markdown)) = skill_entry {
+        fs::write(
+            bot_dir.join("skills").join(format!("{skill_name}.md")),
+            skill_markdown,
+        )?;
+    }
+    let workspace_readme = format!(
+        "# {} Workspace\n\nThis directory is the authorized working area for the `{}` bot.\n",
+        config.bot.name, config.bot.id
+    );
+    fs::write(bot_dir.join("workspace").join("README.md"), workspace_readme)?;
+
+    let workspace_dir = bot_dir.join("workspace");
+    let workspace_root = fs::canonicalize(&workspace_dir).unwrap_or(workspace_dir);
+
+    if let Err(err) = state.load_bot_folder(&bot_dir, workspace_root) {
+        let _ = fs::remove_dir_all(&bot_dir);
+        return Err(err);
+    }
+
+    let bot_arc = state.get_bot(&req.id)?;
+    let summary = {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        BotSummary {
+            id: bot.folder.config.bot.id.clone(),
+            name: bot.folder.config.bot.name.clone(),
+            role: bot.folder.config.bot.role,
+            description: bot.folder.config.bot.description.clone(),
+            status: bot.status,
+            model: bot.folder.config.effective_model().to_string(),
+            profile: bot.folder.config.permissions.profile,
+            skills: bot.skill_toggles.clone(),
+            daily_actions: bot.daily_actions,
+            daily_action_cap: bot.folder.config.budgets.daily_action_cap,
+        }
+    };
+
+    state.emit(DaemonEvent::BotsUpdated);
+    Ok((StatusCode::CREATED, Json(summary)))
 }
 
 async fn toggle_skill_handler(
@@ -496,9 +774,44 @@ async fn overnight_handler(
 
 async fn list_schedules_handler(
     State(state): State<Arc<DaemonState>>,
+    Query(query): Query<ListSchedulesQuery>,
 ) -> Result<Json<Vec<BotSchedule>>, DaemonError> {
-    let schedules = state.scheduler.list_schedules()?;
+    let mut schedules = state.scheduler.list_schedules()?;
+    if let Some(bot_id) = query
+        .bot_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        schedules.retain(|s| s.bot_id == bot_id);
+    }
     Ok(Json(schedules))
+}
+
+async fn toggle_schedule_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<Json<BotSchedule>, DaemonError> {
+    let req: ToggleScheduleRequest = parse_optional_json(&body)?;
+    let updated = state.scheduler.toggle_schedule(&id, req.enabled)?;
+    Ok(Json(updated))
+}
+
+async fn reset_schedule_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BotSchedule>, DaemonError> {
+    let updated = state.scheduler.reset_auto_pause(&id)?;
+    Ok(Json(updated))
+}
+
+async fn delete_schedule_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<DeleteScheduleResponse>, DaemonError> {
+    state.scheduler.delete_schedule(&id)?;
+    Ok(Json(DeleteScheduleResponse { deleted: id }))
 }
 
 async fn create_schedule_handler(

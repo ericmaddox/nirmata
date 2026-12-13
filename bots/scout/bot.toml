@@ -1,0 +1,33 @@
+[bot]
+id = "scout"
+name = "Scout"
+role = "worker"
+description = "Research and verification specialist with named-host web fetch and workspace report writing."
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen3-coder:30b"
+windows_override = "qwen2.5-coder:3b"
+max_context_tokens = 131072
+
+[tools]
+enabled = [
+    "file_read",
+    "file_write",
+    "file_edit",
+    "search_files",
+    "web_fetch",
+    "tool_search",
+]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["workspace"]
+network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org"]
+
+[budgets]
+max_steps_per_run = 25
+max_refills = 2
+daily_action_cap = 150
+max_consecutive_failures = 3

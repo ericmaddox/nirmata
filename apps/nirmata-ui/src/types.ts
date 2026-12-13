@@ -47,6 +47,50 @@ export interface BotSummary {
   daily_action_cap: number;
 }
 
+export interface CreateBotRequest {
+  id: string;
+  name: string;
+  role: BotRole;
+  description?: string;
+  model: string;
+  windows_override?: string | null;
+  profile: PermissionProfile;
+  tools_enabled?: string[];
+  network_allowlist?: string[];
+  soul_markdown: string;
+  initial_skill_name?: string | null;
+  initial_skill_markdown?: string | null;
+  max_steps_per_run?: number | null;
+  daily_action_cap?: number | null;
+}
+
+export interface BotSchedule {
+  id: string;
+  bot_id: string;
+  interval_secs: number;
+  cron_expr?: string | null;
+  prompt: string;
+  enabled: boolean;
+  consecutive_failures: number;
+  max_consecutive_failures: number;
+  auto_paused: boolean;
+  last_run_utc?: string | null;
+}
+
+export interface CreateScheduleRequest {
+  id?: string | null;
+  bot_id: string;
+  interval_secs: number;
+  cron_expr?: string | null;
+  prompt: string;
+  enabled?: boolean;
+  max_consecutive_failures?: number;
+}
+
+export interface DeleteScheduleResponse {
+  deleted: string;
+}
+
 export interface ToggleSkillResponse {
   bot_id: string;
   skill: string;
@@ -301,6 +345,9 @@ export type DaemonEvent =
   | {
       type: "handoff_completed";
       handoff: HandoffRequest;
+    }
+  | {
+      type: "bots_updated";
     };
 
 export type ConnectionState = "connected" | "connecting" | "disconnected";

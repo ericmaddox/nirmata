@@ -1,11 +1,15 @@
 import type {
   BotKillResponse,
   BotResetResponse,
+  BotSchedule,
   BotSessionResponse,
   BotSummary,
   BotTapeResponse,
   ConnectionState,
+  CreateBotRequest,
+  CreateScheduleRequest,
   DaemonEvent,
+  DeleteScheduleResponse,
   GlobalKillResponse,
   GlobalResetResponse,
   HandoffRequest,
@@ -87,6 +91,13 @@ export class DaemonApiClient {
 
   listBots(): Promise<BotSummary[]> {
     return requestJson<BotSummary[]>(this.baseUrl, "/api/bots");
+  }
+
+  createBot(req: CreateBotRequest): Promise<BotSummary> {
+    return requestJson<BotSummary>(this.baseUrl, "/api/bots", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
   }
 
   getSession(botId: string): Promise<BotSessionResponse> {
@@ -200,6 +211,53 @@ export class DaemonApiClient {
       method: "POST",
       body: JSON.stringify(req),
     });
+  }
+
+  listSchedules(botId?: string): Promise<BotSchedule[]> {
+    const query =
+      botId && botId.trim()
+        ? `?bot_id=${encodeURIComponent(botId.trim())}`
+        : "";
+    return requestJson<BotSchedule[]>(this.baseUrl, `/api/schedules${query}`);
+  }
+
+  createSchedule(req: CreateScheduleRequest): Promise<BotSchedule> {
+    return requestJson<BotSchedule>(this.baseUrl, "/api/schedules", {
+      method: "POST",
+      body: JSON.stringify(req),
+    });
+  }
+
+  toggleSchedule(id: string, enabled?: boolean): Promise<BotSchedule> {
+    const body = enabled === undefined ? {} : { enabled };
+    return requestJson<BotSchedule>(
+      this.baseUrl,
+      `/api/schedules/${encodeURIComponent(id)}/toggle`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  resetSchedule(id: string): Promise<BotSchedule> {
+    return requestJson<BotSchedule>(
+      this.baseUrl,
+      `/api/schedules/${encodeURIComponent(id)}/reset`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  deleteSchedule(id: string): Promise<DeleteScheduleResponse> {
+    return requestJson<DeleteScheduleResponse>(
+      this.baseUrl,
+      `/api/schedules/${encodeURIComponent(id)}`,
+      {
+        method: "DELETE",
+      },
+    );
   }
 }
 

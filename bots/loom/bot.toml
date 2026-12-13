@@ -1,0 +1,32 @@
+[bot]
+id = "loom"
+name = "Loom"
+role = "worker"
+description = "Agent and skill architect that weaves least-privilege Nirmata bot blueprints inside its workspace."
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen3-coder:30b"
+windows_override = "qwen2.5-coder:3b"
+max_context_tokens = 131072
+
+[tools]
+enabled = [
+    "file_read",
+    "file_write",
+    "file_edit",
+    "search_files",
+    "tool_search",
+]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["workspace"]
+network_allowlist = []
+
+[budgets]
+max_steps_per_run = 30
+max_refills = 2
+daily_action_cap = 150
+max_consecutive_failures = 3

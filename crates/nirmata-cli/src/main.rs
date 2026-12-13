@@ -335,6 +335,7 @@ async fn run_daemon(bots_dir: &Path, bind: &str, endpoint: &str) -> Result<()> {
         sandbox,
         model_client,
     ));
+    state.set_bots_dir(bots_dir.to_path_buf());
 
     let loaded_bots = load_bots_from_dir(bots_dir, &state)?;
     let (addr, server_handle) = serve(Arc::clone(&state), bind)
@@ -840,7 +841,7 @@ mod tests {
     }
 
     #[test]
-    fn starter_bots_forge_and_coordinator_load_cleanly() {
+    fn starter_bots_all_four_load_cleanly() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -870,7 +871,11 @@ mod tests {
             .skills
             .iter()
             .any(|s| s.name == "rust-engineering" && s.enabled));
-        assert!(bots_dir.join("forge").join("workspace").join("README.md").is_file());
+        assert!(bots_dir
+            .join("forge")
+            .join("workspace")
+            .join("README.md")
+            .is_file());
 
         let coordinator = BotFolder::load(bots_dir.join("coordinator"))
             .expect("starter bot bots/coordinator must load cleanly");
@@ -888,6 +893,70 @@ mod tests {
             .skills
             .iter()
             .any(|s| s.name == "coordination" && s.enabled));
+
+        let scout = BotFolder::load(bots_dir.join("scout"))
+            .expect("starter bot bots/scout must load cleanly");
+        assert_eq!(scout.config.bot.id, "scout");
+        assert_eq!(scout.config.bot.name, "Scout");
+        assert_eq!(scout.config.bot.role, BotRole::Worker);
+        assert_eq!(
+            scout.config.permissions.profile,
+            PermissionProfile::WorkspaceWriter
+        );
+        assert_eq!(
+            scout.config.tools.enabled,
+            vec![
+                "file_read",
+                "file_write",
+                "file_edit",
+                "search_files",
+                "web_fetch",
+                "tool_search",
+            ]
+        );
+        assert_eq!(
+            scout.config.permissions.network_allowlist,
+            vec!["docs.rs", "crates.io", "doc.rust-lang.org"]
+        );
+        assert!(scout
+            .skills
+            .iter()
+            .any(|s| s.name == "research-verification" && s.enabled));
+        assert!(bots_dir
+            .join("scout")
+            .join("workspace")
+            .join("README.md")
+            .is_file());
+
+        let loom = BotFolder::load(bots_dir.join("loom"))
+            .expect("starter bot bots/loom must load cleanly");
+        assert_eq!(loom.config.bot.id, "loom");
+        assert_eq!(loom.config.bot.name, "Loom");
+        assert_eq!(loom.config.bot.role, BotRole::Worker);
+        assert_eq!(
+            loom.config.permissions.profile,
+            PermissionProfile::WorkspaceWriter
+        );
+        assert_eq!(
+            loom.config.tools.enabled,
+            vec![
+                "file_read",
+                "file_write",
+                "file_edit",
+                "search_files",
+                "tool_search",
+            ]
+        );
+        assert!(loom.config.permissions.network_allowlist.is_empty());
+        assert!(loom
+            .skills
+            .iter()
+            .any(|s| s.name == "bot-design" && s.enabled));
+        assert!(bots_dir
+            .join("loom")
+            .join("workspace")
+            .join("README.md")
+            .is_file());
     }
 
     #[test]

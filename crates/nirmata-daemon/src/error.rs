@@ -26,6 +26,14 @@ pub enum DaemonError {
     #[error("approval token not found: {0}")]
     ApprovalNotFound(String),
 
+    /// Requested schedule ID does not exist in the scheduler.
+    #[error("schedule not found: {0}")]
+    ScheduleNotFound(String),
+
+    /// Resource conflict (e.g., duplicate bot ID).
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// Bot or global kill switch has been triggered; execution is refused.
     #[error("execution refused because kill switch is active: {0}")]
     BotKilled(String),
@@ -70,13 +78,16 @@ pub enum DaemonError {
 impl IntoResponse for DaemonError {
     fn into_response(self) -> Response {
         let status = match &self {
-            Self::BotNotFound(_) | Self::SkillNotFound { .. } | Self::ApprovalNotFound(_) => {
-                StatusCode::NOT_FOUND
-            }
+            Self::BotNotFound(_)
+            | Self::SkillNotFound { .. }
+            | Self::ApprovalNotFound(_)
+            | Self::ScheduleNotFound(_) => StatusCode::NOT_FOUND,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
-            Self::BotKilled(_) => StatusCode::CONFLICT,
+            Self::BotKilled(_) | Self::Conflict(_) => StatusCode::CONFLICT,
             Self::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
-            Self::Core(nirmata_core::CoreError::Validation(_)) => StatusCode::BAD_REQUEST,
+            Self::Core(
+                nirmata_core::CoreError::Validation(_) | nirmata_core::CoreError::InvalidConfig(_),
+            ) => StatusCode::BAD_REQUEST,
             Self::Core(nirmata_core::CoreError::NotFound(_)) => StatusCode::NOT_FOUND,
             Self::Policy(_) => StatusCode::FORBIDDEN,
             Self::Model(_) | Self::Tool(_) | Self::Core(_) | Self::Io(_) | Self::SerdeJson(_) | Self::Internal(_) => {

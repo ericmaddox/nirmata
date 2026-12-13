@@ -3,6 +3,7 @@ import {
   AlertTriangle,
   ArrowUp,
   ArrowUpRight,
+  CalendarClock,
   Check,
   Copy,
   Layers,
@@ -13,19 +14,27 @@ import {
   X,
 } from "lucide-react";
 import type {
+  BotSchedule,
   BotSessionResponse,
   BotSummary,
+  CreateBotRequest,
+  CreateScheduleRequest,
+  DeleteScheduleResponse,
   HandoffRequest,
   MorningReport,
 } from "../types";
 import { copyToClipboard, formatDisplayPath, generateUuid } from "../utils";
 import { ApprovalCard } from "./ApprovalCard";
+import { CreateAgentDrawer } from "./CreateAgentDrawer";
+import { SchedulesDrawer } from "./SchedulesDrawer";
 import { ToolCardView } from "./ToolCardView";
 
 interface CenterChatProps {
   bot: BotSummary | null;
   bots: BotSummary[];
   session: BotSessionResponse | null;
+  createDrawerOpen: boolean;
+  composerDraft: { text: string; seq: number } | null;
   sending: boolean;
   resolvingToken: string | null;
   resettingBotId: string | null;
@@ -34,6 +43,14 @@ interface CenterChatProps {
   morningReport: MorningReport | null;
   handoffResult: HandoffRequest | null;
   errorMessage: string | null;
+  onCloseCreateDrawer: () => void;
+  onCreateBot: (req: CreateBotRequest) => Promise<BotSummary>;
+  onDraftWithLoom: () => void;
+  onListSchedules: (botId: string) => Promise<BotSchedule[]>;
+  onCreateSchedule: (req: CreateScheduleRequest) => Promise<BotSchedule>;
+  onToggleSchedule: (id: string, enabled?: boolean) => Promise<BotSchedule>;
+  onResetSchedule: (id: string) => Promise<BotSchedule>;
+  onDeleteSchedule: (id: string) => Promise<DeleteScheduleResponse>;
   onDismissError: () => void;
   onDismissMorningReport: () => void;
   onDismissHandoffResult: () => void;
@@ -212,6 +229,8 @@ export function CenterChat({
   bot,
   bots,
   session,
+  createDrawerOpen,
+  composerDraft,
   sending,
   resolvingToken,
   resettingBotId,
@@ -220,6 +239,14 @@ export function CenterChat({
   morningReport,
   handoffResult,
   errorMessage,
+  onCloseCreateDrawer,
+  onCreateBot,
+  onDraftWithLoom,
+  onListSchedules,
+  onCreateSchedule,
+  onToggleSchedule,
+  onResetSchedule,
+  onDeleteSchedule,
   onDismissError,
   onDismissMorningReport,
   onDismissHandoffResult,
@@ -232,7 +259,7 @@ export function CenterChat({
 }: CenterChatProps) {
   const [input, setInput] = useState("");
   const [activeDrawer, setActiveDrawer] = useState<
-    "none" | "overnight" | "handoff"
+    "none" | "overnight" | "handoff" | "schedules"
   >("none");
   const [overnightTasksText, setOvernightTasksText] = useState("");
   const [handoffTarget, setHandoffTarget] = useState("");
@@ -242,6 +269,7 @@ export function CenterChat({
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   const scrollRef = useRef<HTMLDivElement | null>(null);
+  const composerRef = useRef<HTMLTextAreaElement | null>(null);
 
   const messages = session?.messages ?? [];
   const toolCards = session?.tool_cards ?? [];
@@ -265,6 +293,19 @@ export function CenterChat({
   useEffect(() => {
     setActiveDrawer("none");
   }, [bot?.id]);
+
+  useEffect(() => {
+    if (createDrawerOpen) {
+      setActiveDrawer("none");
+    }
+  }, [createDrawerOpen]);
+
+  useEffect(() => {
+    if (composerDraft) {
+      setInput(composerDraft.text);
+      composerRef.current?.focus();
+    }
+  }, [composerDraft]);
 
   useEffect(() => {
     if (
@@ -392,11 +433,12 @@ export function CenterChat({
                     dispatchingHandoff ||
                     delegateCandidates.length === 0
                   }
-                  onClick={() =>
+                  onClick={() => {
+                    if (createDrawerOpen) onCloseCreateDrawer();
                     setActiveDrawer((prev) =>
                       prev === "handoff" ? "none" : "handoff",
-                    )
-                  }
+                    );
+                  }}
                   title="Dispatch 1-hop scoped handoff to a worker agent (POST /api/handoffs)"
                 >
                   <ArrowUpRight size={13} strokeWidth={1.6} aria-hidden="true" />
@@ -406,14 +448,31 @@ export function CenterChat({
               <button
                 type="button"
                 className={`header-ghost-btn ${
+                  activeDrawer === "schedules" ? "header-ghost-active" : ""
+                }`}
+                onClick={() => {
+                  if (createDrawerOpen) onCloseCreateDrawer();
+                  setActiveDrawer((prev) =>
+                    prev === "schedules" ? "none" : "schedules",
+                  );
+                }}
+                title="Manage recurring schedules for this agent (GET/POST /api/schedules)"
+              >
+                <CalendarClock size={13} strokeWidth={1.6} aria-hidden="true" />
+                <span>Schedules</span>
+              </button>
+              <button
+                type="button"
+                className={`header-ghost-btn ${
                   activeDrawer === "overnight" ? "header-ghost-active" : ""
                 }`}
                 disabled={isKilled || runningOvernight}
-                onClick={() =>
+                onClick={() => {
+                  if (createDrawerOpen) onCloseCreateDrawer();
                   setActiveDrawer((prev) =>
                     prev === "overnight" ? "none" : "overnight",
-                  )
-                }
+                  );
+                }}
                 title="Run autonomous overnight batch (POST /api/bots/{id}/overnight)"
               >
                 <Moon size={13} strokeWidth={1.6} aria-hidden="true" />
@@ -445,6 +504,28 @@ export function CenterChat({
           </div>
         )}
       </div>
+
+      {createDrawerOpen && (
+        <CreateAgentDrawer
+          hasLoom={bots.some((b) => b.id === "loom")}
+          onCreateBot={onCreateBot}
+          onDraftWithLoom={onDraftWithLoom}
+          onClose={onCloseCreateDrawer}
+        />
+      )}
+
+      {bot && activeDrawer === "schedules" && (
+        <SchedulesDrawer
+          botId={bot.id}
+          botName={bot.name}
+          onListSchedules={onListSchedules}
+          onCreateSchedule={onCreateSchedule}
+          onToggleSchedule={onToggleSchedule}
+          onResetSchedule={onResetSchedule}
+          onDeleteSchedule={onDeleteSchedule}
+          onClose={() => setActiveDrawer("none")}
+        />
+      )}
 
       {bot && activeDrawer === "overnight" && (
         <form
@@ -998,6 +1079,7 @@ export function CenterChat({
       <div className="composer-dock">
         <form className="composer-card" onSubmit={handleSubmit}>
           <textarea
+            ref={composerRef}
             id="chat-composer"
             name="message"
             className="composer-input"
