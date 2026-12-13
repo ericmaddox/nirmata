@@ -362,10 +362,10 @@ impl TapeLog {
 
     /// Verifies an in-memory slice of [`TapeEvent`]s.
     pub fn verify_events(events: &[TapeEvent]) -> Result<u64, CoreError> {
-        let mut expected_seq: u64 = 1;
         let mut expected_prev_hash = GENESIS_HASH.to_string();
 
-        for event in events {
+        for (idx, event) in events.iter().enumerate() {
+            let expected_seq = (idx as u64) + 1;
             if event.seq != expected_seq {
                 return Err(CoreError::TapeTampering {
                     seq: event.seq,
@@ -392,7 +392,6 @@ impl TapeLog {
                 });
             }
             expected_prev_hash = event.event_hash.clone();
-            expected_seq += 1;
         }
 
         Ok(events.len() as u64)
