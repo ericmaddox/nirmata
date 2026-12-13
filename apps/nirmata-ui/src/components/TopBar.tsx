@@ -1,5 +1,11 @@
 import { useState } from "react";
-import type { BotSummary, ConnectionState, HealthResponse, SandboxCapability } from "../types";
+import { OctagonX, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import type {
+  BotSummary,
+  ConnectionState,
+  HealthResponse,
+  SandboxCapability,
+} from "../types";
 
 interface TopBarProps {
   daemonUrl: string;
@@ -20,6 +26,10 @@ interface SandboxDisplay {
   detail: string;
 }
 
+function formatDisplayHost(url: string): string {
+  return url.replace(/^https?:\/\//i, "").replace(/\/+$/, "");
+}
+
 function interpretSandboxCapability(
   health: HealthResponse | null,
   connectionState: ConnectionState,
@@ -27,7 +37,7 @@ function interpretSandboxCapability(
   if (!health || connectionState === "disconnected") {
     return {
       enforced: false,
-      label: "SANDBOX: UNAVAILABLE",
+      label: "Sandbox off",
       detail: "Daemon is disconnected; sandbox enforcement cannot be verified.",
     };
   }
@@ -36,16 +46,20 @@ function interpretSandboxCapability(
   if (!cap) {
     return {
       enforced: false,
-      label: "SANDBOX: UNAVAILABLE",
+      label: "Sandbox off",
       detail:
         "Daemon did not report sandbox_capability. Failing closed — never assuming sandboxed.",
     };
   }
 
-  if ("Enforced" in cap && cap.Enforced && typeof cap.Enforced.backend === "string") {
+  if (
+    "Enforced" in cap &&
+    cap.Enforced &&
+    typeof cap.Enforced.backend === "string"
+  ) {
     return {
       enforced: true,
-      label: `ENFORCED: ${cap.Enforced.backend}`,
+      label: cap.Enforced.backend,
       detail: `OS-level sandbox actively enforced via ${cap.Enforced.backend}.`,
     };
   }
@@ -53,16 +67,46 @@ function interpretSandboxCapability(
   if ("Unavailable" in cap && cap.Unavailable) {
     return {
       enforced: false,
-      label: "UNAVAILABLE",
-      detail: cap.Unavailable.reason || "OS-level sandboxing is unavailable (fail-closed).",
+      label: "Sandbox off",
+      detail:
+        cap.Unavailable.reason ||
+        "OS-level sandboxing is unavailable (fail-closed).",
     };
   }
 
   return {
     enforced: false,
-    label: "UNAVAILABLE",
+    label: "Sandbox off",
     detail: "Unrecognized sandbox capability state.",
   };
+}
+
+function NirmataMark() {
+  return (
+    <svg
+      className="brand-svg"
+      width="18"
+      height="18"
+      viewBox="0 0 18 18"
+      fill="none"
+      aria-hidden="true"
+    >
+      <rect
+        x="0.75"
+        y="0.75"
+        width="16.5"
+        height="16.5"
+        rx="4.25"
+        fill="#16161a"
+        stroke="rgba(255,255,255,0.14)"
+        strokeWidth="1.1"
+      />
+      <path
+        d="M5.25 12.75V5.25H6.95L11.05 10.65V5.25H12.75V12.75H11.05L6.95 7.35V12.75H5.25Z"
+        fill="#ededef"
+      />
+    </svg>
+  );
 }
 
 export function TopBar({
@@ -71,7 +115,6 @@ export function TopBar({
   connectionState,
   health,
   activeBot,
-  tokensPerSec,
   killingAll,
   revivingAll,
   onKillAll,
@@ -93,30 +136,37 @@ export function TopBar({
     <header className="topbar">
       <div className="topbar-left">
         <div className="brand">
-          <span className="brand-mark" aria-hidden="true">
-            N
-          </span>
-          <span className="brand-name">NIRMATA</span>
+          <NirmataMark />
+          <span className="brand-name">Nirmata</span>
         </div>
 
+        <span className="topbar-divider" aria-hidden="true" />
+
         <div className="daemon-conn">
-          <span
-            className={`conn-dot conn-${connectionState}`}
-            title={`WebSocket: ${connectionState}`}
-          />
           {editingUrl ? (
             <form className="daemon-url-form" onSubmit={handleSaveUrl}>
+              <span
+                className={`conn-dot conn-${connectionState}`}
+                title={`WebSocket: ${connectionState}`}
+              />
               <input
                 id="daemon-url-input"
                 name="daemonUrl"
                 type="text"
-                className="daemon-url-input"
+                className="daemon-url-input mono"
                 value={draftUrl}
                 onChange={(e) => setDraftUrl(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setDraftUrl(daemonUrl);
+                    setEditingUrl(false);
+                  }
+                }}
                 aria-label="Daemon URL"
                 autoFocus
               />
-              <button type="submit" className="btn-xs btn-neutral">
+              <button type="submit" className="btn-xs btn-primary">
                 Apply
               </button>
               <button
@@ -138,74 +188,75 @@ export function TopBar({
                 setDraftUrl(daemonUrl);
                 setEditingUrl(true);
               }}
-              title="Click to configure daemon URL"
+              title={`Daemon ${daemonUrl} (${connectionState}) — click to edit`}
             >
-              <span className="daemon-url-text mono">{daemonUrl}</span>
-              <span className="conn-label">{connectionState}</span>
+              <span
+                className={`conn-dot conn-${connectionState}`}
+                aria-hidden="true"
+              />
+              <span className="daemon-url-text mono">
+                {formatDisplayHost(daemonUrl)}
+              </span>
             </button>
           )}
         </div>
       </div>
 
       <div className="topbar-center">
-        <div
-          className="telemetry-pill telemetry-pill-model"
-          title={activeBot ? `Active bot local model: ${activeBot.model}` : "Active bot local model"}
-        >
-          <span className="pill-key">MODEL</span>
-          <span className="pill-val mono">
-            {activeBot ? activeBot.model : "no bot selected"}
-          </span>
-        </div>
-        <div
-          className="telemetry-pill telemetry-pill-speed"
-          title="Observed generation throughput"
-        >
-          <span className="pill-key">SPEED</span>
-          <span className="pill-val mono">
-            {tokensPerSec > 0 ? `${tokensPerSec.toFixed(1)} tok/s` : "0.0 tok/s"}
-          </span>
-        </div>
-        <div
-          className={`sandbox-badge ${sandbox.enforced ? "sandbox-enforced" : "sandbox-unavailable"}`}
-          title={sandbox.detail}
-        >
-          <span className="sandbox-dot" />
-          <span className="mono">{sandbox.label}</span>
-        </div>
+        {activeBot ? (
+          <div
+            className="topbar-active-context"
+            title={`${activeBot.name} · ${activeBot.model}`}
+          >
+            <span className="topbar-bot-name">{activeBot.name}</span>
+            <span className="topbar-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="topbar-model-name mono">{activeBot.model}</span>
+          </div>
+        ) : (
+          <span className="topbar-empty-context">No agent selected</span>
+        )}
       </div>
 
       <div className="topbar-right">
-        {isGlobalKilled && (
+        <div
+          className={`sandbox-status ${sandbox.enforced ? "sandbox-enforced" : "sandbox-off"}`}
+          title={sandbox.detail}
+        >
+          {sandbox.enforced ? (
+            <ShieldCheck size={14} strokeWidth={1.6} aria-hidden="true" />
+          ) : (
+            <ShieldAlert size={14} strokeWidth={1.6} aria-hidden="true" />
+          )}
+          <span>{sandbox.label}</span>
+        </div>
+
+        <span className="topbar-divider" aria-hidden="true" />
+
+        {isGlobalKilled ? (
           <button
             type="button"
-            className="revive-all-btn"
+            className="topbar-revive-btn"
             onClick={onReviveAll}
             disabled={revivingAll}
-            title="Clear global kill switch and revive all bots to idle (POST /api/reset-all)"
+            title="Clear global kill switch and revive all agents to idle (POST /api/reset-all)"
           >
-            <span className="revive-icon" aria-hidden="true">
-              ↻
-            </span>
-            {revivingAll ? "REVIVING..." : "REVIVE ALL"}
+            <RotateCcw size={14} strokeWidth={1.6} aria-hidden="true" />
+            <span>{revivingAll ? "Reviving…" : "Revive all"}</span>
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="topbar-kill-btn"
+            onClick={onKillAll}
+            disabled={killingAll}
+            title="Immediately terminate every agent and all sandboxed child processes (POST /api/kill-all)"
+          >
+            <OctagonX size={14} strokeWidth={1.6} aria-hidden="true" />
+            <span>{killingAll ? "Stopping…" : "Stop all"}</span>
           </button>
         )}
-        <button
-          type="button"
-          className={`kill-all-btn ${isGlobalKilled ? "kill-all-active" : ""}`}
-          onClick={onKillAll}
-          disabled={killingAll}
-          title="Immediately terminate every bot and all sandboxed child processes (POST /api/kill-all)"
-        >
-          <span className="kill-icon" aria-hidden="true">
-            ■
-          </span>
-          {killingAll
-            ? "KILLING ALL..."
-            : isGlobalKilled
-              ? "GLOBAL KILL ACTIVE"
-              : "KILL ALL"}
-        </button>
       </div>
     </header>
   );

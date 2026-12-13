@@ -1,3 +1,4 @@
+import { Loader2, OctagonX, RotateCcw } from "lucide-react";
 import type { BotSummary } from "../types";
 
 interface LeftRosterProps {
@@ -14,8 +15,8 @@ interface LeftRosterProps {
 
 function getInitials(name: string): string {
   const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "??";
-  if (parts.length === 1) return parts[0].slice(0, 2).toUpperCase();
+  if (parts.length === 0) return "?";
+  if (parts.length === 1) return parts[0].slice(0, 1).toUpperCase();
   return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
@@ -46,96 +47,120 @@ export function LeftRoster({
 
   return (
     <aside className="col-left">
-      <div className="panel-header">
-        <span className="panel-title">BOT ROSTER</span>
-        <span className="panel-count mono">{bots.length}</span>
-      </div>
+      <div className="sidebar-section roster-section">
+        <div className="section-header">
+          <span className="section-label">Agents</span>
+          <span className="section-count tabular">{bots.length}</span>
+        </div>
 
-      <div className="roster-list">
-        {bots.length === 0 ? (
-          <div className="empty-state">
-            No bots loaded. Start <span className="mono">nirmata-daemon</span> to
-            populate the roster.
-          </div>
-        ) : (
-          bots.map((bot) => {
-            const isSelected = bot.id === selectedBotId;
-            const isKilled = bot.status === "killed";
-            return (
-              <div
-                key={bot.id}
-                className={`bot-item roster-item ${isSelected ? "roster-item-selected" : ""}`}
-              >
-                <button
-                  type="button"
-                  className="bot-select-btn"
-                  onClick={() => onSelectBot(bot.id)}
-                  aria-current={isSelected ? "true" : undefined}
+        <div className="roster-list">
+          {bots.length === 0 ? (
+            <div className="sidebar-empty">
+              No agents loaded. Start{" "}
+              <span className="mono">nirmata-daemon</span> to connect.
+            </div>
+          ) : (
+            bots.map((bot) => {
+              const isSelected = bot.id === selectedBotId;
+              const isKilled = bot.status === "killed";
+              const isBusy =
+                killingBotId === bot.id || resettingBotId === bot.id;
+
+              return (
+                <div
+                  key={bot.id}
+                  className={`bot-item ${isSelected ? "bot-item-selected" : ""} ${
+                    isKilled ? "bot-item-killed" : ""
+                  }`}
                 >
-                  <div className="bot-avatar" aria-hidden="true">
-                    {getInitials(bot.name)}
-                  </div>
-
-                  <div className="bot-meta">
-                    <div className="bot-name-row">
-                      <span className="bot-name">{bot.name}</span>
-                      {bot.role === "lead" && <span className="lead-badge">LEAD</span>}
-                    </div>
-                    <div className="bot-desc" title={bot.description}>
-                      {bot.description || bot.id}
-                    </div>
-                    <div className="bot-status-row">
-                      <span className={`status-dot status-${bot.status}`} />
-                      <span className="status-text mono">
-                        {formatStatusLabel(bot.status)}
-                      </span>
-                      <span className="bot-actions-cap mono">
-                        {bot.daily_actions}/{bot.daily_action_cap}
-                      </span>
-                    </div>
-                  </div>
-                </button>
-
-                {isKilled ? (
                   <button
                     type="button"
-                    className="bot-revive-btn"
-                    disabled={resettingBotId === bot.id}
-                    title={`Revive ${bot.name} (POST /api/bots/${bot.id}/reset)`}
-                    aria-label={`Revive ${bot.name}`}
-                    onClick={() => onReviveBot(bot.id)}
+                    className="bot-select-btn"
+                    onClick={() => onSelectBot(bot.id)}
+                    aria-current={isSelected ? "true" : undefined}
                   >
-                    {resettingBotId === bot.id ? "…" : "↻"}
+                    <div className="bot-monogram" aria-hidden="true">
+                      {getInitials(bot.name)}
+                    </div>
+
+                    <div className="bot-meta">
+                      <div className="bot-name-row">
+                        <span className="bot-name">{bot.name}</span>
+                        {bot.role === "lead" && (
+                          <span className="bot-lead-tag mono">Lead</span>
+                        )}
+                        <span
+                          className={`status-dot status-${bot.status} bot-inline-dot`}
+                          title={`${formatStatusLabel(bot.status)} · ${bot.daily_actions}/${bot.daily_action_cap} actions`}
+                        />
+                      </div>
+                      <div className="bot-desc" title={bot.description}>
+                        {bot.description || bot.id}
+                      </div>
+                    </div>
                   </button>
-                ) : (
-                  <button
-                    type="button"
-                    className="bot-kill-btn"
-                    disabled={killingBotId === bot.id}
-                    title={`Kill ${bot.name}`}
-                    aria-label={`Kill ${bot.name}`}
-                    onClick={() => onKillBot(bot.id)}
-                  >
-                    {killingBotId === bot.id ? "…" : "✕"}
-                  </button>
-                )}
-              </div>
-            );
-          })
-        )}
+
+                  {isKilled ? (
+                    <button
+                      type="button"
+                      className="bot-action-btn bot-action-revive"
+                      disabled={isBusy}
+                      title={`Revive ${bot.name} (POST /api/bots/${bot.id}/reset)`}
+                      aria-label={`Revive ${bot.name}`}
+                      onClick={() => onReviveBot(bot.id)}
+                    >
+                      {resettingBotId === bot.id ? (
+                        <Loader2
+                          size={13}
+                          strokeWidth={1.6}
+                          className="spin-icon"
+                        />
+                      ) : (
+                        <RotateCcw size={13} strokeWidth={1.6} />
+                      )}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      className="bot-action-btn bot-action-kill"
+                      disabled={isBusy}
+                      title={`Stop ${bot.name}`}
+                      aria-label={`Stop ${bot.name}`}
+                      onClick={() => onKillBot(bot.id)}
+                    >
+                      {killingBotId === bot.id ? (
+                        <Loader2
+                          size={13}
+                          strokeWidth={1.6}
+                          className="spin-icon"
+                        />
+                      ) : (
+                        <OctagonX size={13} strokeWidth={1.6} />
+                      )}
+                    </button>
+                  )}
+                </div>
+              );
+            })
+          )}
+        </div>
       </div>
 
-      <div className="skills-section">
-        <div className="panel-header">
-          <span className="panel-title">SESSION SKILLS</span>
-          <span className="panel-count mono">{skillEntries.length}</span>
+      <div className="sidebar-divider" />
+
+      <div className="sidebar-section skills-section">
+        <div className="section-header">
+          <span className="section-label">Skills</span>
+          <span className="section-count tabular">{skillEntries.length}</span>
         </div>
 
         <div className="skills-list">
           {!selectedBot ? (
-            <div className="empty-state">Select a bot to inspect skills.</div>
+            <div className="sidebar-empty">Select an agent to configure skills.</div>
           ) : skillEntries.length === 0 ? (
-            <div className="empty-state">No skills configured for {selectedBot.name}.</div>
+            <div className="sidebar-empty">
+              No skills configured for {selectedBot.name}.
+            </div>
           ) : (
             skillEntries.map(([skillName, enabled]) => {
               const toggleKey = `${selectedBot.id}:${skillName}`;
@@ -145,14 +170,18 @@ export function LeftRoster({
                   key={skillName}
                   className={`skill-row ${busy ? "skill-row-busy" : ""}`}
                 >
-                  <span className="skill-name mono">{skillName}</span>
+                  <span className="skill-name mono" title={skillName}>
+                    {skillName}
+                  </span>
                   <button
                     type="button"
                     role="switch"
                     aria-checked={enabled}
                     disabled={busy || selectedBot.status === "killed"}
                     className={`skill-switch ${enabled ? "skill-switch-on" : ""}`}
-                    onClick={() => onToggleSkill(selectedBot.id, skillName, !enabled)}
+                    onClick={() =>
+                      onToggleSkill(selectedBot.id, skillName, !enabled)
+                    }
                   >
                     <span className="skill-switch-thumb" />
                   </button>

@@ -1,4 +1,17 @@
 import { useState } from "react";
+import {
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileDiff,
+  Globe,
+  RefreshCw,
+  ScrollText,
+  ShieldAlert,
+  ShieldCheck,
+  Terminal,
+} from "lucide-react";
 import type { BotTapeResponse, TapeEvent, WorkbenchState } from "../types";
 import { copyToClipboard, formatDisplayPath } from "../utils";
 
@@ -52,34 +65,42 @@ function TapeEventRow({ event }: { event: TapeEvent }) {
   const [expanded, setExpanded] = useState(false);
 
   return (
-    <div className="tape-event-card">
+    <div className="tape-event-row">
       <button
         type="button"
         className="tape-event-header"
         onClick={() => setExpanded((prev) => !prev)}
         aria-expanded={expanded}
       >
-        <span className="tool-chevron">{expanded ? "▾" : "▸"}</span>
-        <span className="tape-seq mono">#{event.seq}</span>
+        <span className="tape-chevron" aria-hidden="true">
+          {expanded ? (
+            <ChevronDown size={13} strokeWidth={1.6} />
+          ) : (
+            <ChevronRight size={13} strokeWidth={1.6} />
+          )}
+        </span>
+        <span className="tape-seq mono tabular">#{event.seq}</span>
         <span className="tape-type mono">{event.event_type}</span>
         {event.redacted_fields.length > 0 && (
           <span
-            className="tape-redacted-badge mono"
+            className="tape-redacted mono tabular"
             title={`Redacted fields: ${event.redacted_fields.join(", ")}`}
           >
-            REDACTED ({event.redacted_fields.length})
+            {event.redacted_fields.length} redacted
           </span>
         )}
-        <span className="tape-time mono" title={event.timestamp_utc}>
+        <span className="tape-time mono tabular" title={event.timestamp_utc}>
           {formatTapeTimestamp(event.timestamp_utc)}
         </span>
       </button>
       {expanded && (
         <div className="tape-event-body">
-          <div className="tape-hash-meta mono" title={event.event_hash}>
-            hash: {event.event_hash.slice(0, 16)}… · prev: {event.prev_hash.slice(0, 12)}…
+          <div className="tape-hash-meta mono tabular" title={event.event_hash}>
+            hash {event.event_hash.slice(0, 14)} · prev {event.prev_hash.slice(0, 10)}
           </div>
-          <pre className="code-block code-output mono">{formatJson(event.payload)}</pre>
+          <pre className="code-surface code-output tape-json mono">
+            {formatJson(event.payload)}
+          </pre>
         </div>
       )}
     </div>
@@ -139,63 +160,66 @@ export function RightWorkbench({
   return (
     <aside className="col-right">
       <section className="telemetry-panel">
-        <div className="panel-header">
-          <span className="panel-title">CONTEXT & TELEMETRY</span>
-          <span className="mono tok-rate">
-            {tokPerSec > 0 ? `${tokPerSec.toFixed(1)} tok/s` : "0.0 tok/s"}
-          </span>
+        <div className="telemetry-top-row">
+          <span className="section-label">Context</span>
+          <div className="telemetry-metrics mono tabular">
+            <span className={pctTotal >= 85 ? "text-amber" : "text-primary"}>
+              {formatNumber(totalTokens)}
+            </span>
+            <span className="text-muted">
+              /{maxContext > 0 ? formatNumber(maxContext) : "—"}
+            </span>
+            <span className="telemetry-dot-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="text-secondary">
+              {tokPerSec > 0 ? `${tokPerSec.toFixed(1)}` : "0.0"} tok/s
+            </span>
+          </div>
         </div>
 
-        <div className="telemetry-body">
-          <div className="token-summary-row mono">
-            <span>
-              {formatNumber(totalTokens)} /{" "}
-              {maxContext > 0 ? formatNumber(maxContext) : "—"} tokens
-            </span>
-            <span className={pctTotal >= 85 ? "text-amber" : "text-muted"}>
-              {pctTotal.toFixed(1)}%
-            </span>
-          </div>
-
+        <div
+          className="token-bar"
+          role="progressbar"
+          aria-valuenow={Math.round(pctTotal)}
+          aria-valuemin={0}
+          aria-valuemax={100}
+          title={`Prompt: ${promptTokens} · Completion: ${completionTokens} · Reasoning: ${reasoningTokens}`}
+        >
           <div
-            className="token-bar"
-            role="progressbar"
-            aria-valuenow={Math.round(pctTotal)}
-            aria-valuemin={0}
-            aria-valuemax={100}
-            title={`Prompt: ${promptTokens} | Completion: ${completionTokens} | Reasoning: ${reasoningTokens}`}
-          >
-            <div
-              className="token-seg seg-prompt"
-              style={{ width: `${pctPrompt}%` }}
-            />
-            <div
-              className="token-seg seg-completion"
-              style={{ width: `${pctCompletion}%` }}
-            />
-            <div
-              className="token-seg seg-reasoning"
-              style={{ width: `${pctReasoning}%` }}
-            />
-          </div>
+            className="token-seg seg-prompt"
+            style={{ width: `${pctPrompt}%` }}
+          />
+          <div
+            className="token-seg seg-completion"
+            style={{ width: `${pctCompletion}%` }}
+          />
+          <div
+            className="token-seg seg-reasoning"
+            style={{ width: `${pctReasoning}%` }}
+          />
+        </div>
 
-          <div className="token-breakdown">
-            <div className="token-stat">
-              <span className="legend-dot dot-prompt" />
-              <span className="stat-label">Prompt</span>
-              <span className="stat-val mono">{formatNumber(promptTokens)}</span>
-            </div>
-            <div className="token-stat">
-              <span className="legend-dot dot-completion" />
-              <span className="stat-label">Completion</span>
-              <span className="stat-val mono">{formatNumber(completionTokens)}</span>
-            </div>
-            <div className="token-stat">
-              <span className="legend-dot dot-reasoning" />
-              <span className="stat-label">Reasoning</span>
-              <span className="stat-val mono">{formatNumber(reasoningTokens)}</span>
-            </div>
-          </div>
+        <div className="token-legend tabular">
+          <span className="legend-item">
+            <span className="legend-dot dot-prompt" />
+            <span>Prompt</span>
+            <span className="legend-val mono">{formatNumber(promptTokens)}</span>
+          </span>
+          <span className="legend-item">
+            <span className="legend-dot dot-completion" />
+            <span>Completion</span>
+            <span className="legend-val mono">
+              {formatNumber(completionTokens)}
+            </span>
+          </span>
+          <span className="legend-item">
+            <span className="legend-dot dot-reasoning" />
+            <span>Reasoning</span>
+            <span className="legend-val mono">
+              {formatNumber(reasoningTokens)}
+            </span>
+          </span>
         </div>
       </section>
 
@@ -208,7 +232,8 @@ export function RightWorkbench({
           title="File Diffs"
           onClick={() => setActiveTab("diffs")}
         >
-          Diffs <span className="tab-count mono">{diffs.length}</span>
+          <span>Diffs</span>
+          <span className="tab-count tabular">{diffs.length}</span>
         </button>
         <button
           type="button"
@@ -217,7 +242,8 @@ export function RightWorkbench({
           className={`wb-tab ${activeTab === "terminal" ? "wb-tab-active" : ""}`}
           onClick={() => setActiveTab("terminal")}
         >
-          Terminal <span className="tab-count mono">{terminalLines.length}</span>
+          <span>Terminal</span>
+          <span className="tab-count tabular">{terminalLines.length}</span>
         </button>
         <button
           type="button"
@@ -226,7 +252,8 @@ export function RightWorkbench({
           className={`wb-tab ${activeTab === "browser" ? "wb-tab-active" : ""}`}
           onClick={() => setActiveTab("browser")}
         >
-          Browser {screenshot ? <span className="tab-dot" /> : null}
+          <span>Browser</span>
+          {screenshot ? <span className="tab-live-dot" /> : null}
         </button>
         <button
           type="button"
@@ -241,20 +268,22 @@ export function RightWorkbench({
             }
           }}
         >
-          Tape <span className="tab-count mono">{tapeEvents.length}</span>
+          <span>Tape</span>
+          <span className="tab-count tabular">{tapeEvents.length}</span>
         </button>
       </div>
 
       <div className="workbench-content">
         {activeTab === "diffs" && (
-          <div className={diffs.length === 0 ? "workbench-empty-wrap" : "diffs-list"}>
+          <div className={diffs.length === 0 ? "wb-empty-state" : "diffs-list"}>
             {diffs.length === 0 ? (
-              <div className="workbench-empty-card">
-                <div className="placeholder-title">No File Diffs</div>
-                <div className="placeholder-sub">
-                  Modified files with verified SHA-256 digests will appear here live.
+              <>
+                <FileDiff size={20} strokeWidth={1.5} className="wb-empty-icon" />
+                <div className="wb-empty-title">No file diffs</div>
+                <div className="wb-empty-sub">
+                  Modified files with verified SHA-256 digests appear here.
                 </div>
-              </div>
+              </>
             ) : (
               diffs.map((diff) => {
                 const isCopied = copiedHash === diff.sha256;
@@ -265,16 +294,23 @@ export function RightWorkbench({
                         {formatDisplayPath(diff.path)}
                       </span>
                       <div className="diff-hash-group">
-                        <span className="diff-hash mono" title={diff.sha256}>
-                          sha256:{diff.sha256.slice(0, 12)}
+                        <span
+                          className="diff-hash mono tabular"
+                          title={diff.sha256}
+                        >
+                          {diff.sha256.slice(0, 10)}
                         </span>
                         <button
                           type="button"
-                          className={`copy-hash-btn ${isCopied ? "copy-hash-copied" : ""}`}
+                          className={`copy-icon-btn ${isCopied ? "copy-icon-copied" : ""}`}
                           onClick={() => void handleCopySha(diff.sha256)}
                           title={`Copy full SHA-256: ${diff.sha256}`}
                         >
-                          {isCopied ? "Copied" : "Copy SHA-256"}
+                          {isCopied ? (
+                            <Check size={12} strokeWidth={1.8} />
+                          ) : (
+                            <Copy size={12} strokeWidth={1.6} />
+                          )}
                         </button>
                       </div>
                     </div>
@@ -289,18 +325,25 @@ export function RightWorkbench({
         )}
 
         {activeTab === "terminal" && (
-          <div className={terminalLines.length === 0 ? "workbench-empty-wrap" : "terminal-view mono"}>
+          <div
+            className={
+              terminalLines.length === 0
+                ? "wb-empty-state"
+                : "terminal-view mono"
+            }
+          >
             {terminalLines.length === 0 ? (
-              <div className="workbench-empty-card">
-                <div className="placeholder-title">No Terminal Output</div>
-                <div className="placeholder-sub">
-                  Command stdout and stderr captured from sandboxed tools will appear here.
+              <>
+                <Terminal size={20} strokeWidth={1.5} className="wb-empty-icon" />
+                <div className="wb-empty-title">No terminal output</div>
+                <div className="wb-empty-sub">
+                  Stdout and stderr from sandboxed commands appear here.
                 </div>
-              </div>
+              </>
             ) : (
               terminalLines.map((line, idx) => (
                 <div key={idx} className="terminal-line">
-                  <span className="terminal-lineno">{idx + 1}</span>
+                  <span className="terminal-lineno tabular">{idx + 1}</span>
                   <span className="terminal-text">{line}</span>
                 </div>
               ))
@@ -309,7 +352,7 @@ export function RightWorkbench({
         )}
 
         {activeTab === "browser" && (
-          <div className="workbench-empty-wrap">
+          <div className={screenshot ? "browser-view" : "wb-empty-state"}>
             {screenshot ? (
               <img
                 src={normalizeImageSrc(screenshot)}
@@ -317,12 +360,13 @@ export function RightWorkbench({
                 className="browser-screenshot"
               />
             ) : (
-              <div className="workbench-empty-card">
-                <div className="placeholder-title">No Browser Capture</div>
-                <div className="placeholder-sub">
-                  Screenshots emitted by browser tools will appear here live.
+              <>
+                <Globe size={20} strokeWidth={1.5} className="wb-empty-icon" />
+                <div className="wb-empty-title">No browser capture</div>
+                <div className="wb-empty-sub">
+                  Screenshots emitted by browser tools appear here live.
                 </div>
-              </div>
+              </>
             )}
           </div>
         )}
@@ -331,25 +375,39 @@ export function RightWorkbench({
           <div className="tape-view">
             <div className="tape-toolbar">
               {tape ? (
-                <span
-                  className={`tape-chain-badge mono ${
-                    tape.chain_valid ? "tape-chain-valid" : "tape-chain-tampered"
+                <div
+                  className={`tape-chain-status ${
+                    tape.chain_valid ? "tape-valid" : "tape-tampered"
                   }`}
                 >
-                  {tape.chain_valid ? "CHAIN VERIFIED" : "TAMPERED"} · {tape.verified_count}
-                </span>
+                  {tape.chain_valid ? (
+                    <ShieldCheck size={14} strokeWidth={1.6} aria-hidden="true" />
+                  ) : (
+                    <ShieldAlert size={14} strokeWidth={1.6} aria-hidden="true" />
+                  )}
+                  <span className="tabular">
+                    {tape.chain_valid ? "Verified" : "Tampered"} ·{" "}
+                    {tape.verified_count}
+                  </span>
+                </div>
               ) : (
-                <span className="tape-chain-badge tape-chain-pending mono">
-                  {tapeLoading ? "VERIFYING…" : "NO TAPE LOADED"}
+                <span className="tape-chain-status tape-pending">
+                  {tapeLoading ? "Verifying…" : "No tape loaded"}
                 </span>
               )}
               <button
                 type="button"
-                className="btn-xs btn-neutral"
+                className="icon-btn-subtle"
                 disabled={!botId || tapeLoading}
                 onClick={onRefreshTape}
+                title="Refresh and verify audit tape"
+                aria-label="Refresh audit tape"
               >
-                {tapeLoading ? "Refreshing…" : "Refresh"}
+                <RefreshCw
+                  size={13}
+                  strokeWidth={1.6}
+                  className={tapeLoading ? "spin-icon" : undefined}
+                />
               </button>
             </div>
 
@@ -358,18 +416,24 @@ export function RightWorkbench({
             )}
 
             {reversedTapeEvents.length === 0 ? (
-              <div className="workbench-empty-wrap">
-                <div className="workbench-empty-card">
-                  <div className="placeholder-title">No Audit Tape Events</div>
-                  <div className="placeholder-sub">
-                    Hash-chained audit events for this bot will appear here as actions execute.
-                  </div>
+              <div className="wb-empty-state">
+                <ScrollText
+                  size={20}
+                  strokeWidth={1.5}
+                  className="wb-empty-icon"
+                />
+                <div className="wb-empty-title">No audit tape events</div>
+                <div className="wb-empty-sub">
+                  Hash-chained audit records appear here as actions execute.
                 </div>
               </div>
             ) : (
               <div className="tape-events-list">
                 {reversedTapeEvents.map((event) => (
-                  <TapeEventRow key={`${event.seq}-${event.event_hash}`} event={event} />
+                  <TapeEventRow
+                    key={`${event.seq}-${event.event_hash}`}
+                    event={event}
+                  />
                 ))}
               </div>
             )}

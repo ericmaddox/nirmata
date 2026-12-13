@@ -1,4 +1,17 @@
 import { Fragment, useEffect, useRef, useState } from "react";
+import {
+  AlertTriangle,
+  ArrowUp,
+  ArrowUpRight,
+  Check,
+  Copy,
+  Layers,
+  Loader2,
+  Moon,
+  OctagonX,
+  RotateCcw,
+  X,
+} from "lucide-react";
 import type {
   BotSessionResponse,
   BotSummary,
@@ -66,7 +79,10 @@ function isRawToolCallJson(content: string): boolean {
     const isToolCallObj = (val: unknown): boolean => {
       if (!val || typeof val !== "object" || Array.isArray(val)) return false;
       const obj = val as Record<string, unknown>;
-      if (typeof obj.name === "string" && ("arguments" in obj || "parameters" in obj)) {
+      if (
+        typeof obj.name === "string" &&
+        ("arguments" in obj || "parameters" in obj)
+      ) {
         return true;
       }
       if (
@@ -105,6 +121,47 @@ function renderInlineCode(text: string, keyPrefix: string) {
   });
 }
 
+function CodeBlockCard({ lang, value }: { lang: string; value: string }) {
+  const [copied, setCopied] = useState(false);
+
+  const handleCopy = async () => {
+    const ok = await copyToClipboard(value);
+    if (ok) {
+      setCopied(true);
+      window.setTimeout(() => setCopied(false), 1500);
+    }
+  };
+
+  return (
+    <div className="chat-code-card">
+      <div className="chat-code-header">
+        <span className="chat-code-lang mono">{lang || "text"}</span>
+        <button
+          type="button"
+          className={`copy-icon-btn ${copied ? "copy-icon-copied" : ""}`}
+          onClick={() => void handleCopy()}
+          title="Copy code"
+        >
+          {copied ? (
+            <>
+              <Check size={12} strokeWidth={1.8} />
+              <span>Copied</span>
+            </>
+          ) : (
+            <>
+              <Copy size={12} strokeWidth={1.6} />
+              <span>Copy</span>
+            </>
+          )}
+        </button>
+      </div>
+      <pre className="chat-code-block mono">
+        <code>{value}</code>
+      </pre>
+    </div>
+  );
+}
+
 function FormattedMessageContent({ content }: { content: string }) {
   const fenceRegex = /```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g;
   const blocks: Array<
@@ -134,14 +191,11 @@ function FormattedMessageContent({ content }: { content: string }) {
       {blocks.map((block, idx) => {
         if (block.kind === "code") {
           return (
-            <div key={`b-${idx}`} className="chat-code-wrapper">
-              {block.lang && (
-                <div className="chat-code-lang mono">{block.lang}</div>
-              )}
-              <pre className="chat-code-block mono">
-                <code>{block.value}</code>
-              </pre>
-            </div>
+            <CodeBlockCard
+              key={`b-${idx}`}
+              lang={block.lang}
+              value={block.value}
+            />
           );
         }
         return (
@@ -177,7 +231,9 @@ export function CenterChat({
   onDispatchHandoff,
 }: CenterChatProps) {
   const [input, setInput] = useState("");
-  const [activeDrawer, setActiveDrawer] = useState<"none" | "overnight" | "handoff">("none");
+  const [activeDrawer, setActiveDrawer] = useState<
+    "none" | "overnight" | "handoff"
+  >("none");
   const [overnightTasksText, setOvernightTasksText] = useState("");
   const [handoffTarget, setHandoffTarget] = useState("");
   const [handoffAssignment, setHandoffAssignment] = useState("");
@@ -193,13 +249,18 @@ export function CenterChat({
   const status = session?.status ?? bot?.status ?? "idle";
 
   const isKilled = status === "killed";
-  const isWaitingApproval = status === "waiting_approval" || pendingApprovals.length > 0;
+  const isWaitingApproval =
+    status === "waiting_approval" || pendingApprovals.length > 0;
   const inputDisabled = !bot || isKilled || isWaitingApproval || sending;
   const isResetting = bot !== null && resettingBotId === bot.id;
 
-  const workerBots = bots.filter((b) => bot && b.id !== bot.id && b.role === "worker");
+  const workerBots = bots.filter(
+    (b) => bot && b.id !== bot.id && b.role === "worker",
+  );
   const delegateCandidates =
-    workerBots.length > 0 ? workerBots : bots.filter((b) => bot && b.id !== bot.id);
+    workerBots.length > 0
+      ? workerBots
+      : bots.filter((b) => bot && b.id !== bot.id);
 
   useEffect(() => {
     setActiveDrawer("none");
@@ -311,535 +372,670 @@ export function CenterChat({
           <>
             <div className="chat-header-left">
               <h1 className="chat-bot-name">{bot.name}</h1>
-              {bot.role === "lead" && <span className="lead-badge">LEAD</span>}
-              <span className="profile-badge mono">{bot.profile}</span>
+              {bot.role === "lead" && (
+                <span className="chat-header-role mono">Lead</span>
+              )}
+              <span className="chat-header-sep" aria-hidden="true">
+                ·
+              </span>
+              <span className="chat-header-profile mono">{bot.profile}</span>
             </div>
             <div className="chat-header-right">
-              <div className="chat-header-actions">
+              {bot.role === "lead" && (
                 <button
                   type="button"
-                  className={`btn-xs ${isKilled ? "btn-revive-inline" : "btn-neutral"}`}
-                  disabled={isResetting || sending}
-                  onClick={() => onResetBot(bot.id)}
-                  title={
-                    isKilled
-                      ? `Revive ${bot.name} back to idle (POST /api/bots/${bot.id}/reset)`
-                      : `Reset session for ${bot.name} (POST /api/bots/${bot.id}/reset)`
+                  className={`header-ghost-btn ${
+                    activeDrawer === "handoff" ? "header-ghost-active" : ""
+                  }`}
+                  disabled={
+                    isKilled ||
+                    dispatchingHandoff ||
+                    delegateCandidates.length === 0
                   }
-                >
-                  {isResetting ? "Resetting…" : isKilled ? "Revive" : "Reset"}
-                </button>
-                <button
-                  type="button"
-                  className={`btn-xs ${activeDrawer === "overnight" ? "btn-active-drawer" : "btn-neutral"}`}
-                  disabled={isKilled || runningOvernight}
                   onClick={() =>
-                    setActiveDrawer((prev) => (prev === "overnight" ? "none" : "overnight"))
+                    setActiveDrawer((prev) =>
+                      prev === "handoff" ? "none" : "handoff",
+                    )
                   }
-                  title="Run autonomous overnight batch (POST /api/bots/{id}/overnight)"
+                  title="Dispatch 1-hop scoped handoff to a worker agent (POST /api/handoffs)"
                 >
-                  {runningOvernight ? "Overnight…" : "Overnight"}
+                  <ArrowUpRight size={13} strokeWidth={1.6} aria-hidden="true" />
+                  <span>{dispatchingHandoff ? "Delegating…" : "Handoff"}</span>
                 </button>
-                {bot.role === "lead" && (
-                  <button
-                    type="button"
-                    className={`btn-xs ${activeDrawer === "handoff" ? "btn-active-drawer" : "btn-neutral"}`}
-                    disabled={isKilled || dispatchingHandoff || delegateCandidates.length === 0}
-                    onClick={() =>
-                      setActiveDrawer((prev) => (prev === "handoff" ? "none" : "handoff"))
-                    }
-                    title="Dispatch 1-hop scoped handoff to a worker bot (POST /api/handoffs)"
-                  >
-                    {dispatchingHandoff ? "Delegating…" : "Delegate Handoff"}
-                  </button>
-                )}
-              </div>
-              <div className="chat-status-indicator">
-                <span className={`status-dot status-${status}`} />
-                <span className="mono status-label-lg">{status}</span>
-              </div>
+              )}
+              <button
+                type="button"
+                className={`header-ghost-btn ${
+                  activeDrawer === "overnight" ? "header-ghost-active" : ""
+                }`}
+                disabled={isKilled || runningOvernight}
+                onClick={() =>
+                  setActiveDrawer((prev) =>
+                    prev === "overnight" ? "none" : "overnight",
+                  )
+                }
+                title="Run autonomous overnight batch (POST /api/bots/{id}/overnight)"
+              >
+                <Moon size={13} strokeWidth={1.6} aria-hidden="true" />
+                <span>{runningOvernight ? "Running…" : "Overnight"}</span>
+              </button>
+              <button
+                type="button"
+                className={`header-ghost-btn ${
+                  isKilled ? "header-ghost-revive" : ""
+                }`}
+                disabled={isResetting || sending}
+                onClick={() => onResetBot(bot.id)}
+                title={
+                  isKilled
+                    ? `Revive ${bot.name} back to idle (POST /api/bots/${bot.id}/reset)`
+                    : `Reset session for ${bot.name} (POST /api/bots/${bot.id}/reset)`
+                }
+              >
+                <RotateCcw size={13} strokeWidth={1.6} aria-hidden="true" />
+                <span>
+                  {isResetting ? "Resetting…" : isKilled ? "Revive" : "Reset"}
+                </span>
+              </button>
             </div>
           </>
         ) : (
           <div className="chat-header-left">
-            <h1 className="chat-bot-name">No Bot Selected</h1>
+            <h1 className="chat-bot-name text-muted">No agent selected</h1>
           </div>
         )}
       </div>
 
       {bot && activeDrawer === "overnight" && (
-        <form className="inline-drawer" onSubmit={(e) => void handleOvernightSubmit(e)}>
-          <div className="inline-drawer-header">
-            <span className="panel-title">OVERNIGHT AUTONOMOUS RUN</span>
-            <button
-              type="button"
-              className="btn-xs btn-ghost"
-              onClick={() => setActiveDrawer("none")}
-            >
-              Close
-            </button>
-          </div>
-          <p className="inline-drawer-hint">
-            Enter one task prompt per line. Reversible reads and in-workspace writes proceed
-            automatically; any destructive or external action pauses and holds for approval.
-          </p>
-          <textarea
-            id="overnight-tasks-input"
-            name="overnightTasks"
-            className="drawer-textarea mono"
-            rows={3}
-            value={overnightTasksText}
-            onChange={(e) => setOvernightTasksText(e.target.value)}
-            placeholder={"Summarize workspace README.md\nUpdate docs/notes.md with current status"}
-            disabled={runningOvernight}
-          />
-          <div className="inline-drawer-footer">
-            <button
-              type="submit"
-              className="btn-xs btn-primary-sm"
-              disabled={runningOvernight || !overnightTasksText.trim()}
-            >
-              {runningOvernight ? "Running Overnight…" : "Run Overnight Batch"}
-            </button>
+        <form
+          className="inline-drawer"
+          onSubmit={(e) => void handleOvernightSubmit(e)}
+        >
+          <div className="inline-drawer-inner">
+            <div className="inline-drawer-header">
+              <span className="drawer-title">Overnight autonomous batch</span>
+              <button
+                type="button"
+                className="icon-btn-subtle"
+                onClick={() => setActiveDrawer("none")}
+                aria-label="Close overnight drawer"
+              >
+                <X size={14} strokeWidth={1.6} />
+              </button>
+            </div>
+            <p className="inline-drawer-hint">
+              One task per line. Reversible reads and workspace writes run
+              automatically; destructive or external actions pause for approval.
+            </p>
+            <textarea
+              id="overnight-tasks-input"
+              name="overnightTasks"
+              className="drawer-textarea mono"
+              rows={3}
+              value={overnightTasksText}
+              onChange={(e) => setOvernightTasksText(e.target.value)}
+              placeholder={
+                "Summarize workspace README.md\nUpdate docs/notes.md with current status"
+              }
+              disabled={runningOvernight}
+            />
+            <div className="inline-drawer-footer">
+              <button
+                type="submit"
+                className="btn-sm btn-primary"
+                disabled={runningOvernight || !overnightTasksText.trim()}
+              >
+                {runningOvernight ? "Running overnight…" : "Run overnight batch"}
+              </button>
+            </div>
           </div>
         </form>
       )}
 
       {bot && bot.role === "lead" && activeDrawer === "handoff" && (
-        <form className="inline-drawer" onSubmit={(e) => void handleHandoffSubmit(e)}>
-          <div className="inline-drawer-header">
-            <span className="panel-title">DELEGATE 1-HOP HANDOFF</span>
-            <button
-              type="button"
-              className="btn-xs btn-ghost"
-              onClick={() => setActiveDrawer("none")}
-            >
-              Close
-            </button>
-          </div>
-          <div className="drawer-grid">
-            <label className="drawer-field">
-              <span className="drawer-label">TARGET WORKER BOT</span>
-              <select
-                id="handoff-target-select"
-                name="toBot"
-                className="drawer-select mono"
-                value={handoffTarget}
-                onChange={(e) => setHandoffTarget(e.target.value)}
-                disabled={dispatchingHandoff}
+        <form
+          className="inline-drawer"
+          onSubmit={(e) => void handleHandoffSubmit(e)}
+        >
+          <div className="inline-drawer-inner">
+            <div className="inline-drawer-header">
+              <span className="drawer-title">Delegate 1-hop handoff</span>
+              <button
+                type="button"
+                className="icon-btn-subtle"
+                onClick={() => setActiveDrawer("none")}
+                aria-label="Close handoff drawer"
               >
-                {delegateCandidates.map((candidate) => (
-                  <option key={candidate.id} value={candidate.id}>
-                    {candidate.name} ({candidate.id}) — {candidate.profile}
-                  </option>
-                ))}
-              </select>
-            </label>
+                <X size={14} strokeWidth={1.6} />
+              </button>
+            </div>
+            <div className="drawer-grid">
+              <label className="drawer-field">
+                <span className="drawer-label">Target worker</span>
+                <select
+                  id="handoff-target-select"
+                  name="toBot"
+                  className="drawer-select mono"
+                  value={handoffTarget}
+                  onChange={(e) => setHandoffTarget(e.target.value)}
+                  disabled={dispatchingHandoff}
+                >
+                  {delegateCandidates.map((candidate) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {candidate.name} ({candidate.id}) — {candidate.profile}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <label className="drawer-field">
+                <span className="drawer-label">Allowed paths (optional)</span>
+                <input
+                  id="handoff-paths-input"
+                  name="allowedPaths"
+                  type="text"
+                  className="drawer-input mono"
+                  value={handoffAllowedPaths}
+                  onChange={(e) => setHandoffAllowedPaths(e.target.value)}
+                  placeholder="src/lib.rs, README.md"
+                  disabled={dispatchingHandoff}
+                />
+              </label>
+              <label className="drawer-field">
+                <span className="drawer-label">Tool scope (optional)</span>
+                <input
+                  id="handoff-tools-input"
+                  name="toolScope"
+                  type="text"
+                  className="drawer-input mono"
+                  value={handoffToolScope}
+                  onChange={(e) => setHandoffToolScope(e.target.value)}
+                  placeholder="file_read, file_write"
+                  disabled={dispatchingHandoff}
+                />
+              </label>
+            </div>
             <label className="drawer-field">
-              <span className="drawer-label">ALLOWED PATHS (OPTIONAL, COMMA-SEPARATED)</span>
-              <input
-                id="handoff-paths-input"
-                name="allowedPaths"
-                type="text"
-                className="drawer-input mono"
-                value={handoffAllowedPaths}
-                onChange={(e) => setHandoffAllowedPaths(e.target.value)}
-                placeholder="e.g. src/lib.rs, README.md (no wildcards)"
+              <span className="drawer-label">Assignment</span>
+              <textarea
+                id="handoff-assignment-input"
+                name="assignment"
+                className="drawer-textarea"
+                rows={2}
+                value={handoffAssignment}
+                onChange={(e) => setHandoffAssignment(e.target.value)}
+                placeholder="Describe the concrete task for the worker agent…"
                 disabled={dispatchingHandoff}
               />
             </label>
-            <label className="drawer-field">
-              <span className="drawer-label">TOOL SCOPE (OPTIONAL, COMMA-SEPARATED)</span>
-              <input
-                id="handoff-tools-input"
-                name="toolScope"
-                type="text"
-                className="drawer-input mono"
-                value={handoffToolScope}
-                onChange={(e) => setHandoffToolScope(e.target.value)}
-                placeholder="e.g. file_read, file_write"
-                disabled={dispatchingHandoff}
-              />
-            </label>
-          </div>
-          <label className="drawer-field">
-            <span className="drawer-label">ASSIGNMENT</span>
-            <textarea
-              id="handoff-assignment-input"
-              name="assignment"
-              className="drawer-textarea"
-              rows={2}
-              value={handoffAssignment}
-              onChange={(e) => setHandoffAssignment(e.target.value)}
-              placeholder="Describe the concrete task for the worker bot…"
-              disabled={dispatchingHandoff}
-            />
-          </label>
-          <div className="inline-drawer-footer">
-            <button
-              type="submit"
-              className="btn-xs btn-primary-sm"
-              disabled={dispatchingHandoff || !handoffTarget || !handoffAssignment.trim()}
-            >
-              {dispatchingHandoff ? "Dispatching…" : "Dispatch Handoff"}
-            </button>
+            <div className="inline-drawer-footer">
+              <button
+                type="submit"
+                className="btn-sm btn-primary"
+                disabled={
+                  dispatchingHandoff ||
+                  !handoffTarget ||
+                  !handoffAssignment.trim()
+                }
+              >
+                {dispatchingHandoff ? "Dispatching…" : "Dispatch handoff"}
+              </button>
+            </div>
           </div>
         </form>
       )}
 
       {errorMessage && (
-        <div className="error-banner" role="alert">
-          <span className="mono">{errorMessage}</span>
+        <div className="inline-alert inline-alert-error" role="alert">
+          <div className="inline-alert-content">
+            <AlertTriangle size={14} strokeWidth={1.6} aria-hidden="true" />
+            <span className="mono">{errorMessage}</span>
+          </div>
           <button
             type="button"
-            className="btn-xs btn-ghost"
+            className="icon-btn-subtle"
             onClick={onDismissError}
+            aria-label="Dismiss error"
           >
-            Dismiss
+            <X size={14} strokeWidth={1.6} />
           </button>
         </div>
       )}
 
       {isKilled && (
-        <div className="killed-banner">
-          <span>
-            Bot has been terminated by kill switch. Further prompts and tool
-            executions are blocked.
-          </span>
+        <div className="inline-alert inline-alert-killed">
+          <div className="inline-alert-content">
+            <OctagonX size={14} strokeWidth={1.6} aria-hidden="true" />
+            <span>
+              Agent terminated by kill switch. Prompts and tool executions are
+              blocked.
+            </span>
+          </div>
           {bot && (
             <button
               type="button"
-              className="btn-xs btn-revive-inline"
+              className="btn-xs btn-revive-subtle"
               disabled={isResetting}
               onClick={() => onResetBot(bot.id)}
             >
-              {isResetting ? "Reviving…" : "Revive Bot"}
+              <RotateCcw size={12} strokeWidth={1.6} aria-hidden="true" />
+              <span>{isResetting ? "Reviving…" : "Revive"}</span>
             </button>
           )}
         </div>
       )}
 
-      <div className="chat-transcript" ref={scrollRef}>
-        {!bot ? (
-          <div className="transcript-empty">
-            Select a bot from the left roster to start a session.
-          </div>
-        ) : (
-          <>
-            {messages.length === 0 &&
-              toolCards.length === 0 &&
-              pendingApprovals.length === 0 &&
-              !morningReport &&
-              !handoffResult && (
-                <div className="transcript-empty">
-                  Session ready for <strong>{bot.name}</strong> ({bot.model}).
-                  Send a prompt below.
+      <div className="chat-transcript-scroll" ref={scrollRef}>
+        <div className="chat-transcript-inner">
+          {!bot ? (
+            <div className="transcript-empty">
+              <Layers size={20} strokeWidth={1.5} className="wb-empty-icon" />
+              <div className="wb-empty-title">No agent selected</div>
+              <div className="wb-empty-sub">
+                Choose an agent from the sidebar to begin a session.
+              </div>
+            </div>
+          ) : (
+            <>
+              {messages.length === 0 &&
+                toolCards.length === 0 &&
+                pendingApprovals.length === 0 &&
+                !morningReport &&
+                !handoffResult && (
+                  <div className="transcript-empty">
+                    <div className="transcript-empty-heading">{bot.name}</div>
+                    <div className="wb-empty-sub">
+                      {bot.description || "Session ready."} ·{" "}
+                      <span className="mono nowrap">{bot.model}</span>
+                    </div>
+                  </div>
+                )}
+
+              {messages.map((msg, idx) => {
+                if (msg.role === "tool") {
+                  return null;
+                }
+                const rawContent = msg.content ?? "";
+                const trimmedContent = rawContent.trim();
+                const hasToolCalls = Boolean(
+                  msg.tool_calls && msg.tool_calls.length > 0,
+                );
+
+                if (
+                  msg.role === "assistant" &&
+                  !hasToolCalls &&
+                  isEmptyJsonContinuation(trimmedContent)
+                ) {
+                  return null;
+                }
+
+                const suppressRawJsonText =
+                  msg.role === "assistant" &&
+                  hasToolCalls &&
+                  (trimmedContent.length === 0 ||
+                    isEmptyJsonContinuation(trimmedContent) ||
+                    isRawToolCallJson(trimmedContent));
+
+                const showText =
+                  trimmedContent.length > 0 && !suppressRawJsonText;
+
+                if (!showText && !hasToolCalls) {
+                  return null;
+                }
+
+                if (!showText && hasToolCalls) {
+                  return (
+                    <div key={`${idx}-tool-prop`} className="msg-tool-proposal mono">
+                      <Layers size={13} strokeWidth={1.6} aria-hidden="true" />
+                      <span>
+                        Proposed{" "}
+                        {msg.tool_calls!.map((tc) => tc.function.name).join(", ")}
+                      </span>
+                    </div>
+                  );
+                }
+
+                if (msg.role === "user") {
+                  return (
+                    <div key={`${idx}-user`} className="msg-user-row">
+                      <article className="msg-user-card">
+                        <FormattedMessageContent content={rawContent} />
+                      </article>
+                    </div>
+                  );
+                }
+
+                return (
+                  <article
+                    key={`${idx}-${msg.role}`}
+                    className={`msg-assistant ${
+                      msg.role === "system" ? "msg-system" : ""
+                    }`}
+                  >
+                    <FormattedMessageContent content={rawContent} />
+                    {hasToolCalls && (
+                      <div className="msg-tool-proposal mono">
+                        <Layers size={13} strokeWidth={1.6} aria-hidden="true" />
+                        <span>
+                          Proposed{" "}
+                          {msg.tool_calls!.map((tc) => tc.function.name).join(", ")}
+                        </span>
+                      </div>
+                    )}
+                  </article>
+                );
+              })}
+
+              {toolCards.length > 0 && (
+                <div className="tool-cards-stream">
+                  {toolCards.map((card) => (
+                    <ToolCardView key={card.id} card={card} />
+                  ))}
                 </div>
               )}
 
-            {messages.map((msg, idx) => {
-              if (msg.role === "tool") {
-                return null;
-              }
-              const rawContent = msg.content ?? "";
-              const trimmedContent = rawContent.trim();
-              const hasToolCalls = Boolean(msg.tool_calls && msg.tool_calls.length > 0);
+              {pendingApprovals.length > 0 && (
+                <div className="approvals-stream">
+                  {pendingApprovals.map((approval) => (
+                    <ApprovalCard
+                      key={approval.token_id}
+                      approval={approval}
+                      resolvingToken={resolvingToken}
+                      onApprove={onApprove}
+                      onDeny={onDeny}
+                    />
+                  ))}
+                </div>
+              )}
 
-              if (msg.role === "assistant" && !hasToolCalls && isEmptyJsonContinuation(trimmedContent)) {
-                return null;
-              }
-
-              const suppressRawJsonText =
-                msg.role === "assistant" &&
-                hasToolCalls &&
-                (trimmedContent.length === 0 ||
-                  isEmptyJsonContinuation(trimmedContent) ||
-                  isRawToolCallJson(trimmedContent));
-
-              const showText = trimmedContent.length > 0 && !suppressRawJsonText;
-
-              if (!showText && !hasToolCalls) {
-                return null;
-              }
-
-              if (!showText && hasToolCalls) {
-                return (
-                  <div key={`${idx}-tool-pill`} className="msg-tool-pill mono">
-                    <span className="tool-pill-dot" aria-hidden="true" />
-                    <span>
-                      Proposed tool call
-                      {msg.tool_calls!.length === 1 ? "" : "s"}:{" "}
-                      <strong>
-                        {msg.tool_calls!.map((tc) => tc.function.name).join(", ")}
-                      </strong>
-                    </span>
-                  </div>
-                );
-              }
-
-              return (
-                <article
-                  key={`${idx}-${msg.role}`}
-                  className={`msg-bubble msg-${msg.role}`}
+              {morningReport && morningReport.bot_id === bot.id && (
+                <section
+                  className="report-card"
+                  aria-label="Overnight Morning Report"
                 >
-                  <div className="msg-meta">
-                    <span className="msg-role mono">
-                      {msg.role === "user"
-                        ? "OPERATOR"
-                        : msg.role === "assistant"
-                          ? bot.name.toUpperCase()
-                          : msg.role.toUpperCase()}
-                    </span>
+                  <div className="report-header">
+                    <div className="report-title-group">
+                      <Moon size={14} strokeWidth={1.6} aria-hidden="true" />
+                      <span className="report-title">Morning report</span>
+                      <span className="report-sep" aria-hidden="true">
+                        ·
+                      </span>
+                      <span className="report-status mono">
+                        {morningReport.final_status}
+                      </span>
+                      <span className="report-meta mono tabular">
+                        seq {morningReport.tape_range.start_seq}..
+                        {morningReport.tape_range.end_seq}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn-subtle"
+                      onClick={onDismissMorningReport}
+                      aria-label="Dismiss morning report"
+                    >
+                      <X size={14} strokeWidth={1.6} />
+                    </button>
                   </div>
-                  <FormattedMessageContent content={rawContent} />
-                  {hasToolCalls && (
-                    <div className="msg-tool-calls mono">
-                      Proposed tool call
-                      {msg.tool_calls!.length === 1 ? "" : "s"}:{" "}
-                      {msg.tool_calls!.map((tc) => tc.function.name).join(", ")}
+
+                  {morningReport.completed_tasks.length > 0 && (
+                    <div className="report-section">
+                      <div className="tool-section-label tabular">
+                        Completed tasks ({morningReport.completed_tasks.length})
+                      </div>
+                      <div className="report-list">
+                        {morningReport.completed_tasks.map((task, idx) => (
+                          <div key={idx} className="report-task-item">
+                            <div className="report-task-prompt">
+                              <span>{task.prompt}</span>{" "}
+                              <span className="mono text-muted tabular">
+                                ({task.steps} steps)
+                              </span>
+                            </div>
+                            {task.reply && (
+                              <div className="report-task-reply">
+                                {task.reply}
+                              </div>
+                            )}
+                          </div>
+                        ))}
+                      </div>
                     </div>
                   )}
-                </article>
-              );
-            })}
 
-            {toolCards.length > 0 && (
-              <div className="tool-cards-stream">
-                {toolCards.map((card) => (
-                  <ToolCardView key={card.id} card={card} />
-                ))}
-              </div>
-            )}
-
-            {pendingApprovals.length > 0 && (
-              <div className="approvals-stream">
-                {pendingApprovals.map((approval) => (
-                  <ApprovalCard
-                    key={approval.token_id}
-                    approval={approval}
-                    resolvingToken={resolvingToken}
-                    onApprove={onApprove}
-                    onDeny={onDeny}
-                  />
-                ))}
-              </div>
-            )}
-
-            {morningReport && morningReport.bot_id === bot.id && (
-              <section className="morning-report-card" aria-label="Overnight Morning Report">
-                <div className="report-header">
-                  <div className="report-title-group">
-                    <span className="report-badge">MORNING REPORT</span>
-                    <span className={`tool-status-badge status-pill-${morningReport.final_status === "idle" ? "completed" : "needs_approval"}`}>
-                      {morningReport.final_status}
-                    </span>
-                    <span className="report-meta mono">
-                      tape seq {morningReport.tape_range.start_seq}..{morningReport.tape_range.end_seq}
-                    </span>
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-xs btn-ghost"
-                    onClick={onDismissMorningReport}
-                  >
-                    Dismiss
-                  </button>
-                </div>
-
-                {morningReport.completed_tasks.length > 0 && (
-                  <div className="report-section">
-                    <div className="tool-section-label">
-                      COMPLETED TASKS ({morningReport.completed_tasks.length})
-                    </div>
-                    <div className="report-list">
-                      {morningReport.completed_tasks.map((task, idx) => (
-                        <div key={idx} className="report-task-item">
-                          <div className="report-task-prompt">
-                            <strong>{task.prompt}</strong>{" "}
-                            <span className="mono text-muted">({task.steps} steps)</span>
-                          </div>
-                          {task.reply && (
-                            <div className="report-task-reply">{task.reply}</div>
-                          )}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {morningReport.held_actions.length > 0 && (
-                  <div className="report-section">
-                    <div className="tool-section-label">
-                      HELD FOR APPROVAL ({morningReport.held_actions.length})
-                    </div>
-                    <div className="report-list">
-                      {morningReport.held_actions.map((held) => (
-                        <div key={held.token_id} className="report-held-item mono">
-                          <strong>{held.tool_name}</strong> — {held.reason}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {morningReport.failures.length > 0 && (
-                  <div className="report-section">
-                    <div className="tool-section-label">
-                      FAILURES / HALTS ({morningReport.failures.length})
-                    </div>
-                    <div className="report-list">
-                      {morningReport.failures.map((f, idx) => (
-                        <div key={idx} className="report-failure-item mono">
-                          {f}
-                        </div>
-                      ))}
-                    </div>
-                  </div>
-                )}
-
-                {morningReport.changed_files.length > 0 && (
-                  <div className="report-section">
-                    <div className="tool-section-label">
-                      CHANGED FILES ({morningReport.changed_files.length})
-                    </div>
-                    <div className="changed-files-list">
-                      {morningReport.changed_files.map((file) => {
-                        const isCopied = copiedHash === file.sha256;
-                        return (
-                          <div key={`${file.path}:${file.sha256}`} className="changed-file-row">
-                            <span className="changed-file-path mono" title={file.path}>
-                              {formatDisplayPath(file.path)}
-                            </span>
-                            <div className="changed-file-hash-group">
-                              <span className="changed-file-hash mono" title={file.sha256}>
-                                {file.sha256.slice(0, 16)}…
-                              </span>
-                              <button
-                                type="button"
-                                className={`copy-hash-btn ${isCopied ? "copy-hash-copied" : ""}`}
-                                onClick={() => void handleCopySha(file.sha256)}
-                              >
-                                {isCopied ? "Copied" : "Copy SHA-256"}
-                              </button>
-                            </div>
-                          </div>
-                        );
-                      })}
-                    </div>
-                  </div>
-                )}
-              </section>
-            )}
-
-            {handoffResult && handoffResult.from_bot === bot.id && (
-              <section className="handoff-result-card" aria-label="Handoff Verification Result">
-                <div className="report-header">
-                  <div className="report-title-group">
-                    <span className="lead-badge">HANDOFF</span>
-                    <span className="mono">
-                      {handoffResult.from_bot} → {handoffResult.to_bot}
-                    </span>
-                    {handoffResult.result && (
-                      <span
-                        className={`tool-status-badge status-pill-${
-                          handoffResult.result.status === "verified"
-                            ? "completed"
-                            : handoffResult.result.status === "denied" ||
-                                handoffResult.result.status === "failed"
-                              ? "error"
-                              : "running"
-                        }`}
-                      >
-                        {handoffResult.result.status}
-                      </span>
-                    )}
-                  </div>
-                  <button
-                    type="button"
-                    className="btn-xs btn-ghost"
-                    onClick={onDismissHandoffResult}
-                  >
-                    Dismiss
-                  </button>
-                </div>
-                <div className="report-task-prompt">{handoffResult.assignment}</div>
-                {handoffResult.result && (
-                  <>
-                    <div className="report-task-reply">{handoffResult.result.summary}</div>
-                    {handoffResult.result.evidence_tape_ref && (
-                      <div className="report-meta mono">
-                        evidence: {handoffResult.result.evidence_tape_ref}
+                  {morningReport.held_actions.length > 0 && (
+                    <div className="report-section">
+                      <div className="tool-section-label tabular">
+                        Held for approval ({morningReport.held_actions.length})
                       </div>
-                    )}
-                    {handoffResult.result.changed_paths.length > 0 && (
+                      <div className="report-list">
+                        {morningReport.held_actions.map((held) => (
+                          <div key={held.token_id} className="report-held-item mono">
+                            <strong>{held.tool_name}</strong> — {held.reason}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {morningReport.failures.length > 0 && (
+                    <div className="report-section">
+                      <div className="tool-section-label tabular">
+                        Failures ({morningReport.failures.length})
+                      </div>
+                      <div className="report-list">
+                        {morningReport.failures.map((f, idx) => (
+                          <div key={idx} className="report-failure-item mono">
+                            {f}
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
+                  {morningReport.changed_files.length > 0 && (
+                    <div className="report-section">
+                      <div className="tool-section-label tabular">
+                        Changed files ({morningReport.changed_files.length})
+                      </div>
                       <div className="changed-files-list">
-                        {handoffResult.result.changed_paths.map((file) => {
+                        {morningReport.changed_files.map((file) => {
                           const isCopied = copiedHash === file.sha256;
                           return (
-                            <div key={`${file.path}:${file.sha256}`} className="changed-file-row">
-                              <span className="changed-file-path mono" title={file.path}>
+                            <div
+                              key={`${file.path}:${file.sha256}`}
+                              className="changed-file-row"
+                            >
+                              <span
+                                className="changed-file-path mono"
+                                title={file.path}
+                              >
                                 {formatDisplayPath(file.path)}
                               </span>
                               <div className="changed-file-hash-group">
-                                <span className="changed-file-hash mono" title={file.sha256}>
-                                  {file.sha256.slice(0, 16)}…
+                                <span
+                                  className="changed-file-hash mono tabular"
+                                  title={file.sha256}
+                                >
+                                  {file.sha256.slice(0, 12)}
                                 </span>
                                 <button
                                   type="button"
-                                  className={`copy-hash-btn ${isCopied ? "copy-hash-copied" : ""}`}
+                                  className={`copy-icon-btn ${
+                                    isCopied ? "copy-icon-copied" : ""
+                                  }`}
                                   onClick={() => void handleCopySha(file.sha256)}
                                 >
-                                  {isCopied ? "Copied" : "Copy SHA-256"}
+                                  {isCopied ? (
+                                    <Check size={12} strokeWidth={1.8} />
+                                  ) : (
+                                    <Copy size={12} strokeWidth={1.6} />
+                                  )}
+                                  <span>{isCopied ? "Copied" : "SHA-256"}</span>
                                 </button>
                               </div>
                             </div>
                           );
                         })}
                       </div>
-                    )}
-                  </>
-                )}
-              </section>
-            )}
+                    </div>
+                  )}
+                </section>
+              )}
 
-            {(sending || runningOvernight || dispatchingHandoff) && (
-              <div className="working-indicator mono">
-                <span className="status-dot status-working" />
-                {runningOvernight
-                  ? "Running autonomous overnight batch…"
-                  : dispatchingHandoff
-                    ? "Executing scoped 1-hop handoff…"
-                    : "Running turn on local model…"}
-              </div>
-            )}
-          </>
-        )}
+              {handoffResult && handoffResult.from_bot === bot.id && (
+                <section
+                  className="report-card"
+                  aria-label="Handoff Verification Result"
+                >
+                  <div className="report-header">
+                    <div className="report-title-group">
+                      <ArrowUpRight
+                        size={14}
+                        strokeWidth={1.6}
+                        aria-hidden="true"
+                      />
+                      <span className="report-title">Handoff</span>
+                      <span className="mono text-secondary">
+                        {handoffResult.from_bot} → {handoffResult.to_bot}
+                      </span>
+                      {handoffResult.result && (
+                        <span className="report-status mono">
+                          {handoffResult.result.status}
+                        </span>
+                      )}
+                    </div>
+                    <button
+                      type="button"
+                      className="icon-btn-subtle"
+                      onClick={onDismissHandoffResult}
+                      aria-label="Dismiss handoff result"
+                    >
+                      <X size={14} strokeWidth={1.6} />
+                    </button>
+                  </div>
+                  <div className="report-task-prompt">
+                    {handoffResult.assignment}
+                  </div>
+                  {handoffResult.result && (
+                    <>
+                      <div className="report-task-reply">
+                        {handoffResult.result.summary}
+                      </div>
+                      {handoffResult.result.evidence_tape_ref && (
+                        <div className="report-meta mono">
+                          evidence: {handoffResult.result.evidence_tape_ref}
+                        </div>
+                      )}
+                      {handoffResult.result.changed_paths.length > 0 && (
+                        <div className="changed-files-list">
+                          {handoffResult.result.changed_paths.map((file) => {
+                            const isCopied = copiedHash === file.sha256;
+                            return (
+                              <div
+                                key={`${file.path}:${file.sha256}`}
+                                className="changed-file-row"
+                              >
+                                <span
+                                  className="changed-file-path mono"
+                                  title={file.path}
+                                >
+                                  {formatDisplayPath(file.path)}
+                                </span>
+                                <div className="changed-file-hash-group">
+                                  <span
+                                    className="changed-file-hash mono tabular"
+                                    title={file.sha256}
+                                  >
+                                    {file.sha256.slice(0, 12)}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    className={`copy-icon-btn ${
+                                      isCopied ? "copy-icon-copied" : ""
+                                    }`}
+                                    onClick={() => void handleCopySha(file.sha256)}
+                                  >
+                                    {isCopied ? (
+                                      <Check size={12} strokeWidth={1.8} />
+                                    ) : (
+                                      <Copy size={12} strokeWidth={1.6} />
+                                    )}
+                                    <span>{isCopied ? "Copied" : "SHA-256"}</span>
+                                  </button>
+                                </div>
+                              </div>
+                            );
+                          })}
+                        </div>
+                      )}
+                    </>
+                  )}
+                </section>
+              )}
+
+              {(sending || runningOvernight || dispatchingHandoff) && (
+                <div className="working-indicator">
+                  <Loader2
+                    size={14}
+                    strokeWidth={1.6}
+                    className="spin-icon"
+                    aria-hidden="true"
+                  />
+                  <span>
+                    {runningOvernight
+                      ? "Running autonomous overnight batch…"
+                      : dispatchingHandoff
+                        ? "Executing scoped 1-hop handoff…"
+                        : "Generating response…"}
+                  </span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
       </div>
 
-      <form className="chat-composer" onSubmit={handleSubmit}>
-        <textarea
-          id="chat-composer"
-          name="message"
-          className="composer-input"
-          rows={2}
-          value={input}
-          onChange={(e) => setInput(e.target.value)}
-          onKeyDown={handleKeyDown}
-          disabled={inputDisabled}
-          placeholder={
-            !bot
-              ? "Select a bot to begin…"
-              : isKilled
-                ? "Bot is killed — click Revive to resume"
-                : isWaitingApproval
-                  ? "Resolve pending inline approval above before sending a new prompt…"
-                  : `Message ${bot.name}… (Enter to send, Shift+Enter for newline)`
-          }
-        />
-        <button type="submit" className="composer-send" disabled={inputDisabled || !input.trim()}>
-          {sending ? "Sending…" : "Send"}
-        </button>
-      </form>
+      <div className="composer-dock">
+        <form className="composer-card" onSubmit={handleSubmit}>
+          <textarea
+            id="chat-composer"
+            name="message"
+            className="composer-input"
+            rows={2}
+            value={input}
+            onChange={(e) => setInput(e.target.value)}
+            onKeyDown={handleKeyDown}
+            disabled={inputDisabled}
+            placeholder={
+              !bot
+                ? "Select an agent to begin…"
+                : isKilled
+                  ? "Agent is stopped — click Revive to resume"
+                  : isWaitingApproval
+                    ? "Resolve the pending approval above before continuing…"
+                    : `Message ${bot.name}…`
+            }
+          />
+          <div className="composer-footer">
+            <span className="composer-hint">
+              Enter to send · Shift+Enter newline
+            </span>
+            <button
+              type="submit"
+              className="composer-send-btn"
+              disabled={inputDisabled || !input.trim()}
+              aria-label="Send message"
+              title="Send message (Enter)"
+            >
+              {sending ? (
+                <Loader2 size={15} strokeWidth={2} className="spin-icon" />
+              ) : (
+                <ArrowUp size={15} strokeWidth={2} />
+              )}
+            </button>
+          </div>
+        </form>
+      </div>
     </main>
   );
 }

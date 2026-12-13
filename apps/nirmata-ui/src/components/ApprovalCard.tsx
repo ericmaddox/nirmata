@@ -1,3 +1,4 @@
+import { AlertTriangle, ShieldAlert } from "lucide-react";
 import type { PendingApproval } from "../types";
 import { formatDisplayPath } from "../utils";
 
@@ -31,61 +32,80 @@ export function ApprovalCard({
     >
       <div className="approval-header">
         <div className="approval-title-group">
-          <span className="approval-pill">APPROVAL REQUIRED</span>
+          <ShieldAlert
+            size={15}
+            strokeWidth={1.6}
+            className="approval-icon"
+            aria-hidden="true"
+          />
+          <span className="approval-title">Approval required</span>
+          <span className="approval-sep" aria-hidden="true">
+            ·
+          </span>
           <span className="approval-tool mono">{approval.tool_name}</span>
         </div>
-        <span className="approval-token mono" title={approval.token_id}>
-          token:{approval.token_id.slice(0, 12)}
+        <span className="approval-token mono tabular" title={approval.token_id}>
+          {approval.token_id.slice(0, 10)}
         </span>
       </div>
 
       <p className="approval-reason">{approval.reason}</p>
 
       {approval.is_repaired && (
-        <div className="repaired-warning">
-          <strong>JSON REPAIR APPLIED:</strong> The model emitted malformed JSON
-          arguments that were repaired before policy binding. Inspect the exact
-          bound values below before approving.
+        <div className="repaired-notice">
+          <AlertTriangle size={14} strokeWidth={1.6} aria-hidden="true" />
+          <span>
+            Model emitted malformed JSON arguments that were repaired prior to
+            policy binding. Verify the exact bound values below.
+          </span>
         </div>
       )}
 
-      {approval.argv && approval.argv.length > 0 && (
-        <div className="approval-section">
-          <div className="tool-section-label">BOUND ARGV</div>
-          <pre className="code-block mono">{approval.argv.join(" ")}</pre>
-        </div>
-      )}
+      <div className="approval-kv-grid">
+        {approval.argv && approval.argv.length > 0 && (
+          <div className="approval-kv-row">
+            <span className="approval-kv-key">Command</span>
+            <pre className="code-surface mono approval-kv-val">
+              {approval.argv.join(" ")}
+            </pre>
+          </div>
+        )}
 
-      {approval.resolved_paths.length > 0 && (
-        <div className="approval-section">
-          <div className="tool-section-label">RESOLVED PATHS</div>
-          <ul className="resolved-paths-list mono">
-            {approval.resolved_paths.map((p) => (
-              <li key={p} title={p}>
-                {formatDisplayPath(p)}
-              </li>
-            ))}
-          </ul>
-        </div>
-      )}
+        {approval.resolved_paths.length > 0 && (
+          <div className="approval-kv-row">
+            <span className="approval-kv-key">
+              {approval.resolved_paths.length === 1 ? "Path" : "Paths"}
+            </span>
+            <ul className="resolved-paths-list mono approval-kv-val">
+              {approval.resolved_paths.map((p) => (
+                <li key={p} title={p}>
+                  {formatDisplayPath(p)}
+                </li>
+              ))}
+            </ul>
+          </div>
+        )}
 
-      <div className="approval-section">
-        <div className="tool-section-label">BOUND ARGUMENTS</div>
-        <pre className="code-block mono">{formatJson(approval.raw_args)}</pre>
+        <div className="approval-kv-row">
+          <span className="approval-kv-key">Arguments</span>
+          <pre className="code-surface mono approval-kv-val">
+            {formatJson(approval.raw_args)}
+          </pre>
+        </div>
       </div>
 
       <div className="approval-actions">
         <button
           type="button"
-          className="btn-approve"
+          className="btn-primary approval-approve-btn"
           disabled={busy}
           onClick={() => onApprove(approval.token_id)}
         >
-          {busy ? "Working…" : "Approve & Execute"}
+          {busy ? "Executing…" : "Approve & execute"}
         </button>
         <button
           type="button"
-          className="btn-deny"
+          className="btn-ghost approval-deny-btn"
           disabled={busy}
           onClick={() => onDeny(approval.token_id)}
         >
