@@ -20,6 +20,7 @@ use crate::computer_control::{ComputerControlTool, VmIsolationStatus};
 use crate::error::ToolError;
 use crate::exec_tools::{ArgvExecTool, PythonTool, ShellTool};
 use crate::fs_tools::{FileEditTool, FileReadTool, FileWriteTool, SearchFilesTool};
+use crate::handoff_tool::HandoffTool;
 use crate::web_tools::WebFetchTool;
 
 /// Declarative metadata and JSON Schema for a registered tool.
@@ -343,7 +344,8 @@ impl ToolRegistry {
 
     /// Creates a [`ToolRegistry`] pre-populated with all built-in Nirmata tools:
     /// `file_read`, `file_write`, `file_edit`, `search_files`, `argv_exec`,
-    /// `shell`, `python`, `web_fetch`, `browser_control`, and `computer_control`.
+    /// `shell`, `python`, `web_fetch`, `browser_control`, `computer_control`,
+    /// and `handoff`.
     ///
     /// Note: `browser_control` and `computer_control` are opt-in External/Destructive
     /// tools and are never enabled in default worker bot profiles.
@@ -360,6 +362,7 @@ impl ToolRegistry {
         registry.register(Arc::new(WebFetchTool));
         registry.register(Arc::new(BrowserTool::with_cdp_from_env()));
         registry.register(Arc::new(ComputerControlTool::with_unavailable_driver()));
+        registry.register(Arc::new(HandoffTool));
         registry
     }
 

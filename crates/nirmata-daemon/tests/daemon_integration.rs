@@ -1049,3 +1049,276 @@ async fn reset_bot_and_reset_all_revive_killed_populated_bots_for_new_chat_turns
 
     server_handle.abort();
 }
+
+/// Test 9: Coordinator autonomously delegates to Forge via the in-loop `handoff` tool,
+/// receives Forge's evidenced `HandoffResult` (including `delegated.txt` SHA-256), and
+/// synthesizes the final Chief-of-Staff summary.
+#[tokio::test]
+async fn coordinator_autonomously_delegates_to_forge_via_handoff_tool_and_reports_evidence() {
+    let tmp = TempDir::new().unwrap();
+    let coord_ws = tmp.path().join("coord-ws");
+    let forge_ws = tmp.path().join("forge-ws");
+    fs::create_dir_all(&coord_ws).unwrap();
+    fs::create_dir_all(&forge_ws).unwrap();
+
+    let coord_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &coord_ws,
+        &["file_read", "handoff"],
+        &[],
+    );
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &forge_ws,
+        &["file_read", "file_write"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // 1. Coordinator calls `handoff` targeting `forge`
+        ScriptedResponse::tool_call(
+            "tc-handoff-1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Create delegated.txt with content 'delegated ok'","tool_scope":["file_write"],"claims_to_verify":["delegated.txt exists"]}"#,
+        ),
+        // 2. Forge calls `file_write` for `delegated.txt`
+        ScriptedResponse::tool_call(
+            "tc-forge-write",
+            "file_write",
+            r#"{"path":"delegated.txt","content":"delegated ok\n"}"#,
+        ),
+        // 3. Forge replies with summary
+        ScriptedResponse::text("Created delegated.txt with verified content."),
+        // 4. Coordinator receives Forge's HandoffResult and replies with Chief-of-Staff summary
+        ScriptedResponse::text(
+            "Chief-of-Staff briefing: Forge created delegated.txt and verified its SHA-256 digest.",
+        ),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&coord_dir, coord_ws).unwrap();
+    state.load_bot_folder(&forge_dir, forge_ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "Delegate creating delegated.txt to forge and report back." }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let delegated_file = forge_ws.join("delegated.txt");
+    assert!(delegated_file.is_file(), "Forge workspace must have delegated.txt on disk");
+    assert_eq!(fs::read_to_string(&delegated_file).unwrap(), "delegated ok\n");
+    let expected_sha = compute_file_sha256(&delegated_file).unwrap();
+
+    match turn {
+        TurnResult::Completed {
+            reply,
+            changed_files,
+            ..
+        } => {
+            assert!(reply.contains("Chief-of-Staff"));
+            assert!(reply.contains("delegated.txt"));
+            assert_eq!(changed_files.len(), 1);
+            assert_eq!(changed_files[0].path, "delegated.txt");
+            assert_eq!(changed_files[0].sha256, expected_sha);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // Coordinator's session should have a completed `handoff` ToolCard and tool_result with Forge's SHA-256
+    let coord_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(coord_session.status, BotStatus::Idle);
+    let handoff_card = coord_session
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("Coordinator should have a handoff tool card");
+    assert_eq!(handoff_card.status, "completed");
+    let card_output = handoff_card
+        .output
+        .as_deref()
+        .expect("handoff tool card should carry output");
+    assert!(card_output.contains(&expected_sha));
+    assert!(card_output.contains("forge#seq="));
+
+    // Coordinator's tape must contain HandoffDispatched + HandoffCompleted and pass hash-chain verification
+    let coord_tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/coordinator/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(coord_tape.chain_valid);
+    assert!(TapeLog::verify_events(&coord_tape.events).is_ok());
+    assert!(coord_tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::HandoffDispatched));
+    assert!(coord_tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::HandoffCompleted));
+
+    // Forge's tape must be valid and record ToolExecuted for file_write
+    let forge_tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/forge/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(forge_tape.chain_valid);
+    assert!(TapeLog::verify_events(&forge_tape.events).is_ok());
+    assert!(forge_tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::ToolExecuted));
+
+    server_handle.abort();
+}
+
+/// Test 10: A `BotRole::Worker` bot attempting to call `handoff` is denied fail-closed,
+/// enforcing the 1-hop Lead-only ceiling even if `handoff` is listed in `tools.enabled`.
+#[tokio::test]
+async fn worker_bot_is_denied_handoff_tool_enforcing_one_hop_ceiling() {
+    let tmp = TempDir::new().unwrap();
+    let ws1 = tmp.path().join("worker1-ws");
+    let ws2 = tmp.path().join("worker2-ws");
+    fs::create_dir_all(&ws1).unwrap();
+    fs::create_dir_all(&ws2).unwrap();
+
+    // Even if `handoff` is explicitly enabled in worker-1's bot.toml, it must be denied fail-closed.
+    let worker1_dir = create_bot_dir(
+        tmp.path(),
+        "worker-1",
+        "worker",
+        "workspace_writer",
+        &ws1,
+        &["file_read", "handoff"],
+        &[],
+    );
+    let worker2_dir = create_bot_dir(
+        tmp.path(),
+        "worker-2",
+        "worker",
+        "workspace_writer",
+        &ws2,
+        &["file_write"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-illegal-handoff",
+            "handoff",
+            r#"{"to_bot":"worker-2","assignment":"Create forbidden.txt"}"#,
+        ),
+        ScriptedResponse::text("Understood, workers cannot invoke handoff."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&worker1_dir, ws1).unwrap();
+    state.load_bot_folder(&worker2_dir, ws2.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/worker-1/chat"))
+        .json(&json!({ "message": "Try delegating to worker-2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    // worker-1's tool card must show `handoff` denied with 1-hop ceiling reason
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/worker-1/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let denied_card = session
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("worker-1 should have a handoff tool card");
+    assert_eq!(denied_card.status, "denied");
+    assert!(denied_card
+        .output
+        .as_deref()
+        .is_some_and(|s| s.contains("1-hop ceiling")));
+
+    // worker-1's tape must log ToolDenied and never HandoffDispatched
+    let tape1: BotTapeResponse = http
+        .get(format!("{base}/api/bots/worker-1/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape1.chain_valid);
+    assert!(tape1
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::ToolDenied));
+    assert!(!tape1
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::HandoffDispatched));
+
+    // worker-2 must never have been invoked
+    assert!(!ws2.join("forbidden.txt").exists());
+    let session2: BotSessionResponse = http
+        .get(format!("{base}/api/bots/worker-2/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(session2.messages.is_empty());
+
+    server_handle.abort();
+}

@@ -76,6 +76,7 @@ pub(crate) struct PendingApprovalRecord {
     pub collected_changed_files: Vec<ChangedFile>,
     pub allowed_paths_override: Option<Vec<PathBuf>>,
     pub tool_scope_override: Option<Vec<String>>,
+    pub is_delegated: bool,
 }
 
 /// Visual card representing a single tool invocation in the workbench/chat timeline.
@@ -963,6 +964,7 @@ allowed_paths = ["{ws_escaped}"]
                 collected_changed_files: Vec::new(),
                 allowed_paths_override: None,
                 tool_scope_override: None,
+                is_delegated: false,
             },
         );
         state.trigger_bot_kill("bot-1", "test kill").unwrap();

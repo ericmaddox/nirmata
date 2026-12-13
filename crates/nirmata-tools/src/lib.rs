@@ -7,6 +7,7 @@ pub mod computer_control;
 pub mod error;
 pub mod exec_tools;
 pub mod fs_tools;
+pub mod handoff_tool;
 pub mod registry;
 pub mod web_tools;
 
@@ -20,6 +21,7 @@ pub use computer_control::{
 pub use error::ToolError;
 pub use exec_tools::{ArgvExecTool, PythonTool, ShellTool};
 pub use fs_tools::{FileEditTool, FileReadTool, FileWriteTool, SearchFilesTool};
+pub use handoff_tool::HandoffTool;
 pub use registry::{
     compute_bytes_sha256, compute_file_sha256, Tool, ToolContext, ToolExecutionOutcome,
     ToolOutput, ToolRegistry, ToolSpec,

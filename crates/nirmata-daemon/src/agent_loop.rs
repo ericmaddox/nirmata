@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use nirmata_core::{
-    redact_secrets, BotFolder, ChangedFile, HandoffRequest, HandoffResult, HandoffStatus,
+    redact_secrets, BotFolder, BotRole, ChangedFile, HandoffRequest, HandoffResult, HandoffStatus,
     MemoryProvenance, PolicyDecision, RiskClass, TapeEventType,
 };
 use nirmata_model::{
@@ -14,7 +14,7 @@ use nirmata_model::{
     CONTENT_REPAIRED_CALL_PREFIX,
 };
 use nirmata_policy::{classify_argv, ToolProposal};
-use nirmata_tools::{ToolExecutionOutcome, ToolOutput, ToolRegistry};
+use nirmata_tools::{ToolContext, ToolExecutionOutcome, ToolOutput, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use uuid::Uuid;
@@ -69,6 +69,16 @@ pub enum TurnResult {
 /// authoritative system prompt.
 #[must_use]
 pub fn build_system_prompt(bot: &BotRuntime) -> String {
+    build_system_prompt_with_workers(bot, &[])
+}
+
+/// Builds the system prompt for a bot, additionally injecting an `# Available Workers`
+/// roster hint when the bot has [`BotRole::Lead`] and at least one worker is loaded.
+#[must_use]
+pub(crate) fn build_system_prompt_with_workers(
+    bot: &BotRuntime,
+    available_workers: &[(String, String)],
+) -> String {
     let mut sections = Vec::new();
 
     if !bot.folder.soul.trim().is_empty() {
@@ -99,12 +109,50 @@ pub fn build_system_prompt(bot: &BotRuntime) -> String {
         sections.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
     }
 
+    if bot.folder.config.bot.role == BotRole::Lead && !available_workers.is_empty() {
+        let worker_lines: Vec<String> = available_workers
+            .iter()
+            .map(|(id, desc)| format!("- {id}: {desc}"))
+            .collect();
+        sections.push(format!(
+            "# Available Workers\n\n{}\n\nUse the `handoff` tool with `to_bot` and `assignment` to delegate tasks to a worker and review their evidenced result.",
+            worker_lines.join("\n")
+        ));
+    }
+
     sections.push(
         "# Workspace Rules\n\nUse relative paths (for example `README.md`, `test.txt`, or `.`) for files inside your workspace. Only call tools when the user's request actually requires reading, editing, searching, or running something; answer greetings and general conversation directly in plain text without calling tools."
             .to_string(),
     );
 
     sections.join("\n\n")
+}
+
+/// Collects a sorted `(bot_id, one_line_description)` list of all loaded [`BotRole::Worker`]
+/// bots, excluding `exclude_bot_id` so the caller never acquires nested bot mutex locks.
+fn collect_available_workers(state: &DaemonState, exclude_bot_id: &str) -> Vec<(String, String)> {
+    let Ok(guard) = state.bots.read() else {
+        return Vec::new();
+    };
+    let mut workers = Vec::new();
+    for (id, arc) in guard.iter() {
+        if id == exclude_bot_id {
+            continue;
+        }
+        if let Ok(other) = arc.lock() {
+            if other.folder.config.bot.role == BotRole::Worker {
+                let desc = other.folder.config.bot.description.trim();
+                let summary = if desc.is_empty() {
+                    other.folder.config.bot.name.trim().to_string()
+                } else {
+                    desc.lines().next().unwrap_or(desc).trim().to_string()
+                };
+                workers.push((id.clone(), summary));
+            }
+        }
+    }
+    workers.sort_by(|a, b| a.0.cmp(&b.0));
+    workers
 }
 
 /// Builds OpenAI-compatible [`ToolDefinition`]s for the bot's enabled tools.
@@ -126,7 +174,7 @@ pub async fn run_bot_turn(
     bot_id: &str,
     user_message: &str,
 ) -> Result<TurnResult, DaemonError> {
-    run_scoped_bot_turn(state, bot_id, user_message, None, None, false).await
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, false, false).await
 }
 
 /// Executes a single autonomous overnight turn on `bot_id`.
@@ -140,7 +188,7 @@ pub(crate) async fn run_overnight_turn(
     bot_id: &str,
     user_message: &str,
 ) -> Result<TurnResult, DaemonError> {
-    run_scoped_bot_turn(state, bot_id, user_message, None, None, true).await
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, true, false).await
 }
 
 /// Internal entry point shared by [`run_bot_turn`], [`run_overnight_turn`], and [`execute_handoff`].
@@ -151,6 +199,7 @@ async fn run_scoped_bot_turn(
     allowed_paths_override: Option<Vec<PathBuf>>,
     tool_scope_override: Option<Vec<String>>,
     overnight_mode: bool,
+    is_delegated: bool,
 ) -> Result<TurnResult, DaemonError> {
     if state.is_global_killed() {
         return Err(DaemonError::BotKilled(
@@ -199,6 +248,7 @@ async fn run_scoped_bot_turn(
         allowed_paths_override,
         tool_scope_override,
         overnight_mode,
+        is_delegated,
     )
     .await
 }
@@ -274,10 +324,22 @@ pub async fn resolve_approval(
             status: BotStatus::Working,
         });
 
-        let exec_res = state
-            .tool_registry
-            .execute(&ctx, &record.approval.proposal, Some(token_id))
-            .await;
+        let exec_res = if record.approval.tool_name.trim().eq_ignore_ascii_case("handoff") {
+            execute_handoff_tool_proposal(
+                &state,
+                &bot_id,
+                &ctx,
+                &record.approval.proposal,
+                Some(token_id),
+                record.is_delegated,
+            )
+            .await
+        } else {
+            state
+                .tool_registry
+                .execute(&ctx, &record.approval.proposal, Some(token_id))
+                .await
+        };
 
         let halt_opt = handle_tool_execution_result(
             &state,
@@ -360,11 +422,13 @@ pub async fn resolve_approval(
         record.allowed_paths_override,
         record.tool_scope_override,
         false,
+        record.is_delegated,
     )
     .await
 }
 
 /// Core step loop shared between [`run_scoped_bot_turn`] and [`resolve_approval`].
+#[allow(clippy::too_many_arguments)]
 async fn drive_agent_loop(
     state: Arc<DaemonState>,
     bot_id: &str,
@@ -373,6 +437,7 @@ async fn drive_agent_loop(
     allowed_paths_override: Option<Vec<PathBuf>>,
     tool_scope_override: Option<Vec<String>>,
     overnight_mode: bool,
+    is_delegated: bool,
 ) -> Result<TurnResult, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
 
@@ -388,6 +453,7 @@ async fn drive_agent_loop(
                 allowed_paths_override.as_ref(),
                 tool_scope_override.as_ref(),
                 overnight_mode,
+                is_delegated,
             )
             .await?
             {
@@ -401,6 +467,9 @@ async fn drive_agent_loop(
                 "global kill switch is active".to_string(),
             ));
         }
+
+        // Collect available workers before locking `bot_arc` to avoid nested bot mutex locks.
+        let available_workers = collect_available_workers(&state, bot_id);
 
         let (chat_req, steps_after_record) = {
             let mut bot = bot_arc
@@ -455,7 +524,7 @@ async fn drive_agent_loop(
             }
 
             // Compact conversation history if context budget >= 80%.
-            let sys_prompt = build_system_prompt(&bot);
+            let sys_prompt = build_system_prompt_with_workers(&bot, &available_workers);
             let mut full_messages = Vec::with_capacity(bot.messages.len() + 1);
             full_messages.push(ChatMessage::system(sys_prompt));
             full_messages.extend(bot.messages.iter().cloned());
@@ -552,6 +621,7 @@ async fn drive_agent_loop(
             allowed_paths_override.as_ref(),
             tool_scope_override.as_ref(),
             overnight_mode,
+            is_delegated,
         )
         .await?
         {
@@ -563,6 +633,7 @@ async fn drive_agent_loop(
 /// Processes a batch of [`ToolCall`]s returned by an assistant message.
 ///
 /// Returns `Ok(Some(TurnResult))` if execution paused for approval or halted on a guardrail.
+#[allow(clippy::too_many_arguments)]
 async fn process_tool_calls(
     state: &Arc<DaemonState>,
     bot_id: &str,
@@ -571,6 +642,7 @@ async fn process_tool_calls(
     allowed_paths_override: Option<&Vec<PathBuf>>,
     tool_scope_override: Option<&Vec<String>>,
     overnight_mode: bool,
+    is_delegated: bool,
 ) -> Result<Option<TurnResult>, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
     let secrets = state.redaction_secrets_snapshot();
@@ -905,6 +977,7 @@ async fn process_tool_calls(
                         collected_changed_files: collected_changed_files.clone(),
                         allowed_paths_override: allowed_paths_override.cloned(),
                         tool_scope_override: tool_scope_override.cloned(),
+                        is_delegated,
                     },
                 );
             }
@@ -926,11 +999,24 @@ async fn process_tool_calls(
             }));
         }
 
-        // 3. Execute through ToolRegistry (which runs fail-closed PolicyEngine::evaluate).
-        let outcome_res = state
-            .tool_registry
-            .execute(&ctx, &prepared_proposal, None)
-            .await;
+        // 3. Execute through ToolRegistry (which runs fail-closed PolicyEngine::evaluate),
+        // or intercept `handoff` for in-loop 1-hop Lead-to-Worker delegation.
+        let outcome_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
+            execute_handoff_tool_proposal(
+                state,
+                bot_id,
+                &ctx,
+                &prepared_proposal,
+                None,
+                is_delegated,
+            )
+            .await
+        } else {
+            state
+                .tool_registry
+                .execute(&ctx, &prepared_proposal, None)
+                .await
+        };
 
         match outcome_res {
             Ok(ToolExecutionOutcome::NeedsApproval {
@@ -1015,6 +1101,7 @@ async fn process_tool_calls(
                             collected_changed_files: collected_changed_files.clone(),
                             allowed_paths_override: allowed_paths_override.cloned(),
                             tool_scope_override: tool_scope_override.cloned(),
+                            is_delegated,
                         },
                     );
                 }
@@ -1395,6 +1482,164 @@ fn record_executed_output(
     Ok(halt_result)
 }
 
+/// Extracts an optional `Vec<String>` parameter from tool JSON arguments.
+fn extract_optional_string_list(
+    raw_args: &serde_json::Value,
+    field: &str,
+) -> Result<Vec<String>, nirmata_tools::ToolError> {
+    let Some(val) = raw_args.get(field) else {
+        return Ok(Vec::new());
+    };
+    if val.is_null() {
+        return Ok(Vec::new());
+    }
+    let arr = val.as_array().ok_or_else(|| {
+        nirmata_tools::ToolError::InvalidArguments(format!(
+            "parameter '{field}' must be an array of strings"
+        ))
+    })?;
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let s = item.as_str().ok_or_else(|| {
+            nirmata_tools::ToolError::InvalidArguments(format!(
+                "parameter '{field}[{idx}]' must be a string"
+            ))
+        })?;
+        let trimmed = s.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// Intercepts an in-loop `handoff` tool call, enforces strict Lead-only & 1-hop ceiling,
+/// evaluates [`nirmata_policy::PolicyEngine`] (so repaired JSON pauses for human approval),
+/// and delegates to [`execute_handoff`] via `Box::pin`.
+async fn execute_handoff_tool_proposal(
+    state: &Arc<DaemonState>,
+    bot_id: &str,
+    ctx: &ToolContext,
+    proposal: &ToolProposal,
+    approval_token: Option<&str>,
+    is_delegated: bool,
+) -> Result<ToolExecutionOutcome, nirmata_tools::ToolError> {
+    // 1. Strict 1-hop & Lead-only enforcement (fail-closed before policy or execution).
+    if ctx.bot_config.bot.role != BotRole::Lead || is_delegated {
+        return Ok(ToolExecutionOutcome::Denied {
+            reason: "handoff is restricted to Lead bots at hop 0 (1-hop ceiling)".to_string(),
+        });
+    }
+
+    // 2. Validate proposal arguments through the registered `handoff` tool.
+    let prepared = match state.tool_registry.get(&proposal.tool_name) {
+        Some(tool) => tool.prepare_proposal(ctx, proposal)?,
+        None => {
+            return Err(nirmata_tools::ToolError::ToolNotFound(
+                proposal.tool_name.clone(),
+            ))
+        }
+    };
+
+    // 3. Evaluate fail-closed PolicyEngine (e.g., tool allowlist & repaired-JSON approval).
+    let decision = state.policy_engine.evaluate(
+        &ctx.bot_config,
+        &ctx.bot_folder_root,
+        &prepared,
+        ctx.sandbox_enforced(),
+        approval_token,
+    );
+
+    match decision {
+        PolicyDecision::Deny { reason } => return Ok(ToolExecutionOutcome::Denied { reason }),
+        PolicyDecision::Ask {
+            approval_token,
+            reason,
+        } => {
+            return Ok(ToolExecutionOutcome::NeedsApproval {
+                approval_token,
+                reason,
+            });
+        }
+        PolicyDecision::Allow => {}
+    }
+
+    // 4. Construct HandoffRequest and invoke execute_handoff via Box::pin (async recursion).
+    let to_bot = prepared
+        .raw_args
+        .get("to_bot")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            nirmata_tools::ToolError::InvalidArguments(
+                "missing or empty required string parameter 'to_bot'".to_string(),
+            )
+        })?
+        .to_string();
+
+    let assignment = prepared
+        .raw_args
+        .get("assignment")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            nirmata_tools::ToolError::InvalidArguments(
+                "missing or empty required string parameter 'assignment'".to_string(),
+            )
+        })?
+        .to_string();
+
+    let allowed_paths = extract_optional_string_list(&prepared.raw_args, "allowed_paths")?;
+    let tool_scope = extract_optional_string_list(&prepared.raw_args, "tool_scope")?;
+    let claims_to_verify = extract_optional_string_list(&prepared.raw_args, "claims_to_verify")?;
+
+    let req = HandoffRequest {
+        handoff_id: Uuid::new_v4(),
+        parent_session_id: Uuid::new_v4(),
+        from_bot: bot_id.to_string(),
+        to_bot,
+        assignment,
+        allowed_paths,
+        tool_scope,
+        deadline_utc: None,
+        claims_to_verify,
+        result: None,
+    };
+
+    let completed = Box::pin(execute_handoff(Arc::clone(state), req))
+        .await
+        .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
+
+    let res = completed.result.ok_or_else(|| {
+        nirmata_tools::ToolError::ExecutionFailed(
+            "handoff completed without a HandoffResult".to_string(),
+        )
+    })?;
+
+    let success = matches!(res.status, HandoffStatus::Verified);
+    let output_payload = json!({
+        "handoff_id": completed.handoff_id,
+        "from_bot": completed.from_bot,
+        "to_bot": completed.to_bot,
+        "status": res.status,
+        "summary": res.summary,
+        "changed_paths": res.changed_paths,
+        "evidence_tape_ref": res.evidence_tape_ref,
+    });
+    let output_str = serde_json::to_string_pretty(&output_payload)
+        .unwrap_or_else(|_| output_payload.to_string());
+
+    Ok(ToolExecutionOutcome::Executed(ToolOutput {
+        success,
+        output: output_str,
+        exit_code: None,
+        changed_files: res.changed_paths,
+        risk_class: RiskClass::ReadOnly,
+    }))
+}
+
 /// Executes a validated 1-hop handoff from `req.from_bot` to `req.to_bot`.
 ///
 /// Logs `HandoffDispatched`, runs a scoped turn on `to_bot` (never expanding permissions
@@ -1477,6 +1722,7 @@ pub async fn execute_handoff(
         scoped_paths,
         tool_scope_override,
         false,
+        true,
     )
     .await;
 
@@ -1967,5 +2213,137 @@ allowed_paths = ["{ws_escaped}"]
         let exported_mem = fs::read_to_string(dest_full.join("memory").join("memory.jsonl")).unwrap();
         assert!(!exported_mem.contains("ghp_supersecretvalue12345"));
         assert!(exported_mem.contains(nirmata_core::REDACTION_MARKER));
+    }
+
+    fn make_lead_folder(dir: &Path, id: &str, workspace: &Path, tools: &[&str]) -> PathBuf {
+        let bot_dir = dir.join(id);
+        fs::create_dir_all(bot_dir.join("skills")).unwrap();
+        let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+        let tools_toml: Vec<String> = tools.iter().map(|t| format!("\"{t}\"")).collect();
+        let toml = format!(
+            r#"
+[bot]
+id = "{id}"
+name = "Lead {id}"
+role = "lead"
+description = "Chief-of-Staff coordinator"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:14b"
+
+[tools]
+enabled = [{}]
+
+[permissions]
+profile = "lead_coordinator"
+allowed_paths = ["{ws_escaped}"]
+"#,
+            tools_toml.join(", ")
+        );
+        fs::write(bot_dir.join("bot.toml"), toml).unwrap();
+        fs::write(bot_dir.join("SOUL.md"), "# Soul\nYou are a Lead coordinator.").unwrap();
+        bot_dir
+    }
+
+    #[test]
+    fn lead_system_prompt_includes_available_workers_and_worker_omits_it() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let lead_dir = make_lead_folder(tmp.path(), "coordinator", &ws, &["file_read", "handoff"]);
+        let lead_rt = BotRuntime::from_folder(BotFolder::load(&lead_dir).unwrap(), ws.clone()).unwrap();
+
+        let worker_dir = make_worker_folder(tmp.path(), "forge", &ws, &["file_read", "file_write"]);
+        let worker_rt = BotRuntime::from_folder(BotFolder::load(&worker_dir).unwrap(), ws).unwrap();
+
+        let workers = vec![(
+            "forge".to_string(),
+            "Rust and systems engineering worker bot".to_string(),
+        )];
+
+        let lead_prompt = build_system_prompt_with_workers(&lead_rt, &workers);
+        assert!(lead_prompt.contains("# Available Workers"));
+        assert!(lead_prompt.contains("- forge: Rust and systems engineering worker bot"));
+        assert!(lead_prompt.contains("Use the `handoff` tool with `to_bot` and `assignment`"));
+
+        let worker_prompt = build_system_prompt_with_workers(&worker_rt, &workers);
+        assert!(!worker_prompt.contains("# Available Workers"));
+    }
+
+    #[tokio::test]
+    async fn repaired_handoff_call_pauses_for_approval_and_executes_on_approve() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let lead_dir = make_lead_folder(tmp.path(), "coordinator", &ws, &["file_read", "handoff"]);
+        let worker_dir = make_worker_folder(tmp.path(), "forge", &ws, &["file_write"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            // 1. Coordinator proposes repaired JSON handoff
+            ScriptedResponse::tool_call(
+                "c-handoff",
+                "handoff",
+                "```json\n{'to_bot': 'forge', 'assignment': 'Create approved.txt',}\n```",
+            ),
+            // 2. Forge writes approved.txt after human approves the repaired handoff
+            ScriptedResponse::tool_call(
+                "c-write",
+                "file_write",
+                r#"{"path":"approved.txt","content":"verified via approval\n"}"#,
+            ),
+            // 3. Forge replies
+            ScriptedResponse::text("Created approved.txt successfully."),
+            // 4. Coordinator synthesizes final answer
+            ScriptedResponse::text("Forge created approved.txt with verified SHA-256."),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+        state.load_bot_folder(&worker_dir, ws.clone()).unwrap();
+
+        let first = run_bot_turn(Arc::clone(&state), "coordinator", "Have forge create approved.txt")
+            .await
+            .unwrap();
+        let token_id = match first {
+            TurnResult::WaitingApproval {
+                token_id,
+                tool_name,
+                ..
+            } => {
+                assert_eq!(tool_name, "handoff");
+                token_id
+            }
+            other => panic!("expected WaitingApproval for repaired handoff, got {other:?}"),
+        };
+
+        let resumed = resolve_approval(Arc::clone(&state), &token_id, true)
+            .await
+            .unwrap();
+        match resumed {
+            TurnResult::Completed {
+                reply,
+                changed_files,
+                ..
+            } => {
+                assert!(reply.contains("approved.txt"));
+                assert_eq!(changed_files.len(), 1);
+                assert_eq!(changed_files[0].path, "approved.txt");
+            }
+            other => panic!("expected Completed after approval, got {other:?}"),
+        }
+
+        assert_eq!(
+            fs::read_to_string(ws.join("approved.txt")).unwrap(),
+            "verified via approval\n"
+        );
     }
 }
