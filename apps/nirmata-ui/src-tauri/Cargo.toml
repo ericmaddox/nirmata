@@ -18,3 +18,13 @@ tauri-build = { version = "2", features = [] }
 tauri = { version = "2", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+nirmata-core = { path = "../../../crates/nirmata-core" }
+nirmata-daemon = { path = "../../../crates/nirmata-daemon" }
+nirmata-model = { path = "../../../crates/nirmata-model" }
+nirmata-policy = { path = "../../../crates/nirmata-policy" }
+nirmata-sandbox = { path = "../../../crates/nirmata-sandbox" }
+nirmata-tools = { path = "../../../crates/nirmata-tools" }
+tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync"] }
+
+[dev-dependencies]
+tempfile = "3.15"
