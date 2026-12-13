@@ -291,8 +291,12 @@ mod macos_impl {
                     } else {
                         1024
                     };
+                    // Mark all non-stdio FDs close-on-exec instead of calling `close()`
+                    // directly: macOS kqueue/libdispatch guarded FDs raise EXC_GUARD
+                    // (SIGKILL) on raw `close()`, whereas F_SETFD(FD_CLOEXEC) is safe
+                    // and atomically closes every fd >= 3 at execve time.
                     for fd in 3..max_fd {
-                        let _ = libc::close(fd);
+                        let _ = libc::fcntl(fd, libc::F_SETFD, libc::FD_CLOEXEC);
                     }
                     Ok(())
                 });
