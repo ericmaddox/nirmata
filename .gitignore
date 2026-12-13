@@ -1,10 +1,42 @@
+# Rust and Tauri build artifacts
 target/
 Cargo.lock
-**/node_modules
-**/dist
-.DS_Store
-*.log
+apps/nirmata-ui/src-tauri/gen/
+
+# Frontend dependencies and build output
+**/node_modules/
+**/dist/
+**/.vite/
+
+# Runtime bot state, tapes, and temporary files
+bots/*/memory/
+*.tape.jsonl
+tape.jsonl
+memory.jsonl
 .nirmata-tmp/
+exports/
+
+# Secrets and local environment files
+.env
+.env.*
+*.pem
+*.key
+vault.json
+secrets.toml
+secrets.json
+
+# Private design briefs and research notes
 Rust-Agent-Harness-Brief.md
 rust-agent-harness-brief.md
-bots/*/memory/
+*-Brief.md
+*-research.md
+
+# OS and editor artifacts
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+*.swp
+*.swo
+*.log
