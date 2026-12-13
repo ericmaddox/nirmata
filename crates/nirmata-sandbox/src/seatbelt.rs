@@ -76,18 +76,25 @@ pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxEr
 
     // Minimal process lifecycle & runtime primitives.
     profile.push_str("(allow process-fork)\n");
+    profile.push_str("(allow process-info* (target same-sandbox))\n");
     profile.push_str("(allow signal (target same-sandbox))\n");
     profile.push_str("(allow sysctl-read)\n");
+    profile.push_str("(allow file-read-metadata)\n");
     profile.push('\n');
 
-    // Minimal system read/exec paths required to launch standard macOS binaries.
-    profile.push_str("(allow file-read* process-exec\n");
+    // Minimal system read/exec paths required to launch standard macOS binaries
+    // (including dyld shared cache under Cryptexes on macOS Sonoma/Sequoia).
+    profile.push_str("(allow file-read* file-map-executable process-exec\n");
     profile.push_str("  (subpath \"/usr/lib\")\n");
     profile.push_str("  (subpath \"/System/Library\")\n");
+    profile.push_str("  (subpath \"/System/Cryptexes\")\n");
+    profile.push_str("  (subpath \"/System/Volumes/Preboot/Cryptexes\")\n");
+    profile.push_str("  (subpath \"/Library/Preferences\")\n");
     profile.push_str("  (subpath \"/bin\")\n");
     profile.push_str("  (subpath \"/usr/bin\")\n");
     profile.push_str("  (literal \"/dev/null\")\n");
     profile.push_str("  (literal \"/dev/urandom\")\n");
+    profile.push_str("  (literal \"/dev/random\")\n");
     profile.push_str("  (literal \"/dev/zero\")\n");
     profile.push_str(&format!("  (literal \"{program}\"))\n"));
     profile.push_str("(allow file-write* (literal \"/dev/null\"))\n");
@@ -228,7 +235,27 @@ mod macos_impl {
                 )));
             }
 
-            let profile = generate_seatbelt_profile(spec)?;
+            // Canonicalize existing paths on macOS so symlinks like `/var` -> `/private/var`
+            // and `/tmp` -> `/private/tmp` match Seatbelt kernel path evaluation.
+            let mut canonical_spec = spec.clone();
+            if let Ok(c) = std::fs::canonicalize(&spec.cwd) {
+                canonical_spec.cwd = c;
+            }
+            if let Ok(p) = std::fs::canonicalize(&spec.program) {
+                canonical_spec.program = p;
+            }
+            canonical_spec.allowed_read_paths = spec
+                .allowed_read_paths
+                .iter()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect();
+            canonical_spec.allowed_write_paths = spec
+                .allowed_write_paths
+                .iter()
+                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
+                .collect();
+
+            let profile = generate_seatbelt_profile(&canonical_spec)?;
             let profile_guard = Self::write_temp_profile(&profile)?;
 
             let mut cmd = Command::new(SANDBOX_EXEC_PATH);
