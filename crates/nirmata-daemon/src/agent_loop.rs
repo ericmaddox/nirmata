@@ -99,6 +99,11 @@ pub fn build_system_prompt(bot: &BotRuntime) -> String {
         sections.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
     }
 
+    sections.push(
+        "# Workspace Rules\n\nUse relative paths (for example `README.md`, `test.txt`, or `.`) for files inside your workspace."
+            .to_string(),
+    );
+
     sections.join("\n\n")
 }
 

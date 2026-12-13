@@ -217,6 +217,17 @@ pub(crate) fn anchor_path(raw: &Path, workspace_root: &Path) -> PathBuf {
         return PathBuf::new();
     }
     let lossy = raw.to_string_lossy();
+    // Map common local-model virtual workspace aliases (`/workspace` or `/workspace/...`)
+    // onto `workspace_root` before `nirmata-policy` runs full symlink/traversal checks.
+    if lossy == "/workspace" || lossy == r"\workspace" {
+        return workspace_root.to_path_buf();
+    }
+    if let Some(rest) = lossy
+        .strip_prefix("/workspace/")
+        .or_else(|| lossy.strip_prefix(r"\workspace\"))
+    {
+        return workspace_root.join(rest);
+    }
     if raw.is_absolute() || lossy.starts_with(r"\\") || lossy.starts_with("//") {
         raw.to_path_buf()
     } else {

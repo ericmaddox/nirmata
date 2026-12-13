@@ -40,9 +40,22 @@ pub fn resolve_and_check_path(
     let canonical_bot_root = resolve_path_components(bot_folder_root, 0)?;
 
     if write_access && path_is_within(&resolved, &canonical_bot_root) {
-        return Err(PolicyError::BotFolderWriteDenied {
-            path: resolved.display().to_string(),
-        });
+        // Guardrail files/dirs (`bot.toml`, `SOUL.md`, `skills/`, `memory/`, `hooks/`, etc.)
+        // are unconditionally read-only to the bot. Only a dedicated `workspace/` subdirectory
+        // inside the bot folder may be written to, and ONLY when explicitly listed in `allowed_roots`.
+        let canonical_bot_workspace =
+            resolve_path_components(&canonical_bot_root.join("workspace"), 0)?;
+        let in_explicit_bot_workspace = path_is_within(&resolved, &canonical_bot_workspace)
+            && allowed_roots.iter().any(|root| {
+                validate_raw_path(root).is_ok()
+                    && resolve_path_components(root, 0)
+                        .is_ok_and(|cr| path_is_within(&cr, &canonical_bot_workspace))
+            });
+        if !in_explicit_bot_workspace {
+            return Err(PolicyError::BotFolderWriteDenied {
+                path: resolved.display().to_string(),
+            });
+        }
     }
 
     // Verify containment in at least one canonicalized allowed root.
