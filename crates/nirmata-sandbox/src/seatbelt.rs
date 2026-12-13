@@ -80,15 +80,23 @@ pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxEr
     profile.push_str("(allow signal (target same-sandbox))\n");
     profile.push_str("(allow sysctl-read)\n");
     profile.push_str("(allow file-read-metadata)\n");
+    profile.push_str("(allow file-map-executable)\n");
+    profile.push_str("(allow mach-lookup\n");
+    profile.push_str("  (global-name \"com.apple.system.logger\")\n");
+    profile.push_str("  (global-name \"com.apple.system.opendirectoryd.libinfo\"))\n");
     profile.push('\n');
 
     // Minimal system read/exec paths required to launch standard macOS binaries
     // (including dyld shared cache under Cryptexes on macOS Sonoma/Sequoia).
-    profile.push_str("(allow file-read* file-map-executable process-exec\n");
+    profile.push_str("(allow file-read* process-exec*\n");
+    profile.push_str("  (literal \"/\")\n");
     profile.push_str("  (subpath \"/usr/lib\")\n");
+    profile.push_str("  (subpath \"/usr/share\")\n");
     profile.push_str("  (subpath \"/System/Library\")\n");
     profile.push_str("  (subpath \"/System/Cryptexes\")\n");
     profile.push_str("  (subpath \"/System/Volumes/Preboot/Cryptexes\")\n");
+    profile.push_str("  (subpath \"/private/var/db/dyld\")\n");
+    profile.push_str("  (subpath \"/private/etc\")\n");
     profile.push_str("  (subpath \"/Library/Preferences\")\n");
     profile.push_str("  (subpath \"/bin\")\n");
     profile.push_str("  (subpath \"/usr/bin\")\n");
@@ -96,6 +104,7 @@ pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxEr
     profile.push_str("  (literal \"/dev/urandom\")\n");
     profile.push_str("  (literal \"/dev/random\")\n");
     profile.push_str("  (literal \"/dev/zero\")\n");
+    profile.push_str("  (literal \"/dev/dtracehelper\")\n");
     profile.push_str(&format!("  (literal \"{program}\"))\n"));
     profile.push_str("(allow file-write* (literal \"/dev/null\"))\n");
     profile.push('\n');
@@ -134,6 +143,7 @@ mod macos_impl {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::ExitStatusExt;
     use std::path::{Path, PathBuf};
     use std::process::Stdio;
     use std::time::Duration;
@@ -358,7 +368,14 @@ mod macos_impl {
             };
 
             let stdout = stdout_task.await.unwrap_or_default();
-            let stderr = stderr_task.await.unwrap_or_default();
+            let mut stderr = stderr_task.await.unwrap_or_default();
+            if status.code().is_none() {
+                if let Some(sig) = status.signal() {
+                    if stderr.is_empty() {
+                        stderr = format!("terminated by signal {sig}").into_bytes();
+                    }
+                }
+            }
 
             Ok(SandboxOutput {
                 exit_code: status.code().unwrap_or(-1),
