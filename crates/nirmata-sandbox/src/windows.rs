@@ -100,7 +100,7 @@ pub fn build_unicode_env_block(
         entries.push((k.as_str(), v.as_str()));
     }
 
-    entries.sort_by(|a, b| a.0.to_ascii_uppercase().cmp(&b.0.to_ascii_uppercase()));
+    entries.sort_by_key(|a| a.0.to_ascii_uppercase());
 
     let mut block: Vec<u16> = Vec::new();
     for (k, v) in entries {

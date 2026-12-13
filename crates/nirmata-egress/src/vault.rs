@@ -182,7 +182,7 @@ impl SecretVault {
             .collect();
 
         // Deterministic ordering by secret name.
-        matched.sort_by(|(a, _), (b, _)| a.cmp(b));
+        matched.sort_by_key(|(a, _)| *a);
 
         matched
             .into_iter()
@@ -199,7 +199,7 @@ impl SecretVault {
             .iter()
             .map(|(name, rule)| (name, rule.value.as_str()))
             .collect();
-        entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+        entries.sort_by_key(|(a, _)| *a);
         entries.into_iter().map(|(_, val)| val).collect()
     }
 }
