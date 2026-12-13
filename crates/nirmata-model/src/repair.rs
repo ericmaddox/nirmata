@@ -80,6 +80,49 @@ pub fn validate_tool_exists(name: &str, registered_tools: &[String]) -> Result<(
     Ok(())
 }
 
+/// Prefix used on synthetic [`crate::types::ToolCall`] IDs extracted from `message.content`.
+pub const CONTENT_REPAIRED_CALL_PREFIX: &str = "content-repaired-";
+
+/// Attempts to extract a content-embedded JSON tool call when a local model emits
+/// `{"name": "<tool>", "arguments": {...}}` in `message.content` instead of populating
+/// the OpenAI `tool_calls` array.
+///
+/// Fail-closed: only extracts when `name` matches an entry in `registered_tools` and
+/// `arguments` is a JSON object (or a JSON string that repairs to an object).
+pub fn extract_content_tool_call(
+    content: &str,
+    registered_tools: &[String],
+) -> Option<crate::types::ToolCall> {
+    let (val, _) = repair_tool_call_json(content).ok()?;
+    let obj = val.as_object()?;
+    let name = obj.get("name")?.as_str()?.trim();
+    if validate_tool_exists(name, registered_tools).is_err() {
+        return None;
+    }
+
+    let args_val = match obj.get("arguments") {
+        Some(Value::Object(map)) => Value::Object(map.clone()),
+        Some(Value::String(raw_args)) => {
+            let (parsed, _) = repair_tool_call_json(raw_args).ok()?;
+            if !parsed.is_object() {
+                return None;
+            }
+            parsed
+        }
+        _ => return None,
+    };
+
+    let serialized_args = serde_json::to_string(&args_val).ok()?;
+    Some(crate::types::ToolCall {
+        id: format!("{CONTENT_REPAIRED_CALL_PREFIX}{name}"),
+        call_type: "function".to_string(),
+        function: crate::types::FunctionCall {
+            name: name.to_string(),
+            arguments: serialized_args,
+        },
+    })
+}
+
 /// Strips a markdown fenced code block (e.g. ```` ```json ... ``` ````), including any
 /// surrounding prose outside the fence if a fence is present.
 fn strip_markdown_fence(input: &str) -> String {
@@ -411,5 +454,28 @@ mod tests {
 
         let empty_err = validate_tool_exists("", &registered).unwrap_err();
         assert!(matches!(empty_err, ModelError::UnknownTool { .. }));
+    }
+
+    #[test]
+    fn extracts_content_embedded_tool_call_for_registered_tool_only() {
+        let registered = vec!["file_read".to_string(), "file_edit".to_string()];
+
+        let raw = r#"{"name": "file_read", "arguments": {"path": "README.md"}}"#;
+        let tc = extract_content_tool_call(raw, &registered).expect("should extract");
+        assert!(tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+        assert_eq!(tc.function.name, "file_read");
+        assert_eq!(tc.function.arguments, r#"{"path":"README.md"}"#);
+
+        // Fenced markdown JSON also extracts cleanly.
+        let fenced = "Sure!\n```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"README.md\"}}\n```";
+        let tc2 = extract_content_tool_call(fenced, &registered).expect("should extract fenced");
+        assert_eq!(tc2.function.name, "file_read");
+
+        // Unregistered tool name is NOT extracted (fail-closed).
+        let unknown = r#"{"name": "shell", "arguments": {"command": "rm -rf /"}}"#;
+        assert!(extract_content_tool_call(unknown, &registered).is_none());
+
+        // Plain prose without a tool call returns None.
+        assert!(extract_content_tool_call("The README summarizes Nirmata.", &registered).is_none());
     }
 }

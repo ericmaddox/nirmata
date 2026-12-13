@@ -19,7 +19,10 @@ pub use loop_breaker::{
     fingerprint_error, FailureSignature, LoopAction, LoopBreaker, DEFAULT_PREMISE_CHECK_THRESHOLD,
 };
 pub use mock::{MockModelClient, MockModelServer, ScriptedResponse};
-pub use repair::{repair_tool_call_json, validate_tool_exists};
+pub use repair::{
+    extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
+    CONTENT_REPAIRED_CALL_PREFIX,
+};
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, FunctionCall, FunctionDefinition, ModelMetadata, Role,
     StreamChunk, TokenUsage, ToolCall, ToolDefinition,

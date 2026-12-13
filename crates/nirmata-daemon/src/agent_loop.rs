@@ -9,8 +9,9 @@ use nirmata_core::{
     MemoryProvenance, PolicyDecision, RiskClass, TapeEventType,
 };
 use nirmata_model::{
-    compact_messages, repair_tool_call_json, validate_tool_exists, ChatMessage, ChatRequest,
-    LoopAction, LoopBreaker, ToolCall, ToolDefinition,
+    compact_messages, extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
+    ChatMessage, ChatRequest, LoopAction, LoopBreaker, ToolCall, ToolDefinition,
+    CONTENT_REPAIRED_CALL_PREFIX,
 };
 use nirmata_policy::{classify_argv, ToolProposal};
 use nirmata_tools::{ToolExecutionOutcome, ToolOutput, ToolRegistry};
@@ -492,14 +493,27 @@ async fn drive_agent_loop(
                 bot.workbench.tokens_per_sec = tps;
             }
 
-            let tool_calls = resp.message.tool_calls.clone().unwrap_or_default();
-            bot.messages.push(resp.message.clone());
+            let mut msg = resp.message;
+            let mut tool_calls = msg.tool_calls.clone().unwrap_or_default();
+            if tool_calls.is_empty() {
+                if let Some(ref content) = msg.content {
+                    let allowed_names: Vec<String> = tool_scope_override
+                        .as_ref()
+                        .unwrap_or(&bot.folder.config.tools.enabled)
+                        .clone();
+                    if let Some(extracted) = extract_content_tool_call(content, &allowed_names) {
+                        tool_calls.push(extracted);
+                        msg.tool_calls = Some(tool_calls.clone());
+                    }
+                }
+            }
+            bot.messages.push(msg.clone());
 
             if tool_calls.is_empty() && !overnight_mode {
                 bot.status = BotStatus::Idle;
             }
 
-            (resp.message, bot.workbench.clone(), tool_calls)
+            (msg, bot.workbench.clone(), tool_calls)
         };
 
         state.emit(DaemonEvent::WorkbenchUpdated {
@@ -656,7 +670,7 @@ async fn process_tool_calls(
         }
 
         // 2. Parse / safely repair tool-call JSON arguments.
-        let (parsed_args, was_repaired) = match repair_tool_call_json(&tc.function.arguments) {
+        let (parsed_args, args_repaired) = match repair_tool_call_json(&tc.function.arguments) {
             Ok(pair) => pair,
             Err(err) => {
                 let err_str = err.to_string();
@@ -700,6 +714,8 @@ async fn process_tool_calls(
                 continue;
             }
         };
+
+        let was_repaired = args_repaired || tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX);
 
         let raw_proposal = ToolProposal {
             tool_name: tool_name.clone(),
@@ -1125,13 +1141,46 @@ fn handle_tool_execution_result(
                 tool_name,
                 format!("Tool '{tool_name}' could not proceed: {reason}"),
             );
-            {
+            let halt_result = {
                 let mut bot = bot_arc
                     .lock()
                     .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
                 bot.upsert_tool_card(card.clone());
                 bot.messages.push(tool_msg.clone());
-            }
+                match bot.loop_breaker.record_failure(tool_name, &reason) {
+                    LoopAction::AttackPremise {
+                        tool_name: failed_tool,
+                        repeated_error,
+                        failure_count,
+                        prompt_injection,
+                    } => {
+                        let _ = bot.log_tape(
+                            TapeEventType::PremiseCheckTriggered,
+                            json!({
+                                "tool_name": failed_tool,
+                                "repeated_error": repeated_error,
+                                "failure_count": failure_count,
+                            }),
+                            &secret_refs,
+                        );
+                        bot.messages.push(ChatMessage::system(prompt_injection));
+                        None
+                    }
+                    LoopAction::HaltMaxConsecutiveFailures {
+                        consecutive_failures,
+                        max_consecutive_failures,
+                    } => {
+                        bot.status = BotStatus::Paused;
+                        Some(TurnResult::Halted {
+                            reason: format!(
+                                "halted after {consecutive_failures} consecutive tool denials/failures (limit {max_consecutive_failures})"
+                            ),
+                            steps: bot.loop_breaker.steps_taken(),
+                        })
+                    }
+                    _ => None,
+                }
+            };
             state.emit(DaemonEvent::ToolCardUpdated {
                 bot_id: bot_id.to_string(),
                 card,
@@ -1140,6 +1189,13 @@ fn handle_tool_execution_result(
                 bot_id: bot_id.to_string(),
                 message: tool_msg,
             });
+            if let Some(halted) = halt_result {
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: BotStatus::Paused,
+                });
+                return Ok(Some(halted));
+            }
             Ok(None)
         }
         Ok(ToolExecutionOutcome::Executed(output)) => record_executed_output(

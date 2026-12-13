@@ -518,6 +518,21 @@ impl DaemonState {
             }
         }
 
+        // Anchor any relative allowed_paths against the bot's own folder root so
+        // `allowed_paths = ["workspace"]` works regardless of the daemon's process CWD.
+        bot_config.permissions.allowed_paths = bot_config
+            .permissions
+            .allowed_paths
+            .into_iter()
+            .map(|p| {
+                if p.is_relative() {
+                    bot.folder.root.join(p)
+                } else {
+                    p
+                }
+            })
+            .collect();
+
         let mut ctx = ToolContext::new(
             bot_config,
             bot.folder.root.clone(),
