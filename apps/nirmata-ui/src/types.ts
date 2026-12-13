@@ -1,0 +1,235 @@
+// TypeScript interfaces matching crates/nirmata-daemon/src/api.rs,
+// crates/nirmata-daemon/src/state.rs, crates/nirmata-core, crates/nirmata-model,
+// crates/nirmata-policy, and crates/nirmata-sandbox.
+
+export type BotRole = "worker" | "lead";
+
+export type BotStatus =
+  | "idle"
+  | "working"
+  | "waiting_approval"
+  | "overnight"
+  | "paused"
+  | "killed";
+
+export type PermissionProfile =
+  | "read_only"
+  | "workspace_writer"
+  | "power_user"
+  | "lead_coordinator";
+
+export type RiskClass = "read_only" | "write" | "destructive" | "external";
+
+export type MessageRole = "system" | "user" | "assistant" | "tool";
+
+export type SandboxCapability =
+  | { Enforced: { backend: string } }
+  | { Unavailable: { reason: string } };
+
+export interface HealthResponse {
+  status: string;
+  bots_loaded: number;
+  global_killed: boolean;
+  sandbox_capability?: SandboxCapability | null;
+}
+
+export interface BotSummary {
+  id: string;
+  name: string;
+  role: BotRole;
+  description: string;
+  status: BotStatus;
+  model: string;
+  profile: PermissionProfile;
+  skills: Record<string, boolean>;
+  daily_actions: number;
+  daily_action_cap: number;
+}
+
+export interface ToggleSkillResponse {
+  bot_id: string;
+  skill: string;
+  enabled: boolean;
+}
+
+export interface FunctionCall {
+  name: string;
+  arguments: string;
+}
+
+export interface ToolCall {
+  id: string;
+  type: string;
+  function: FunctionCall;
+}
+
+export interface ChatMessage {
+  role: MessageRole;
+  content?: string | null;
+  name?: string | null;
+  tool_calls?: ToolCall[] | null;
+  tool_call_id?: string | null;
+}
+
+export interface ChangedFile {
+  path: string;
+  sha256: string;
+}
+
+export interface ToolProposal {
+  tool_name: string;
+  argv: string[] | null;
+  resolved_paths: string[];
+  raw_args: unknown;
+  is_repaired: boolean;
+}
+
+export interface PendingApproval {
+  token_id: string;
+  bot_id: string;
+  tool_name: string;
+  argv: string[] | null;
+  resolved_paths: string[];
+  raw_args: unknown;
+  reason: string;
+  is_repaired: boolean;
+  proposal: ToolProposal;
+}
+
+export interface ToolCard {
+  id: string;
+  tool_name: string;
+  args: unknown;
+  status: "running" | "completed" | "denied" | "needs_approval" | "error" | string;
+  output: string | null;
+  exit_code: number | null;
+  changed_files: ChangedFile[];
+  risk_class: RiskClass;
+}
+
+export interface FileDiff {
+  path: string;
+  sha256: string;
+  preview: string;
+}
+
+export interface WorkbenchState {
+  diffs: FileDiff[];
+  terminal_lines: string[];
+  browser_screenshot_b64: string | null;
+  prompt_tokens: number;
+  completion_tokens: number;
+  reasoning_tokens: number;
+  max_context_tokens: number;
+  tokens_per_sec: number;
+}
+
+export interface BotSessionResponse {
+  bot_id: string;
+  status: BotStatus;
+  messages: ChatMessage[];
+  tool_cards: ToolCard[];
+  workbench: WorkbenchState;
+  skills: Record<string, boolean>;
+  pending_approvals: PendingApproval[];
+  daily_actions: number;
+}
+
+export interface BotKillResponse {
+  bot_id: string;
+  status: BotStatus;
+}
+
+export interface GlobalKillResponse {
+  killed_bots: string[];
+  global_killed: boolean;
+}
+
+export type TurnResult =
+  | {
+      status: "completed";
+      reply: string;
+      steps: number;
+      changed_files: ChangedFile[];
+    }
+  | {
+      status: "waiting_approval";
+      token_id: string;
+      tool_name: string;
+      reason: string;
+    }
+  | {
+      status: "halted";
+      reason: string;
+      steps: number;
+    };
+
+export type HandoffStatus =
+  | "pending"
+  | "running"
+  | "verified"
+  | "failed"
+  | "denied";
+
+export interface HandoffResult {
+  status: HandoffStatus;
+  summary: string;
+  changed_paths: ChangedFile[];
+  evidence_tape_ref?: string | null;
+}
+
+export interface HandoffRequest {
+  handoff_id: string;
+  parent_session_id: string;
+  from_bot: string;
+  to_bot: string;
+  assignment: string;
+  allowed_paths: string[];
+  tool_scope: string[];
+  deadline_utc?: string | null;
+  claims_to_verify: string[];
+  result?: HandoffResult | null;
+}
+
+export type DaemonEvent =
+  | {
+      type: "bot_status_changed";
+      bot_id: string;
+      status: BotStatus;
+    }
+  | {
+      type: "chat_message_added";
+      bot_id: string;
+      message: ChatMessage;
+    }
+  | {
+      type: "tool_card_updated";
+      bot_id: string;
+      card: ToolCard;
+    }
+  | {
+      type: "approval_requested";
+      approval: PendingApproval;
+    }
+  | {
+      type: "approval_resolved";
+      token_id: string;
+      bot_id: string;
+      approved: boolean;
+    }
+  | {
+      type: "workbench_updated";
+      bot_id: string;
+      workbench: WorkbenchState;
+    }
+  | {
+      type: "kill_switch_triggered";
+      bot_id: string | null;
+      reason: string;
+    }
+  | {
+      type: "handoff_completed";
+      handoff: HandoffRequest;
+    };
+
+export type ConnectionState = "connected" | "connecting" | "disconnected";

@@ -1,0 +1,10 @@
+target/
+Cargo.lock
+**/node_modules
+**/dist
+.DS_Store
+*.log
+.nirmata-tmp/
+Rust-Agent-Harness-Brief.md
+rust-agent-harness-brief.md
+bots/*/memory/

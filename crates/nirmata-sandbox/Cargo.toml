@@ -1,0 +1,22 @@
+[package]
+name = "nirmata-sandbox"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+nirmata-core.workspace = true
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Pipes"] }
+
+[target.'cfg(unix)'.dependencies]
+libc.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

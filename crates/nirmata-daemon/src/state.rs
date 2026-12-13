@@ -1,0 +1,792 @@
+//! Thread-safe daemon runtime state, bot sessions, workbench state, approvals, and event bus.
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
+
+use nirmata_core::{
+    BotFolder, ChangedFile, HandoffRequest, NewTapeEvent, PrivateMemoryStore, RiskClass,
+    TapeEventType, TapeLog,
+};
+use nirmata_egress::EgressClient;
+use nirmata_model::{ChatMessage, ContextBudget, LoopBreaker, ModelClient, ToolCall};
+use nirmata_policy::{PolicyEngine, ToolProposal};
+use nirmata_sandbox::{KillHandle, SandboxBackend};
+use nirmata_tools::{ToolContext, ToolRegistry};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use tokio::sync::{broadcast, watch};
+
+use crate::error::DaemonError;
+use crate::scheduler::Scheduler;
+
+/// Default capacity of the WebSocket [`DaemonEvent`] broadcast channel.
+const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Lifecycle state of a bot runtime.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BotStatus {
+    /// Ready to accept user prompts or handoffs.
+    Idle,
+    /// Actively executing a turn (model inference or tool calls).
+    Working,
+    /// Paused awaiting explicit human approval for a bound tool proposal.
+    WaitingApproval,
+    /// Running in scheduled overnight autonomous mode.
+    Overnight,
+    /// Paused by operator or budget guardrail.
+    Paused,
+    /// Terminated by per-bot or global kill switch.
+    Killed,
+}
+
+/// Human-reviewable approval request bound to an exact [`ToolProposal`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingApproval {
+    /// Single-use token identifier issued by [`PolicyEngine`].
+    pub token_id: String,
+    /// Identifier of the bot awaiting approval.
+    pub bot_id: String,
+    /// Canonical tool name proposed by the model.
+    pub tool_name: String,
+    /// Optional command argv for execution tools.
+    pub argv: Option<Vec<String>>,
+    /// Resolved target paths referenced by the proposal.
+    pub resolved_paths: Vec<PathBuf>,
+    /// Raw (or post-repair) JSON arguments.
+    pub raw_args: serde_json::Value,
+    /// Human-readable explanation of why approval is required.
+    pub reason: String,
+    /// Whether JSON repair modified the tool arguments before policy evaluation.
+    pub is_repaired: bool,
+    /// Exact [`ToolProposal`] bound to `token_id`.
+    pub proposal: ToolProposal,
+}
+
+/// Internal record stored alongside [`PendingApproval`] so `resolve_approval` can
+/// seamlessly execute the bound proposal and resume the interrupted turn.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingApprovalRecord {
+    pub approval: PendingApproval,
+    pub tool_call_id: String,
+    pub card_id: String,
+    pub remaining_tool_calls: Vec<ToolCall>,
+    pub collected_changed_files: Vec<ChangedFile>,
+    pub allowed_paths_override: Option<Vec<PathBuf>>,
+    pub tool_scope_override: Option<Vec<String>>,
+}
+
+/// Visual card representing a single tool invocation in the workbench/chat timeline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolCard {
+    /// Unique identifier for this tool card.
+    pub id: String,
+    /// Name of the invoked tool.
+    pub tool_name: String,
+    /// Parsed JSON arguments passed to the tool.
+    pub args: serde_json::Value,
+    /// Current status: `running` | `completed` | `denied` | `needs_approval` | `error`.
+    pub status: String,
+    /// Tool output or denial/error message once available.
+    pub output: Option<String>,
+    /// Process exit code, if applicable.
+    pub exit_code: Option<i32>,
+    /// Files modified by this tool invocation with verified SHA-256 digests.
+    pub changed_files: Vec<ChangedFile>,
+    /// Effective risk classification of this tool invocation.
+    pub risk_class: RiskClass,
+}
+
+/// Preview of a file modified during a bot session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileDiff {
+    /// Workspace-relative or canonical file path.
+    pub path: String,
+    /// Hex-encoded SHA-256 digest of the file after modification.
+    pub sha256: String,
+    /// Short text preview of the modified file.
+    pub preview: String,
+}
+
+/// Live workbench telemetry and artifact state for a bot session.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct WorkbenchState {
+    /// Modified files tracked during the session.
+    pub diffs: Vec<FileDiff>,
+    /// Captured terminal output lines from execution tools.
+    pub terminal_lines: Vec<String>,
+    /// Optional base64-encoded browser screenshot.
+    pub browser_screenshot_b64: Option<String>,
+    /// Cumulative prompt tokens recorded in the current context window.
+    pub prompt_tokens: usize,
+    /// Cumulative visible completion tokens recorded in the current context window.
+    pub completion_tokens: usize,
+    /// Cumulative hidden reasoning tokens recorded in the current context window.
+    pub reasoning_tokens: usize,
+    /// Maximum context window limit for this bot's model.
+    pub max_context_tokens: usize,
+    /// Most recent observed generation throughput in tokens/sec.
+    pub tokens_per_sec: f64,
+}
+
+impl WorkbenchState {
+    /// Creates an empty [`WorkbenchState`] with the given `max_context_tokens`.
+    #[must_use]
+    pub fn new(max_context_tokens: usize) -> Self {
+        Self {
+            diffs: Vec::new(),
+            terminal_lines: Vec::new(),
+            browser_screenshot_b64: None,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            max_context_tokens,
+            tokens_per_sec: 0.0,
+        }
+    }
+
+    /// Inserts or updates a [`FileDiff`] entry by path.
+    pub fn upsert_diff(&mut self, diff: FileDiff) {
+        if let Some(existing) = self.diffs.iter_mut().find(|d| d.path == diff.path) {
+            *existing = diff;
+        } else {
+            self.diffs.push(diff);
+        }
+    }
+}
+
+/// Real-time events broadcast over the daemon WebSocket (`/api/ws`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonEvent {
+    /// A bot transitioned between lifecycle states.
+    BotStatusChanged {
+        /// Bot identifier.
+        bot_id: String,
+        /// New lifecycle status.
+        status: BotStatus,
+    },
+    /// A new message was appended to a bot's conversation history.
+    ChatMessageAdded {
+        /// Bot identifier.
+        bot_id: String,
+        /// Appended message.
+        message: ChatMessage,
+    },
+    /// A tool card was created or updated.
+    ToolCardUpdated {
+        /// Bot identifier.
+        bot_id: String,
+        /// Updated tool card snapshot.
+        card: ToolCard,
+    },
+    /// A tool proposal requires explicit human approval.
+    ApprovalRequested {
+        /// Approval request details.
+        approval: PendingApproval,
+    },
+    /// A pending approval was approved or denied.
+    ApprovalResolved {
+        /// Approval token identifier.
+        token_id: String,
+        /// Bot identifier.
+        bot_id: String,
+        /// Whether the operator approved (`true`) or denied (`false`).
+        approved: bool,
+    },
+    /// Workbench diffs, terminal output, or token counters changed.
+    WorkbenchUpdated {
+        /// Bot identifier.
+        bot_id: String,
+        /// Updated workbench snapshot.
+        workbench: WorkbenchState,
+    },
+    /// A per-bot or global kill switch was triggered.
+    KillSwitchTriggered {
+        /// `Some(bot_id)` for a single bot kill, or `None` for global kill-all.
+        bot_id: Option<String>,
+        /// Human-readable reason for the kill switch activation.
+        reason: String,
+    },
+    /// An inter-bot handoff finished executing.
+    HandoffCompleted {
+        /// Completed handoff request containing its populated [`nirmata_core::HandoffResult`].
+        handoff: HandoffRequest,
+    },
+}
+
+/// Per-bot mutable runtime state managed by [`DaemonState`].
+#[derive(Debug)]
+pub struct BotRuntime {
+    /// Loaded and validated on-disk bot folder (`bot.toml`, `SOUL.md`, `skills/`).
+    pub folder: BotFolder,
+    /// Current lifecycle status.
+    pub status: BotStatus,
+    /// Per-bot private JSONL memory store with fail-closed provenance/trust levels.
+    pub memory: PrivateMemoryStore,
+    /// Per-bot tamper-evident hash-chained JSONL audit tape.
+    pub tape: TapeLog,
+    /// Context window token budget tracker.
+    pub context_budget: ContextBudget,
+    /// Loop-breaker guardrail ("Attack the premise" + step/refill/failure limits).
+    pub loop_breaker: LoopBreaker,
+    /// Per-bot kill handle wired to all sandboxed child processes.
+    pub kill_handle: KillHandle,
+    /// Anchored receiver ensuring `kill_handle.kill()` always updates the watch state
+    /// even when no subprocess is currently active.
+    _kill_rx: watch::Receiver<bool>,
+    /// Conversation history (excluding the dynamically rebuilt leading system prompt).
+    pub messages: Vec<ChatMessage>,
+    /// Chronological list of tool execution cards for UI inspection.
+    pub tool_cards: Vec<ToolCard>,
+    /// Live workbench diffs, terminal lines, and token metrics.
+    pub workbench: WorkbenchState,
+    /// Runtime enable/disable toggles keyed by skill name.
+    pub skill_toggles: HashMap<String, bool>,
+    /// Number of tool actions executed today against `budgets.daily_action_cap`.
+    pub daily_actions: u32,
+    /// Primary workspace root used to anchor relative tool paths.
+    pub workspace_root: PathBuf,
+}
+
+impl BotRuntime {
+    /// Initializes a [`BotRuntime`] from a validated [`BotFolder`] and `workspace_root`.
+    ///
+    /// Opens or creates the bot's private `memory/memory.jsonl` and `memory/tape.jsonl`,
+    /// verifies any existing tape hash chain (fail-closed), and logs `SessionStarted`
+    /// when starting a fresh tape.
+    pub fn from_folder(folder: BotFolder, workspace_root: PathBuf) -> Result<Self, DaemonError> {
+        let memory_path = folder.memory_dir.join("memory.jsonl");
+        let tape_path = folder.memory_dir.join("tape.jsonl");
+
+        let memory = PrivateMemoryStore::open(&memory_path)?;
+        let mut tape = TapeLog::open(&tape_path)?;
+
+        let max_ctx = folder.config.model.max_context_tokens;
+        let context_budget = ContextBudget::new(max_ctx);
+        let loop_breaker = LoopBreaker::from_budgets(&folder.config.budgets);
+        let workbench = WorkbenchState::new(max_ctx);
+
+        let mut skill_toggles = HashMap::with_capacity(folder.skills.len());
+        for skill in &folder.skills {
+            skill_toggles.insert(skill.name.clone(), skill.enabled);
+        }
+
+        if tape.events().is_empty() {
+            tape.append(NewTapeEvent {
+                bot_id: folder.config.bot.id.clone(),
+                model_digest: folder.config.model.pinned_digest.clone(),
+                event_type: TapeEventType::SessionStarted,
+                payload: json!({
+                    "bot_name": folder.config.bot.name,
+                    "role": folder.config.bot.role,
+                    "workspace_root": workspace_root.to_string_lossy(),
+                }),
+                redacted_fields: Vec::new(),
+                passport_sig: None,
+            })?;
+        }
+
+        let kill_handle = KillHandle::new();
+        let _kill_rx = kill_handle.subscribe();
+
+        Ok(Self {
+            folder,
+            status: BotStatus::Idle,
+            memory,
+            tape,
+            context_budget,
+            loop_breaker,
+            kill_handle,
+            _kill_rx,
+            messages: Vec::new(),
+            tool_cards: Vec::new(),
+            workbench,
+            skill_toggles,
+            daily_actions: 0,
+            workspace_root,
+        })
+    }
+
+    /// Appends a redacted event to this bot's hash-chained audit tape.
+    pub fn log_tape(
+        &mut self,
+        event_type: TapeEventType,
+        payload: serde_json::Value,
+        secrets: &[&str],
+    ) -> Result<u64, DaemonError> {
+        let event = self.tape.append_redacted(
+            NewTapeEvent {
+                bot_id: self.folder.config.bot.id.clone(),
+                model_digest: self.folder.config.model.pinned_digest.clone(),
+                event_type,
+                payload,
+                redacted_fields: Vec::new(),
+                passport_sig: None,
+            },
+            secrets,
+        )?;
+        Ok(event.seq)
+    }
+
+    /// Upserts a [`ToolCard`] in `self.tool_cards` by ID.
+    pub fn upsert_tool_card(&mut self, card: ToolCard) {
+        if let Some(existing) = self.tool_cards.iter_mut().find(|c| c.id == card.id) {
+            *existing = card;
+        } else {
+            self.tool_cards.push(card);
+        }
+    }
+}
+
+/// Shared, thread-safe state of the headless Nirmata daemon.
+pub struct DaemonState {
+    /// Loaded bot runtimes keyed by `bot_id`.
+    pub bots: RwLock<HashMap<String, Arc<Mutex<BotRuntime>>>>,
+    /// Shared fail-closed policy engine and single-use approval store.
+    pub policy_engine: Arc<PolicyEngine>,
+    /// Shared registry of built-in and custom tools.
+    pub tool_registry: Arc<ToolRegistry>,
+    /// OS-level sandbox backend for subprocess execution tools.
+    pub sandbox: Arc<dyn SandboxBackend>,
+    /// Injectable model client (live local Ollama/OpenAI-compatible server or mock).
+    pub model_client: Arc<dyn ModelClient>,
+    /// Optional egress client enforcing named-host allowlists and secret injection.
+    pub egress: Option<Arc<EgressClient>>,
+    /// Optional loopback egress proxy port for sandboxed subprocesses.
+    pub egress_proxy_port: Option<u16>,
+    /// Secret values that must always be redacted before writing to audit tapes.
+    pub redaction_secrets: RwLock<Vec<String>>,
+    /// Global kill switch handle; triggering it also kills every bot's [`KillHandle`].
+    pub global_kill: KillHandle,
+    /// Anchored receiver ensuring `global_kill.kill()` always updates the watch state.
+    _global_kill_rx: watch::Receiver<bool>,
+    /// Pending human approvals keyed by `token_id`.
+    pub(crate) pending_approvals: RwLock<HashMap<String, PendingApprovalRecord>>,
+    /// Broadcast channel streaming [`DaemonEvent`]s to WebSocket clients.
+    pub event_tx: broadcast::Sender<DaemonEvent>,
+    /// Per-bot recurring schedule manager with consecutive-failure auto-pause.
+    pub scheduler: Arc<Scheduler>,
+}
+
+impl std::fmt::Debug for DaemonState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let bot_ids: Vec<String> = self
+            .bots
+            .read()
+            .map(|guard| guard.keys().cloned().collect())
+            .unwrap_or_default();
+        f.debug_struct("DaemonState")
+            .field("bots", &bot_ids)
+            .field("sandbox", &self.sandbox.name())
+            .field("global_killed", &self.global_kill.is_killed())
+            .finish()
+    }
+}
+
+impl DaemonState {
+    /// Constructs a new [`DaemonState`] with the given policy engine, tool registry,
+    /// sandbox backend, and model client.
+    #[must_use]
+    pub fn new(
+        policy_engine: Arc<PolicyEngine>,
+        tool_registry: Arc<ToolRegistry>,
+        sandbox: Arc<dyn SandboxBackend>,
+        model_client: Arc<dyn ModelClient>,
+    ) -> Self {
+        let (event_tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
+        let global_kill = KillHandle::new();
+        let _global_kill_rx = global_kill.subscribe();
+        Self {
+            bots: RwLock::new(HashMap::new()),
+            policy_engine,
+            tool_registry,
+            sandbox,
+            model_client,
+            egress: None,
+            egress_proxy_port: None,
+            redaction_secrets: RwLock::new(Vec::new()),
+            global_kill,
+            _global_kill_rx,
+            pending_approvals: RwLock::new(HashMap::new()),
+            event_tx,
+            scheduler: Arc::new(Scheduler::new()),
+        }
+    }
+
+    /// Attaches an [`EgressClient`] and optional loopback proxy port to the daemon state.
+    #[must_use]
+    pub fn with_egress(mut self, egress: Arc<EgressClient>, proxy_port: Option<u16>) -> Self {
+        self.egress = Some(egress);
+        self.egress_proxy_port = proxy_port;
+        self
+    }
+
+    /// Registers a secret string that will be redacted from all audit tape payloads.
+    pub fn register_redaction_secret(&self, secret: impl Into<String>) -> Result<(), DaemonError> {
+        let secret = secret.into();
+        if secret.is_empty() {
+            return Ok(());
+        }
+        let mut guard = self
+            .redaction_secrets
+            .write()
+            .map_err(|_| DaemonError::Internal("redaction_secrets lock poisoned".to_string()))?;
+        guard.push(secret);
+        Ok(())
+    }
+
+    /// Returns a snapshot of configured redaction secrets.
+    pub fn redaction_secrets_snapshot(&self) -> Vec<String> {
+        self.redaction_secrets
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Subscribes a new receiver to the [`DaemonEvent`] broadcast channel.
+    #[must_use]
+    pub fn subscribe_events(&self) -> broadcast::Receiver<DaemonEvent> {
+        self.event_tx.subscribe()
+    }
+
+    /// Broadcasts a [`DaemonEvent`] to all connected WebSocket subscribers (ignoring if none).
+    pub fn emit(&self, event: DaemonEvent) {
+        let _ = self.event_tx.send(event);
+    }
+
+    /// Registers an initialized [`BotRuntime`] in the daemon.
+    pub fn register_bot(&self, runtime: BotRuntime) -> Result<String, DaemonError> {
+        let bot_id = runtime.folder.config.bot.id.clone();
+        let mut guard = self
+            .bots
+            .write()
+            .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
+        if self.global_kill.is_killed() {
+            runtime.kill_handle.kill();
+        }
+        guard.insert(bot_id.clone(), Arc::new(Mutex::new(runtime)));
+        Ok(bot_id)
+    }
+
+    /// Loads a [`BotFolder`] from disk and registers its [`BotRuntime`].
+    pub fn load_bot_folder(
+        &self,
+        bot_root: &Path,
+        workspace_root: PathBuf,
+    ) -> Result<String, DaemonError> {
+        let folder = BotFolder::load(bot_root)?;
+        let runtime = BotRuntime::from_folder(folder, workspace_root)?;
+        self.register_bot(runtime)
+    }
+
+    /// Looks up the shared handle to a bot's [`BotRuntime`].
+    pub fn get_bot(&self, bot_id: &str) -> Result<Arc<Mutex<BotRuntime>>, DaemonError> {
+        let guard = self
+            .bots
+            .read()
+            .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
+        guard
+            .get(bot_id)
+            .cloned()
+            .ok_or_else(|| DaemonError::BotNotFound(bot_id.to_string()))
+    }
+
+    /// Builds a [`ToolContext`] for the given bot, optionally scoped by handoff overrides.
+    pub(crate) fn build_tool_context(
+        &self,
+        bot: &BotRuntime,
+        allowed_paths_override: Option<&[PathBuf]>,
+        tool_scope_override: Option<&[String]>,
+    ) -> ToolContext {
+        let mut bot_config = bot.folder.config.clone();
+
+        // Fail-closed scoping: overrides can ONLY narrow permissions, never expand them.
+        if let Some(scope_tools) = tool_scope_override {
+            if !scope_tools.is_empty() {
+                bot_config.tools.enabled.retain(|enabled| {
+                    scope_tools
+                        .iter()
+                        .any(|s| s.trim().eq_ignore_ascii_case(enabled.trim()))
+                });
+            }
+        }
+        if let Some(scope_paths) = allowed_paths_override {
+            if !scope_paths.is_empty() {
+                bot_config.permissions.allowed_paths = scope_paths.to_vec();
+            }
+        }
+
+        let mut ctx = ToolContext::new(
+            bot_config,
+            bot.folder.root.clone(),
+            bot.workspace_root.clone(),
+            Arc::clone(&self.policy_engine),
+            Arc::clone(&self.sandbox),
+            bot.kill_handle.subscribe(),
+        );
+        if let Some(ref egress) = self.egress {
+            ctx = ctx.with_egress(Arc::clone(egress));
+        }
+        if let Some(port) = self.egress_proxy_port {
+            ctx = ctx.with_egress_proxy_port(port);
+        }
+        ctx
+    }
+
+    /// Triggers the kill switch for a single bot, logs `KillSwitchTriggered` to its tape,
+    /// sets its status to [`BotStatus::Killed`], and broadcasts events.
+    pub fn trigger_bot_kill(&self, bot_id: &str, reason: &str) -> Result<(), DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.kill_handle.kill();
+            bot.status = BotStatus::Killed;
+            bot.log_tape(
+                TapeEventType::KillSwitchTriggered,
+                json!({
+                    "scope": "bot",
+                    "bot_id": bot_id,
+                    "reason": reason,
+                }),
+                &secret_refs,
+            )?;
+        }
+
+        // Remove any pending approvals belonging to the killed bot.
+        if let Ok(mut pending) = self.pending_approvals.write() {
+            pending.retain(|_, rec| rec.approval.bot_id != bot_id);
+        }
+
+        self.emit(DaemonEvent::BotStatusChanged {
+            bot_id: bot_id.to_string(),
+            status: BotStatus::Killed,
+        });
+        self.emit(DaemonEvent::KillSwitchTriggered {
+            bot_id: Some(bot_id.to_string()),
+            reason: reason.to_string(),
+        });
+
+        Ok(())
+    }
+
+    /// Triggers the global kill switch AND every loaded bot's [`KillHandle`], transitions
+    /// every bot to [`BotStatus::Killed`], logs `KillSwitchTriggered` to every bot's tape,
+    /// and broadcasts [`DaemonEvent::KillSwitchTriggered`].
+    pub fn trigger_global_kill(&self, reason: &str) -> Result<Vec<String>, DaemonError> {
+        self.global_kill.kill();
+
+        let bot_entries: Vec<(String, Arc<Mutex<BotRuntime>>)> = {
+            let guard = self
+                .bots
+                .read()
+                .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
+            guard
+                .iter()
+                .map(|(id, arc)| (id.clone(), Arc::clone(arc)))
+                .collect()
+        };
+
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let mut killed_bots = Vec::with_capacity(bot_entries.len());
+
+        for (bot_id, bot_arc) in bot_entries {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.kill_handle.kill();
+            bot.status = BotStatus::Killed;
+            bot.log_tape(
+                TapeEventType::KillSwitchTriggered,
+                json!({
+                    "scope": "global",
+                    "bot_id": bot_id,
+                    "reason": reason,
+                }),
+                &secret_refs,
+            )?;
+            killed_bots.push(bot_id.clone());
+            drop(bot);
+
+            self.emit(DaemonEvent::BotStatusChanged {
+                bot_id,
+                status: BotStatus::Killed,
+            });
+        }
+
+        if let Ok(mut pending) = self.pending_approvals.write() {
+            pending.clear();
+        }
+
+        killed_bots.sort();
+        self.emit(DaemonEvent::KillSwitchTriggered {
+            bot_id: None,
+            reason: reason.to_string(),
+        });
+
+        Ok(killed_bots)
+    }
+
+    /// Toggles (or explicitly sets) a skill on a bot and returns the new enabled state.
+    pub fn toggle_skill(
+        &self,
+        bot_id: &str,
+        skill: &str,
+        explicit_enabled: Option<bool>,
+    ) -> Result<bool, DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+        let Some(current) = bot.skill_toggles.get_mut(skill) else {
+            return Err(DaemonError::SkillNotFound {
+                bot_id: bot_id.to_string(),
+                skill: skill.to_string(),
+            });
+        };
+
+        let next = explicit_enabled.unwrap_or(!*current);
+        *current = next;
+        if let Some(sf) = bot.folder.skills.iter_mut().find(|s| s.name == skill) {
+            sf.enabled = next;
+        }
+        Ok(next)
+    }
+
+    /// Returns a snapshot of all pending approvals (optionally filtered to a single bot).
+    #[must_use]
+    pub fn list_pending_approvals(&self, bot_id: Option<&str>) -> Vec<PendingApproval> {
+        let Ok(guard) = self.pending_approvals.read() else {
+            return Vec::new();
+        };
+        guard
+            .values()
+            .filter(|rec| bot_id.is_none_or(|id| rec.approval.bot_id == id))
+            .map(|rec| rec.approval.clone())
+            .collect()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nirmata_model::MockModelClient;
+    use nirmata_sandbox::FailingTestBackend;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn create_sample_bot(dir: &Path, id: &str, workspace: &Path) -> PathBuf {
+        let bot_dir = dir.join(id);
+        fs::create_dir_all(bot_dir.join("skills")).unwrap();
+        let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+        let toml = format!(
+            r#"
+[bot]
+id = "{id}"
+name = "Bot {id}"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5:14b"
+
+[tools]
+enabled = ["file_read", "file_edit"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{ws_escaped}"]
+"#
+        );
+        fs::write(bot_dir.join("bot.toml"), toml).unwrap();
+        fs::write(bot_dir.join("SOUL.md"), "# Soul\nBe precise.").unwrap();
+        fs::write(bot_dir.join("skills").join("rust.md"), "# Rust Skill").unwrap();
+        bot_dir
+    }
+
+    #[test]
+    fn bot_status_serializes_snake_case() {
+        assert_eq!(serde_json::to_string(&BotStatus::Idle).unwrap(), "\"idle\"");
+        assert_eq!(
+            serde_json::to_string(&BotStatus::WaitingApproval).unwrap(),
+            "\"waiting_approval\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BotStatus::Overnight).unwrap(),
+            "\"overnight\""
+        );
+        assert_eq!(
+            serde_json::to_string(&BotStatus::Killed).unwrap(),
+            "\"killed\""
+        );
+    }
+
+    #[test]
+    fn global_kill_triggers_every_bot_kill_handle_and_logs_tape() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let b1 = create_sample_bot(tmp.path(), "bot-1", &workspace);
+        let b2 = create_sample_bot(tmp.path(), "bot-2", &workspace);
+
+        let state = DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::default()),
+        );
+
+        state.load_bot_folder(&b1, workspace.clone()).unwrap();
+        state.load_bot_folder(&b2, workspace).unwrap();
+
+        let killed = state.trigger_global_kill("emergency test").unwrap();
+        assert_eq!(killed, vec!["bot-1".to_string(), "bot-2".to_string()]);
+        assert!(state.global_kill.is_killed());
+
+        for id in ["bot-1", "bot-2"] {
+            let bot_arc = state.get_bot(id).unwrap();
+            let bot = bot_arc.lock().unwrap();
+            assert!(bot.kill_handle.is_killed());
+            assert_eq!(bot.status, BotStatus::Killed);
+            assert!(bot
+                .tape
+                .events()
+                .iter()
+                .any(|e| e.event_type == TapeEventType::KillSwitchTriggered));
+            assert!(TapeLog::verify_events(bot.tape.events()).is_ok());
+        }
+    }
+
+    #[test]
+    fn skill_toggle_flips_and_rejects_unknown_skill() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+        let b1 = create_sample_bot(tmp.path(), "bot-1", &workspace);
+
+        let state = DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::default()),
+        );
+        state.load_bot_folder(&b1, workspace).unwrap();
+
+        assert!(!state.toggle_skill("bot-1", "rust", None).unwrap());
+        assert!(state.toggle_skill("bot-1", "rust", None).unwrap());
+        assert!(!state.toggle_skill("bot-1", "rust", Some(false)).unwrap());
+
+        let err = state.toggle_skill("bot-1", "missing", None).unwrap_err();
+        assert!(matches!(err, DaemonError::SkillNotFound { .. }));
+    }
+}

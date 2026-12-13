@@ -1,0 +1,1629 @@
+//! Local loopback HTTP/CONNECT egress proxy and direct `EgressClient` sharing the same
+//! allowlist and vault secret-injection checkpoint.
+
+use std::net::{IpAddr, Ipv6Addr, SocketAddr};
+use std::str::FromStr;
+use std::sync::Arc;
+
+use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use reqwest::Method;
+use serde::Serialize;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
+use tracing::{debug, info, warn};
+use url::Url;
+
+use crate::allowlist::{normalize_host, HostAllowlist};
+use crate::error::EgressError;
+use crate::vault::SecretVault;
+
+/// Maximum permitted HTTP request header block size (64 KiB).
+const MAX_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum permitted HTTP request body size (16 MiB).
+const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+
+/// Structured JSON error payload returned by the proxy on denied or malformed requests.
+#[derive(Debug, Serialize)]
+struct ProxyErrorBody<'a> {
+    error: &'a str,
+    message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    host: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    port: Option<u16>,
+}
+
+/// Response returned by [`EgressClient::fetch`].
+#[derive(Debug, Clone)]
+pub struct EgressResponse {
+    /// HTTP status code (e.g., 200, 404).
+    pub status: u16,
+    /// Response headers as `(name, value)` pairs.
+    pub headers: Vec<(String, String)>,
+    /// Raw response body bytes.
+    pub body: Vec<u8>,
+}
+
+impl EgressResponse {
+    /// Decodes the response body as UTF-8.
+    pub fn text(&self) -> Result<String, std::string::FromUtf8Error> {
+        String::from_utf8(self.body.clone())
+    }
+}
+
+/// Direct HTTP client that enforces the exact same [`HostAllowlist`] and [`SecretVault`]
+/// checkpoint as [`EgressProxy`].
+///
+/// Intended for direct use by `nirmata-tools` (e.g., `web_fetch`) so tool-initiated HTTP
+/// requests never bypass allowlist enforcement or secret scoping.
+#[derive(Debug, Clone)]
+pub struct EgressClient {
+    allowlist: Arc<HostAllowlist>,
+    vault: Arc<SecretVault>,
+    http: reqwest::Client,
+}
+
+impl EgressClient {
+    /// Creates a new `EgressClient` owning the given allowlist and secret vault.
+    pub fn new(allowlist: HostAllowlist, vault: SecretVault) -> Result<Self, EgressError> {
+        Self::from_shared(Arc::new(allowlist), Arc::new(vault))
+    }
+
+    /// Creates a new `EgressClient` sharing an existing allowlist and secret vault.
+    pub fn from_shared(
+        allowlist: Arc<HostAllowlist>,
+        vault: Arc<SecretVault>,
+    ) -> Result<Self, EgressError> {
+        let http = build_upstream_http_client()?;
+        Ok(Self {
+            allowlist,
+            vault,
+            http,
+        })
+    }
+
+    /// Returns a reference to the underlying allowlist.
+    #[must_use]
+    pub fn allowlist(&self) -> &Arc<HostAllowlist> {
+        &self.allowlist
+    }
+
+    /// Executes an outbound HTTP request through the allowlist + vault checkpoint.
+    ///
+    /// - Strictly validates the URL (`http` or `https`, no userinfo).
+    /// - Validates any caller-supplied `Host` header matches the target host (and port if given).
+    /// - Enforces [`HostAllowlist::is_allowed`] and link-local/cloud-metadata IP blocking.
+    /// - Injects any [`SecretVault`] headers scoped to the exact target host.
+    /// - Does NOT follow HTTP redirects automatically (prevents redirect-based allowlist bypass
+    ///   or secret leakage to a different host).
+    pub async fn fetch(
+        &self,
+        method: &str,
+        url: &str,
+        headers: &[(String, String)],
+        body: Option<&[u8]>,
+    ) -> Result<EgressResponse, EgressError> {
+        let parsed_method = Method::from_bytes(method.as_bytes()).map_err(|_| {
+            EgressError::InvalidRequest(format!("invalid HTTP method '{method}'"))
+        })?;
+
+        let (parsed_url, target_host, target_port) = parse_and_validate_url(url)?;
+
+        // Check caller-supplied Host headers against the target authority.
+        let mut seen_host = false;
+        for (name, value) in headers {
+            if name.eq_ignore_ascii_case("host") {
+                if seen_host {
+                    return Err(EgressError::InvalidRequest(
+                        "multiple Host headers are not permitted".to_string(),
+                    ));
+                }
+                seen_host = true;
+                validate_host_header_matches(value, &target_host, target_port)?;
+            }
+        }
+
+        if !self.allowlist.is_allowed(&target_host, target_port) {
+            warn!(
+                decision = "deny",
+                method = %parsed_method,
+                target_host = %target_host,
+                target_port = ?target_port,
+                reason = "host_not_allowlisted",
+                "egress client denied outbound request"
+            );
+            return Err(EgressError::HostDenied {
+                host: target_host,
+                port: target_port,
+                reason: "host is not in the egress allowlist".to_string(),
+            });
+        }
+
+        let effective_port = target_port.ok_or_else(|| {
+            EgressError::InvalidUrl(format!("could not determine port for URL '{url}'"))
+        })?;
+        resolve_and_validate_addrs(&self.allowlist, &target_host, effective_port).await?;
+
+        let mut header_map = HeaderMap::new();
+        for (name, value) in headers {
+            if is_hop_by_hop_or_host_header(name) {
+                continue;
+            }
+            let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+                EgressError::InvalidRequest(format!("invalid request header name '{name}'"))
+            })?;
+            let hval = HeaderValue::from_str(value).map_err(|_| {
+                EgressError::InvalidRequest(format!("invalid request header value for '{name}'"))
+            })?;
+            header_map.append(hname, hval);
+        }
+
+        let injected = inject_vault_headers(&self.vault, &target_host, &mut header_map)?;
+
+        info!(
+            decision = "allow",
+            method = %parsed_method,
+            target_host = %target_host,
+            target_port = effective_port,
+            injected_header_count = injected,
+            "egress client forwarding request"
+        );
+
+        let mut req_builder = self
+            .http
+            .request(parsed_method, parsed_url)
+            .headers(header_map);
+        if let Some(body_bytes) = body {
+            req_builder = req_builder.body(body_bytes.to_vec());
+        }
+
+        let resp = req_builder.send().await?;
+        let status = resp.status().as_u16();
+        let resp_headers = resp
+            .headers()
+            .iter()
+            .filter_map(|(k, v)| {
+                v.to_str()
+                    .ok()
+                    .map(|val| (k.as_str().to_string(), val.to_string()))
+            })
+            .collect();
+        let resp_body = resp.bytes().await?.to_vec();
+
+        Ok(EgressResponse {
+            status,
+            headers: resp_headers,
+            body: resp_body,
+        })
+    }
+}
+
+/// Local loopback HTTP/HTTPS (`CONNECT`) egress proxy enforcing a strict named-host
+/// allowlist and host-scoped secret vault injection.
+pub struct EgressProxy {
+    local_addr: SocketAddr,
+    allowlist: Arc<HostAllowlist>,
+    vault: Arc<SecretVault>,
+    shutdown_tx: watch::Sender<bool>,
+    accept_task: Option<JoinHandle<()>>,
+}
+
+impl std::fmt::Debug for EgressProxy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EgressProxy")
+            .field("local_addr", &self.local_addr)
+            .field("allowlist", &self.allowlist)
+            .field("vault", &self.vault)
+            .finish()
+    }
+}
+
+impl EgressProxy {
+    /// Starts the egress proxy bound to `127.0.0.1:0` (ephemeral loopback port).
+    pub async fn start(allowlist: HostAllowlist, vault: SecretVault) -> Result<Self, EgressError> {
+        Self::start_shared(Arc::new(allowlist), Arc::new(vault)).await
+    }
+
+    /// Starts the egress proxy bound to `127.0.0.1:0` using shared allowlist and vault instances.
+    pub async fn start_shared(
+        allowlist: Arc<HostAllowlist>,
+        vault: Arc<SecretVault>,
+    ) -> Result<Self, EgressError> {
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let local_addr = listener.local_addr()?;
+        let http = build_upstream_http_client()?;
+        let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+        let allowlist_clone = Arc::clone(&allowlist);
+        let vault_clone = Arc::clone(&vault);
+
+        let accept_task = tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = shutdown_rx.changed() => {
+                        if *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    accepted = listener.accept() => {
+                        match accepted {
+                            Ok((stream, peer_addr)) => {
+                                let allowlist = Arc::clone(&allowlist_clone);
+                                let vault = Arc::clone(&vault_clone);
+                                let http = http.clone();
+                                tokio::spawn(async move {
+                                    if let Err(err) = handle_connection(stream, allowlist, vault, http).await {
+                                        debug!(peer = %peer_addr, error = %err, "proxy connection ended with error");
+                                    }
+                                });
+                            }
+                            Err(err) => {
+                                warn!(error = %err, "egress proxy accept error");
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        info!(bind_addr = %local_addr, "nirmata egress proxy started");
+
+        Ok(Self {
+            local_addr,
+            allowlist,
+            vault,
+            shutdown_tx,
+            accept_task: Some(accept_task),
+        })
+    }
+
+    /// Returns the loopback socket address the proxy is listening on.
+    #[must_use]
+    pub fn local_addr(&self) -> SocketAddr {
+        self.local_addr
+    }
+
+    /// Returns the proxy URL suitable for `HTTP_PROXY` / `HTTPS_PROXY` environment variables.
+    #[must_use]
+    pub fn proxy_url(&self) -> String {
+        format!("http://{}", self.local_addr)
+    }
+
+    /// Creates an [`EgressClient`] sharing this proxy's allowlist and secret vault.
+    pub fn client(&self) -> Result<EgressClient, EgressError> {
+        EgressClient::from_shared(Arc::clone(&self.allowlist), Arc::clone(&self.vault))
+    }
+
+    /// Signals the proxy listener loop to stop accepting new connections.
+    pub fn shutdown(&mut self) {
+        let _ = self.shutdown_tx.send(true);
+        if let Some(handle) = self.accept_task.take() {
+            handle.abort();
+        }
+    }
+}
+
+impl Drop for EgressProxy {
+    fn drop(&mut self) {
+        self.shutdown();
+    }
+}
+
+fn build_upstream_http_client() -> Result<reqwest::Client, EgressError> {
+    reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(EgressError::HttpClient)
+}
+
+struct ParsedHttpHead {
+    method: String,
+    target: String,
+    version: String,
+    headers: Vec<(String, String)>,
+}
+
+async fn handle_connection(
+    mut stream: TcpStream,
+    allowlist: Arc<HostAllowlist>,
+    vault: Arc<SecretVault>,
+    http: reqwest::Client,
+) -> Result<(), EgressError> {
+    let Some((head_bytes, leftover)) = read_http_head(&mut stream).await? else {
+        return Ok(());
+    };
+
+    let parsed = match parse_http_head(&head_bytes) {
+        Ok(p) => p,
+        Err(msg) => {
+            write_json_error(
+                &mut stream,
+                400,
+                "Bad Request",
+                "invalid_request",
+                msg,
+                None,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    // Extract and validate Host header presence (reject duplicates).
+    let host_headers: Vec<&str> = parsed
+        .headers
+        .iter()
+        .filter(|(k, _)| k.eq_ignore_ascii_case("host"))
+        .map(|(_, v)| v.as_str())
+        .collect();
+
+    if host_headers.len() > 1 {
+        warn!(
+            decision = "deny",
+            method = %parsed.method,
+            target = %parsed.target,
+            reason = "duplicate_host_header",
+            "egress proxy rejected request with multiple Host headers"
+        );
+        write_json_error(
+            &mut stream,
+            403,
+            "Forbidden",
+            "host_header_mismatch",
+            "multiple Host headers are not permitted".to_string(),
+            None,
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let host_header: Option<String> = host_headers.first().map(|s| (*s).to_string());
+    if parsed.version == "HTTP/1.1" && host_header.is_none() {
+        write_json_error(
+            &mut stream,
+            400,
+            "Bad Request",
+            "missing_host_header",
+            "HTTP/1.1 requests must include a Host header".to_string(),
+            None,
+            None,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if parsed.method.eq_ignore_ascii_case("CONNECT") {
+        handle_connect(
+            stream,
+            parsed,
+            host_header.as_deref(),
+            leftover,
+            &allowlist,
+        )
+        .await
+    } else {
+        handle_http_forward(
+            stream,
+            parsed,
+            host_header.as_deref(),
+            leftover,
+            &allowlist,
+            &vault,
+            &http,
+        )
+        .await
+    }
+}
+
+async fn handle_connect(
+    mut client_stream: TcpStream,
+    parsed: ParsedHttpHead,
+    host_header: Option<&str>,
+    leftover: Vec<u8>,
+    allowlist: &HostAllowlist,
+) -> Result<(), EgressError> {
+    let (target_host, target_port_opt) = match parse_host_port(&parsed.target) {
+        Ok(pair) => pair,
+        Err(err) => {
+            write_json_error(
+                &mut client_stream,
+                400,
+                "Bad Request",
+                "invalid_connect_target",
+                err.to_string(),
+                None,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let Some(target_port) = target_port_opt else {
+        write_json_error(
+            &mut client_stream,
+            400,
+            "Bad Request",
+            "invalid_connect_target",
+            "CONNECT target must include an explicit :port".to_string(),
+            Some(&target_host),
+            None,
+        )
+        .await?;
+        return Ok(());
+    };
+
+    if let Some(hh) = host_header {
+        if let Err(err) = validate_host_header_matches(hh, &target_host, Some(target_port)) {
+            warn!(
+                decision = "deny",
+                method = "CONNECT",
+                target_host = %target_host,
+                target_port = target_port,
+                host_header = %hh,
+                reason = "host_header_mismatch",
+                "egress proxy denied CONNECT due to Host header mismatch"
+            );
+            write_json_error(
+                &mut client_stream,
+                403,
+                "Forbidden",
+                "host_header_mismatch",
+                err.to_string(),
+                Some(&target_host),
+                Some(target_port),
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    if !allowlist.is_allowed(&target_host, Some(target_port)) {
+        warn!(
+            decision = "deny",
+            method = "CONNECT",
+            target_host = %target_host,
+            target_port = target_port,
+            reason = "host_not_allowlisted",
+            "egress proxy denied CONNECT tunnel"
+        );
+        write_json_error(
+            &mut client_stream,
+            403,
+            "Forbidden",
+            "egress_denied",
+            format!("CONNECT to '{target_host}:{target_port}' is denied by egress allowlist"),
+            Some(&target_host),
+            Some(target_port),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let resolved_addrs = match resolve_and_validate_addrs(allowlist, &target_host, target_port).await
+    {
+        Ok(addrs) => addrs,
+        Err(EgressError::HostDenied { reason, .. }) => {
+            warn!(
+                decision = "deny",
+                method = "CONNECT",
+                target_host = %target_host,
+                target_port = target_port,
+                reason = %reason,
+                "egress proxy denied CONNECT due to blocked resolved IP"
+            );
+            write_json_error(
+                &mut client_stream,
+                403,
+                "Forbidden",
+                "egress_denied",
+                reason,
+                Some(&target_host),
+                Some(target_port),
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(err) => {
+            write_json_error(
+                &mut client_stream,
+                502,
+                "Bad Gateway",
+                "upstream_resolution_failed",
+                err.to_string(),
+                Some(&target_host),
+                Some(target_port),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let mut upstream = match connect_first_addr(&resolved_addrs).await {
+        Ok(stream) => stream,
+        Err(err) => {
+            write_json_error(
+                &mut client_stream,
+                502,
+                "Bad Gateway",
+                "upstream_connect_failed",
+                err.to_string(),
+                Some(&target_host),
+                Some(target_port),
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    info!(
+        decision = "allow",
+        method = "CONNECT",
+        target_host = %target_host,
+        target_port = target_port,
+        "egress proxy established CONNECT tunnel"
+    );
+
+    client_stream
+        .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+        .await?;
+    client_stream.flush().await?;
+
+    if !leftover.is_empty() {
+        upstream.write_all(&leftover).await?;
+    }
+
+    let _ = tokio::io::copy_bidirectional(&mut client_stream, &mut upstream).await;
+    Ok(())
+}
+
+async fn handle_http_forward(
+    mut client_stream: TcpStream,
+    parsed: ParsedHttpHead,
+    host_header: Option<&str>,
+    leftover: Vec<u8>,
+    allowlist: &HostAllowlist,
+    vault: &SecretVault,
+    http: &reqwest::Client,
+) -> Result<(), EgressError> {
+    let (parsed_url, target_host, target_port) = match parse_and_validate_url(&parsed.target) {
+        Ok(v) => v,
+        Err(err) => {
+            write_json_error(
+                &mut client_stream,
+                400,
+                "Bad Request",
+                "invalid_target_url",
+                err.to_string(),
+                None,
+                None,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    if let Some(hh) = host_header {
+        if let Err(err) = validate_host_header_matches(hh, &target_host, target_port) {
+            warn!(
+                decision = "deny",
+                method = %parsed.method,
+                target_host = %target_host,
+                target_port = ?target_port,
+                host_header = %hh,
+                reason = "host_header_mismatch",
+                "egress proxy denied HTTP request due to Host header mismatch"
+            );
+            write_json_error(
+                &mut client_stream,
+                403,
+                "Forbidden",
+                "host_header_mismatch",
+                err.to_string(),
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+    }
+
+    if !allowlist.is_allowed(&target_host, target_port) {
+        warn!(
+            decision = "deny",
+            method = %parsed.method,
+            target_host = %target_host,
+            target_port = ?target_port,
+            reason = "host_not_allowlisted",
+            "egress proxy denied HTTP request"
+        );
+        write_json_error(
+            &mut client_stream,
+            403,
+            "Forbidden",
+            "egress_denied",
+            format!("egress to '{target_host}' is denied by allowlist"),
+            Some(&target_host),
+            target_port,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let effective_port = target_port.unwrap_or(80);
+    if let Err(err) = resolve_and_validate_addrs(allowlist, &target_host, effective_port).await {
+        match err {
+            EgressError::HostDenied { reason, .. } => {
+                warn!(
+                    decision = "deny",
+                    method = %parsed.method,
+                    target_host = %target_host,
+                    target_port = effective_port,
+                    reason = %reason,
+                    "egress proxy denied HTTP request due to blocked resolved IP"
+                );
+                write_json_error(
+                    &mut client_stream,
+                    403,
+                    "Forbidden",
+                    "egress_denied",
+                    reason,
+                    Some(&target_host),
+                    Some(effective_port),
+                )
+                .await?;
+            }
+            other => {
+                write_json_error(
+                    &mut client_stream,
+                    502,
+                    "Bad Gateway",
+                    "upstream_resolution_failed",
+                    other.to_string(),
+                    Some(&target_host),
+                    Some(effective_port),
+                )
+                .await?;
+            }
+        }
+        return Ok(());
+    }
+
+    let body = match read_request_body(&mut client_stream, &parsed.headers, leftover).await {
+        Ok(b) => b,
+        Err(msg) => {
+            write_json_error(
+                &mut client_stream,
+                400,
+                "Bad Request",
+                "invalid_request_body",
+                msg,
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let reqwest_method = match Method::from_bytes(parsed.method.as_bytes()) {
+        Ok(m) => m,
+        Err(_) => {
+            write_json_error(
+                &mut client_stream,
+                400,
+                "Bad Request",
+                "invalid_method",
+                format!("unsupported HTTP method '{}'", parsed.method),
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let mut header_map = HeaderMap::new();
+    for (name, value) in &parsed.headers {
+        if is_hop_by_hop_or_host_header(name) {
+            continue;
+        }
+        if let (Ok(hname), Ok(hval)) = (
+            HeaderName::from_bytes(name.as_bytes()),
+            HeaderValue::from_str(value),
+        ) {
+            header_map.append(hname, hval);
+        }
+    }
+
+    let injected = inject_vault_headers(vault, &target_host, &mut header_map)?;
+
+    info!(
+        decision = "allow",
+        method = %reqwest_method,
+        target_host = %target_host,
+        target_port = effective_port,
+        injected_header_count = injected,
+        "egress proxy forwarding HTTP request"
+    );
+
+    let mut req_builder = http.request(reqwest_method, parsed_url).headers(header_map);
+    if !body.is_empty() {
+        req_builder = req_builder.body(body);
+    }
+
+    let resp = match req_builder.send().await {
+        Ok(r) => r,
+        Err(err) => {
+            write_json_error(
+                &mut client_stream,
+                502,
+                "Bad Gateway",
+                "upstream_request_failed",
+                err.to_string(),
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let status = resp.status();
+    let reason = status.canonical_reason().unwrap_or("OK");
+    let resp_headers = resp.headers().clone();
+    let resp_body = resp.bytes().await.unwrap_or_default();
+
+    let mut response_head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
+    for (name, value) in &resp_headers {
+        let key = name.as_str();
+        if key.eq_ignore_ascii_case("transfer-encoding")
+            || key.eq_ignore_ascii_case("connection")
+            || key.eq_ignore_ascii_case("keep-alive")
+            || key.eq_ignore_ascii_case("content-length")
+        {
+            continue;
+        }
+        if let Ok(val_str) = value.to_str() {
+            response_head.push_str(&format!("{key}: {val_str}\r\n"));
+        }
+    }
+    response_head.push_str(&format!("Content-Length: {}\r\n", resp_body.len()));
+    response_head.push_str("Connection: close\r\n\r\n");
+
+    client_stream.write_all(response_head.as_bytes()).await?;
+    if !resp_body.is_empty() {
+        client_stream.write_all(&resp_body).await?;
+    }
+    client_stream.flush().await?;
+
+    Ok(())
+}
+
+async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, EgressError> {
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 2048];
+
+    loop {
+        if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+            let head = buf[..pos].to_vec();
+            let leftover = buf[pos + 4..].to_vec();
+            return Ok(Some((head, leftover)));
+        }
+        if buf.len() >= MAX_HEADER_BYTES {
+            return Err(EgressError::InvalidRequest(
+                "HTTP request headers exceed maximum size".to_string(),
+            ));
+        }
+        let n = stream.read(&mut chunk).await?;
+        if n == 0 {
+            if buf.is_empty() {
+                return Ok(None);
+            }
+            return Err(EgressError::InvalidRequest(
+                "unexpected EOF while reading HTTP headers".to_string(),
+            ));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+}
+
+fn parse_http_head(head_bytes: &[u8]) -> Result<ParsedHttpHead, String> {
+    let head_str = std::str::from_utf8(head_bytes)
+        .map_err(|_| "HTTP request headers must be valid UTF-8".to_string())?;
+    let mut lines = head_str.split("\r\n");
+    let request_line = lines
+        .next()
+        .ok_or_else(|| "missing HTTP request line".to_string())?;
+
+    let mut parts = request_line.split(' ');
+    let method = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing HTTP method".to_string())?
+        .to_string();
+    let target = parts
+        .next()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "missing HTTP request target".to_string())?
+        .to_string();
+    let version = parts
+        .next()
+        .filter(|s| s.starts_with("HTTP/1."))
+        .ok_or_else(|| "unsupported or missing HTTP version".to_string())?
+        .to_string();
+    if parts.next().is_some() {
+        return Err("malformed HTTP request line".to_string());
+    }
+
+    let mut headers = Vec::new();
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            return Err(format!("malformed HTTP header line '{line}'"));
+        };
+        let name = name.trim();
+        if name.is_empty() || name.chars().any(char::is_whitespace) {
+            return Err(format!("invalid HTTP header name '{name}'"));
+        }
+        headers.push((name.to_string(), value.trim().to_string()));
+    }
+
+    Ok(ParsedHttpHead {
+        method,
+        target,
+        version,
+        headers,
+    })
+}
+
+async fn read_request_body(
+    stream: &mut TcpStream,
+    headers: &[(String, String)],
+    leftover: Vec<u8>,
+) -> Result<Vec<u8>, String> {
+    let mut content_length: Option<usize> = None;
+    let mut is_chunked = false;
+
+    for (name, value) in headers {
+        if name.eq_ignore_ascii_case("transfer-encoding") {
+            if value.to_ascii_lowercase().contains("chunked") {
+                is_chunked = true;
+            }
+        } else if name.eq_ignore_ascii_case("content-length") {
+            let parsed_len: usize = value
+                .parse()
+                .map_err(|_| format!("invalid Content-Length '{value}'"))?;
+            if let Some(prev) = content_length {
+                if prev != parsed_len {
+                    return Err("conflicting Content-Length headers".to_string());
+                }
+            }
+            content_length = Some(parsed_len);
+        }
+    }
+
+    if is_chunked && content_length.is_some() {
+        return Err(
+            "request must not include both Transfer-Encoding and Content-Length".to_string(),
+        );
+    }
+
+    if let Some(len) = content_length {
+        if len > MAX_BODY_BYTES {
+            return Err(format!(
+                "request body length {len} exceeds maximum {MAX_BODY_BYTES}"
+            ));
+        }
+        let mut body = leftover;
+        while body.len() < len {
+            let mut buf = [0u8; 4096];
+            let to_read = (len - body.len()).min(buf.len());
+            let n = stream
+                .read(&mut buf[..to_read])
+                .await
+                .map_err(|e| format!("failed reading request body: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF while reading request body".to_string());
+            }
+            body.extend_from_slice(&buf[..n]);
+        }
+        body.truncate(len);
+        return Ok(body);
+    }
+
+    if is_chunked {
+        return read_chunked_body(stream, leftover).await;
+    }
+
+    Ok(Vec::new())
+}
+
+async fn read_chunked_body(stream: &mut TcpStream, mut buf: Vec<u8>) -> Result<Vec<u8>, String> {
+    let mut decoded = Vec::new();
+    let mut tmp = [0u8; 4096];
+
+    loop {
+        let crlf_pos = loop {
+            if let Some(pos) = find_subsequence(&buf, b"\r\n") {
+                break pos;
+            }
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("failed reading chunk size: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF in chunked body".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if buf.len() > MAX_BODY_BYTES {
+                return Err("chunked body exceeded maximum size".to_string());
+            }
+        };
+
+        let size_line = std::str::from_utf8(&buf[..crlf_pos])
+            .map_err(|_| "invalid UTF-8 in chunk size".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| format!("invalid chunk size '{size_hex}'"))?;
+        buf.drain(..crlf_pos + 2);
+
+        if chunk_size == 0 {
+            return Ok(decoded);
+        }
+
+        if decoded.len().saturating_add(chunk_size) > MAX_BODY_BYTES {
+            return Err("chunked body exceeded maximum size".to_string());
+        }
+
+        while buf.len() < chunk_size + 2 {
+            let n = stream
+                .read(&mut tmp)
+                .await
+                .map_err(|e| format!("failed reading chunk data: {e}"))?;
+            if n == 0 {
+                return Err("unexpected EOF in chunk data".to_string());
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+
+        decoded.extend_from_slice(&buf[..chunk_size]);
+        if &buf[chunk_size..chunk_size + 2] != b"\r\n" {
+            return Err("malformed chunk terminator".to_string());
+        }
+        buf.drain(..chunk_size + 2);
+    }
+}
+
+fn parse_and_validate_url(raw_url: &str) -> Result<(Url, String, Option<u16>), EgressError> {
+    let parsed = Url::parse(raw_url)
+        .map_err(|e| EgressError::InvalidUrl(format!("failed to parse URL '{raw_url}': {e}")))?;
+
+    let scheme = parsed.scheme();
+    if scheme != "http" && scheme != "https" {
+        return Err(EgressError::InvalidUrl(format!(
+            "unsupported URL scheme '{scheme}'"
+        )));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(EgressError::InvalidUrl(
+            "URL userinfo is not permitted in egress requests".to_string(),
+        ));
+    }
+
+    let raw_host = parsed
+        .host_str()
+        .ok_or_else(|| EgressError::InvalidUrl("URL is missing a host".to_string()))?;
+
+    let normalized_host = normalize_host(raw_host)
+        .ok_or_else(|| EgressError::InvalidUrl(format!("invalid host '{raw_host}'")))?;
+
+    let port = parsed.port_or_known_default();
+    Ok((parsed, normalized_host, port))
+}
+
+/// Parses `host` or `host:port` (including bracketed IPv6 `[::1]:port`) into `(normalized_host, Option<u16>)`.
+fn parse_host_port(raw: &str) -> Result<(String, Option<u16>), EgressError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(EgressError::InvalidRequest(format!(
+            "invalid host[:port] value '{raw}'"
+        )));
+    }
+
+    if trimmed.starts_with('[') {
+        let Some(close_idx) = trimmed.find(']') else {
+            return Err(EgressError::InvalidRequest(format!(
+                "unclosed IPv6 bracket in '{raw}'"
+            )));
+        };
+        let ip_inner = &trimmed[1..close_idx];
+        let v6 = Ipv6Addr::from_str(ip_inner).map_err(|_| {
+            EgressError::InvalidRequest(format!("invalid IPv6 address in '{raw}'"))
+        })?;
+        let rest = &trimmed[close_idx + 1..];
+        let port = if rest.is_empty() {
+            None
+        } else if let Some(port_str) = rest.strip_prefix(':') {
+            let p: u16 = port_str.parse().map_err(|_| {
+                EgressError::InvalidRequest(format!("invalid port '{port_str}' in '{raw}'"))
+            })?;
+            if p == 0 {
+                return Err(EgressError::InvalidRequest(
+                    "port must be greater than 0".to_string(),
+                ));
+            }
+            Some(p)
+        } else {
+            return Err(EgressError::InvalidRequest(format!(
+                "unexpected characters after ']' in '{raw}'"
+            )));
+        };
+        return Ok((v6.to_string(), port));
+    }
+
+    // Bare IPv6 address without brackets (no port).
+    if let Ok(ip) = IpAddr::from_str(trimmed) {
+        return Ok((ip.to_string(), None));
+    }
+
+    let (host_part, port_opt) = match trimmed.rsplit_once(':') {
+        Some((h, p)) => {
+            let port: u16 = p.parse().map_err(|_| {
+                EgressError::InvalidRequest(format!("invalid port '{p}' in '{raw}'"))
+            })?;
+            if port == 0 {
+                return Err(EgressError::InvalidRequest(
+                    "port must be greater than 0".to_string(),
+                ));
+            }
+            (h, Some(port))
+        }
+        None => (trimmed, None),
+    };
+
+    let normalized = normalize_host(host_part).ok_or_else(|| {
+        EgressError::InvalidRequest(format!("invalid host '{host_part}' in '{raw}'"))
+    })?;
+
+    Ok((normalized, port_opt))
+}
+
+fn validate_host_header_matches(
+    host_header: &str,
+    target_host: &str,
+    target_port: Option<u16>,
+) -> Result<(), EgressError> {
+    let (header_host, header_port) = parse_host_port(host_header).map_err(|_| {
+        EgressError::HostHeaderMismatch {
+            target_host: target_host.to_string(),
+            header_host: host_header.to_string(),
+        }
+    })?;
+
+    if header_host != target_host {
+        return Err(EgressError::HostHeaderMismatch {
+            target_host: target_host.to_string(),
+            header_host,
+        });
+    }
+
+    if let (Some(hp), Some(tp)) = (header_port, target_port) {
+        if hp != tp {
+            return Err(EgressError::HostHeaderMismatch {
+                target_host: format!("{target_host}:{tp}"),
+                header_host: format!("{header_host}:{hp}"),
+            });
+        }
+    }
+
+    Ok(())
+}
+
+async fn resolve_and_validate_addrs(
+    allowlist: &HostAllowlist,
+    host: &str,
+    port: u16,
+) -> Result<Vec<SocketAddr>, EgressError> {
+    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
+        .await
+        .map_err(EgressError::Io)?
+        .collect();
+
+    if addrs.is_empty() {
+        return Err(EgressError::InvalidRequest(format!(
+            "DNS resolution for '{host}:{port}' returned no addresses"
+        )));
+    }
+
+    for addr in &addrs {
+        if !allowlist.is_resolved_ip_allowed(addr.ip(), Some(port)) {
+            return Err(EgressError::HostDenied {
+                host: host.to_string(),
+                port: Some(port),
+                reason: format!(
+                    "resolved IP '{}' is a blocked link-local or cloud-metadata address",
+                    addr.ip()
+                ),
+            });
+        }
+    }
+
+    Ok(addrs)
+}
+
+async fn connect_first_addr(addrs: &[SocketAddr]) -> Result<TcpStream, std::io::Error> {
+    let mut last_err = None;
+    for addr in addrs {
+        match TcpStream::connect(addr).await {
+            Ok(stream) => return Ok(stream),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::AddrNotAvailable, "no addresses to connect")
+    }))
+}
+
+fn inject_vault_headers(
+    vault: &SecretVault,
+    target_host: &str,
+    headers: &mut HeaderMap,
+) -> Result<usize, EgressError> {
+    let secret_headers = vault.headers_for_host(target_host);
+    let count = secret_headers.len();
+    for (name, value) in secret_headers {
+        let hname = HeaderName::from_bytes(name.as_bytes()).map_err(|_| {
+            EgressError::InvalidSecretRule(format!("invalid vault header name '{name}'"))
+        })?;
+        let hval = HeaderValue::from_str(&value).map_err(|_| {
+            EgressError::InvalidSecretRule(format!("invalid vault header value for '{name}'"))
+        })?;
+        // Use `insert` (not `append`) to overwrite any caller-supplied value for the same header.
+        headers.insert(hname, hval);
+    }
+    Ok(count)
+}
+
+fn is_hop_by_hop_or_host_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("host")
+        || name.eq_ignore_ascii_case("connection")
+        || name.eq_ignore_ascii_case("keep-alive")
+        || name.eq_ignore_ascii_case("proxy-authenticate")
+        || name.eq_ignore_ascii_case("proxy-authorization")
+        || name.eq_ignore_ascii_case("proxy-connection")
+        || name.eq_ignore_ascii_case("te")
+        || name.eq_ignore_ascii_case("trailer")
+        || name.eq_ignore_ascii_case("transfer-encoding")
+        || name.eq_ignore_ascii_case("upgrade")
+        || name.eq_ignore_ascii_case("content-length")
+}
+
+async fn write_json_error(
+    stream: &mut TcpStream,
+    status_code: u16,
+    reason: &str,
+    error_code: &str,
+    message: String,
+    host: Option<&str>,
+    port: Option<u16>,
+) -> Result<(), EgressError> {
+    let payload = ProxyErrorBody {
+        error: error_code,
+        message,
+        host,
+        port,
+    };
+    let json = serde_json::to_string(&payload)
+        .unwrap_or_else(|_| "{\"error\":\"internal_error\"}".to_string());
+    let response = format!(
+        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+        json.len()
+    );
+    stream.write_all(response.as_bytes()).await?;
+    stream.flush().await?;
+    Ok(())
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use serde_json::Value;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    use super::*;
+    use crate::vault::SecretRule;
+
+    /// Spawns a local loopback HTTP test server that echoes back request path and headers as JSON.
+    async fn spawn_echo_http_server() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut tmp = [0u8; 2048];
+                    loop {
+                        let Ok(n) = socket.read(&mut tmp).await else {
+                            return;
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&tmp[..n]);
+                        if find_subsequence(&buf, b"\r\n\r\n").is_some() {
+                            break;
+                        }
+                    }
+
+                    let head_end = find_subsequence(&buf, b"\r\n\r\n").unwrap();
+                    let head = std::str::from_utf8(&buf[..head_end]).unwrap();
+                    let mut lines = head.split("\r\n");
+                    let req_line = lines.next().unwrap_or("");
+                    let mut headers_map: HashMap<String, String> = HashMap::new();
+                    for line in lines {
+                        if let Some((k, v)) = line.split_once(':') {
+                            headers_map
+                                .insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+                        }
+                    }
+
+                    let body = serde_json::json!({
+                        "request_line": req_line,
+                        "headers": headers_map,
+                    })
+                    .to_string();
+
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = socket.write_all(resp.as_bytes()).await;
+                    let _ = socket.flush().await;
+                });
+            }
+        });
+
+        (addr, handle)
+    }
+
+    /// Spawns a simple TCP echo server on loopback for testing `CONNECT` tunnels.
+    async fn spawn_tcp_echo_server() -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut socket, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 1024];
+                    while let Ok(n) = socket.read(&mut buf).await {
+                        if n == 0 {
+                            break;
+                        }
+                        if socket.write_all(&buf[..n]).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        (addr, handle)
+    }
+
+    /// Sends a raw HTTP request string to `addr` and returns the full response string.
+    async fn send_raw_http(addr: SocketAddr, request: &str) -> String {
+        let mut stream = TcpStream::connect(addr).await.unwrap();
+        stream.write_all(request.as_bytes()).await.unwrap();
+        stream.flush().await.unwrap();
+
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.unwrap();
+        String::from_utf8(resp).unwrap()
+    }
+
+    #[tokio::test]
+    async fn allowed_host_succeeds_and_receives_injected_secret_header() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", target_addr.port())]).unwrap();
+        let mut vault = SecretVault::new();
+        vault
+            .insert(
+                "local_api_key",
+                SecretRule::new(
+                    "X-Vault-Secret",
+                    "super-secret-token-xyz",
+                    vec!["127.0.0.1".to_string()],
+                ),
+            )
+            .unwrap();
+
+        let proxy = EgressProxy::start(allowlist, vault).await.unwrap();
+
+        let req = format!(
+            "GET http://127.0.0.1:{}/v1/data HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nX-Client-Header: hello\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let raw_resp = send_raw_http(proxy.local_addr(), &req).await;
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected response: {raw_resp}"
+        );
+
+        let (_, body) = raw_resp.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(
+            json["headers"]["x-vault-secret"],
+            Value::String("super-secret-token-xyz".to_string())
+        );
+        assert_eq!(
+            json["headers"]["x-client-header"],
+            Value::String("hello".to_string())
+        );
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn non_allowlisted_host_returns_403_forbidden_with_json_body() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        // Allowlist only permits docs.rs, NOT 127.0.0.1
+        let allowlist = HostAllowlist::new(&["docs.rs".to_string()]).unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        let req = format!(
+            "GET http://127.0.0.1:{}/secret HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let raw_resp = send_raw_http(proxy.local_addr(), &req).await;
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403, got: {raw_resp}"
+        );
+
+        let (_, body) = raw_resp.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["error"], "egress_denied");
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn host_header_mismatch_spoofing_returns_403() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        let allowlist = HostAllowlist::new(&[
+            format!("127.0.0.1:{}", target_addr.port()),
+            "docs.rs".to_string(),
+        ])
+        .unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        // Request target is 127.0.0.1:<port>, but Host header spoofs docs.rs
+        let req = format!(
+            "GET http://127.0.0.1:{}/spoof HTTP/1.1\r\nHost: docs.rs\r\n\r\n",
+            target_addr.port()
+        );
+        let raw_resp = send_raw_http(proxy.local_addr(), &req).await;
+        assert!(
+            raw_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for Host spoofing, got: {raw_resp}"
+        );
+
+        let (_, body) = raw_resp.split_once("\r\n\r\n").unwrap();
+        let json: Value = serde_json::from_str(body).unwrap();
+        assert_eq!(json["error"], "host_header_mismatch");
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn secret_is_never_injected_on_different_allowed_host() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        // Allow both 127.0.0.1:<port> and localhost:<port>, but scope the secret ONLY to localhost
+        let allowlist = HostAllowlist::new(&[
+            format!("127.0.0.1:{}", target_addr.port()),
+            format!("localhost:{}", target_addr.port()),
+        ])
+        .unwrap();
+        let mut vault = SecretVault::new();
+        vault
+            .insert(
+                "localhost_only_secret",
+                SecretRule::new(
+                    "Authorization",
+                    "Bearer localhost-only-token",
+                    vec!["localhost".to_string()],
+                ),
+            )
+            .unwrap();
+
+        let proxy = EgressProxy::start(allowlist, vault).await.unwrap();
+
+        // Request to 127.0.0.1 must succeed, but MUST NOT receive the localhost-scoped secret!
+        let req_ip = format!(
+            "GET http://127.0.0.1:{}/check HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let resp_ip = send_raw_http(proxy.local_addr(), &req_ip).await;
+        assert!(resp_ip.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, body_ip) = resp_ip.split_once("\r\n\r\n").unwrap();
+        let json_ip: Value = serde_json::from_str(body_ip).unwrap();
+        assert!(
+            json_ip["headers"].get("authorization").is_none(),
+            "secret leaked to non-matching allowed host 127.0.0.1: {json_ip}"
+        );
+
+        // Request to localhost DOES receive the secret
+        let req_localhost = format!(
+            "GET http://localhost:{}/check HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let resp_localhost = send_raw_http(proxy.local_addr(), &req_localhost).await;
+        assert!(resp_localhost.starts_with("HTTP/1.1 200 OK\r\n"));
+        let (_, body_lh) = resp_localhost.split_once("\r\n\r\n").unwrap();
+        let json_lh: Value = serde_json::from_str(body_lh).unwrap();
+        assert_eq!(
+            json_lh["headers"]["authorization"],
+            Value::String("Bearer localhost-only-token".to_string())
+        );
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn connect_to_disallowed_host_returns_403_and_allowed_loopback_succeeds() {
+        let (echo_addr, echo_handle) = spawn_tcp_echo_server().await;
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", echo_addr.port())]).unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        // 1. CONNECT to disallowed host returns 403
+        let denied_req = "CONNECT evil.example.com:443 HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n";
+        let denied_resp = send_raw_http(proxy.local_addr(), denied_req).await;
+        assert!(
+            denied_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for disallowed CONNECT, got: {denied_resp}"
+        );
+
+        // 2. CONNECT with mismatched Host header returns 403
+        let spoof_req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: evil.example.com:443\r\n\r\n",
+            echo_addr.port()
+        );
+        let spoof_resp = send_raw_http(proxy.local_addr(), &spoof_req).await;
+        assert!(
+            spoof_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for spoofed CONNECT Host header, got: {spoof_resp}"
+        );
+
+        // 3. CONNECT to allowed loopback echo server succeeds and relays bytes bidirectionally
+        let mut tunnel = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            echo_addr.port(),
+            echo_addr.port()
+        );
+        tunnel.write_all(connect_req.as_bytes()).await.unwrap();
+        tunnel.flush().await.unwrap();
+
+        let mut head_buf = [0u8; 128];
+        let n = tunnel.read(&mut head_buf).await.unwrap();
+        let head_str = std::str::from_utf8(&head_buf[..n]).unwrap();
+        assert!(
+            head_str.starts_with("HTTP/1.1 200 Connection Established\r\n\r\n"),
+            "expected 200 Connection Established, got: {head_str}"
+        );
+
+        // Send payload through tunnel and verify echo
+        let payload = b"hello through connect tunnel";
+        tunnel.write_all(payload).await.unwrap();
+        tunnel.flush().await.unwrap();
+
+        let mut echo_buf = vec![0u8; payload.len()];
+        tunnel.read_exact(&mut echo_buf).await.unwrap();
+        assert_eq!(&echo_buf, payload);
+
+        echo_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn egress_client_enforces_allowlist_host_check_and_vault_injection() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", target_addr.port())]).unwrap();
+        let mut vault = SecretVault::new();
+        vault
+            .insert(
+                "client_secret",
+                SecretRule::new(
+                    "X-Api-Key",
+                    "client-secret-999",
+                    vec!["127.0.0.1".to_string()],
+                ),
+            )
+            .unwrap();
+
+        let client = EgressClient::new(allowlist, vault).unwrap();
+
+        // Allowed URL receives injected secret
+        let url = format!("http://127.0.0.1:{}/tool-fetch", target_addr.port());
+        let resp = client.fetch("GET", &url, &[], None).await.unwrap();
+        assert_eq!(resp.status, 200);
+        let json: Value = serde_json::from_str(&resp.text().unwrap()).unwrap();
+        assert_eq!(
+            json["headers"]["x-api-key"],
+            Value::String("client-secret-999".to_string())
+        );
+
+        // Disallowed host fails closed with HostDenied
+        let err = client
+            .fetch("GET", "http://example.com/nope", &[], None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EgressError::HostDenied { .. }));
+
+        // Host header spoofing fails with HostHeaderMismatch
+        let err = client
+            .fetch(
+                "GET",
+                &url,
+                &[("Host".to_string(), "evil.example.com".to_string())],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EgressError::HostHeaderMismatch { .. }));
+
+        // Link-local cloud metadata IP is denied
+        let err = client
+            .fetch(
+                "GET",
+                "http://169.254.169.254/latest/meta-data/",
+                &[],
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EgressError::HostDenied { .. }));
+
+        target_handle.abort();
+    }
+}

@@ -1,0 +1,17 @@
+[package]
+name = "nirmata-policy"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+chrono.workspace = true
+hex.workspace = true
+nirmata-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

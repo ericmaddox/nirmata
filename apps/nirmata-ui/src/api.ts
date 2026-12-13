@@ -1,0 +1,264 @@
+import type {
+  BotKillResponse,
+  BotSessionResponse,
+  BotSummary,
+  ConnectionState,
+  DaemonEvent,
+  GlobalKillResponse,
+  HealthResponse,
+  ToggleSkillResponse,
+  TurnResult,
+} from "./types";
+
+export const DEFAULT_DAEMON_URL = "http://127.0.0.1:7742";
+
+export function normalizeBaseUrl(raw: string): string {
+  const trimmed = raw.trim().replace(/\/+$/, "");
+  if (!trimmed) {
+    return DEFAULT_DAEMON_URL;
+  }
+  if (/^https?:\/\//i.test(trimmed)) {
+    return trimmed;
+  }
+  return `http://${trimmed}`;
+}
+
+export function deriveWsUrl(baseUrl: string): string {
+  const normalized = normalizeBaseUrl(baseUrl);
+  if (normalized.startsWith("https://")) {
+    return `wss://${normalized.slice("https://".length)}/api/ws`;
+  }
+  if (normalized.startsWith("http://")) {
+    return `ws://${normalized.slice("http://".length)}/api/ws`;
+  }
+  return `ws://${normalized}/api/ws`;
+}
+
+async function requestJson<T>(
+  baseUrl: string,
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
+  const url = `${normalizeBaseUrl(baseUrl)}${path}`;
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      ...(init?.headers ?? {}),
+    },
+  });
+
+  if (!res.ok) {
+    let detail = `${res.status} ${res.statusText}`;
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text) as { error?: string; message?: string };
+          detail = parsed.error ?? parsed.message ?? text;
+        } catch {
+          detail = text;
+        }
+      }
+    } catch {
+      // Ignore body read failures and fall back to status line.
+    }
+    throw new Error(detail);
+  }
+
+  return (await res.json()) as T;
+}
+
+export class DaemonApiClient {
+  private readonly baseUrl: string;
+
+  constructor(baseUrl: string = DEFAULT_DAEMON_URL) {
+    this.baseUrl = normalizeBaseUrl(baseUrl);
+  }
+
+  getHealth(): Promise<HealthResponse> {
+    return requestJson<HealthResponse>(this.baseUrl, "/api/health");
+  }
+
+  listBots(): Promise<BotSummary[]> {
+    return requestJson<BotSummary[]>(this.baseUrl, "/api/bots");
+  }
+
+  getSession(botId: string): Promise<BotSessionResponse> {
+    return requestJson<BotSessionResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/session`,
+    );
+  }
+
+  toggleSkill(
+    botId: string,
+    skill: string,
+    enabled?: boolean,
+  ): Promise<ToggleSkillResponse> {
+    const body = enabled === undefined ? {} : { enabled };
+    return requestJson<ToggleSkillResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/skills/${encodeURIComponent(skill)}/toggle`,
+      {
+        method: "POST",
+        body: JSON.stringify(body),
+      },
+    );
+  }
+
+  sendChat(botId: string, message: string): Promise<TurnResult> {
+    return requestJson<TurnResult>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/chat`,
+      {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      },
+    );
+  }
+
+  approveToken(token: string): Promise<TurnResult> {
+    return requestJson<TurnResult>(
+      this.baseUrl,
+      `/api/approvals/${encodeURIComponent(token)}/approve`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  denyToken(token: string): Promise<TurnResult> {
+    return requestJson<TurnResult>(
+      this.baseUrl,
+      `/api/approvals/${encodeURIComponent(token)}/deny`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  killBot(botId: string, reason?: string): Promise<BotKillResponse> {
+    return requestJson<BotKillResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/kill`,
+      {
+        method: "POST",
+        body: JSON.stringify(reason ? { reason } : {}),
+      },
+    );
+  }
+
+  killAll(reason?: string): Promise<GlobalKillResponse> {
+    return requestJson<GlobalKillResponse>(this.baseUrl, "/api/kill-all", {
+      method: "POST",
+      body: JSON.stringify(reason ? { reason } : {}),
+    });
+  }
+}
+
+export interface DaemonWsCallbacks {
+  onEvent: (event: DaemonEvent) => void;
+  onStateChange: (state: ConnectionState) => void;
+}
+
+export class DaemonWsClient {
+  private readonly wsUrl: string;
+  private readonly callbacks: DaemonWsCallbacks;
+  private socket: WebSocket | null = null;
+  private closed = false;
+  private reconnectAttempt = 0;
+  private reconnectTimer: number | null = null;
+
+  constructor(baseUrl: string, callbacks: DaemonWsCallbacks) {
+    this.wsUrl = deriveWsUrl(baseUrl);
+    this.callbacks = callbacks;
+  }
+
+  connect(): void {
+    this.closed = false;
+    this.openSocket();
+  }
+
+  close(): void {
+    this.closed = true;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.socket) {
+      this.socket.onopen = null;
+      this.socket.onmessage = null;
+      this.socket.onerror = null;
+      this.socket.onclose = null;
+      this.socket.close();
+      this.socket = null;
+    }
+    this.callbacks.onStateChange("disconnected");
+  }
+
+  private openSocket(): void {
+    if (this.closed) {
+      return;
+    }
+    this.callbacks.onStateChange("connecting");
+
+    let ws: WebSocket;
+    try {
+      ws = new WebSocket(this.wsUrl);
+    } catch {
+      this.scheduleReconnect();
+      return;
+    }
+
+    this.socket = ws;
+
+    ws.onopen = () => {
+      if (this.closed) {
+        ws.close();
+        return;
+      }
+      this.reconnectAttempt = 0;
+      this.callbacks.onStateChange("connected");
+    };
+
+    ws.onmessage = (msg) => {
+      if (typeof msg.data !== "string") {
+        return;
+      }
+      try {
+        const event = JSON.parse(msg.data) as DaemonEvent;
+        if (event && typeof event.type === "string") {
+          this.callbacks.onEvent(event);
+        }
+      } catch {
+        // Ignore malformed frames rather than crashing the UI stream.
+      }
+    };
+
+    ws.onerror = () => {
+      // Browser fires onclose immediately after onerror; reconnect happens there.
+    };
+
+    ws.onclose = () => {
+      this.socket = null;
+      if (this.closed) {
+        return;
+      }
+      this.callbacks.onStateChange("disconnected");
+      this.scheduleReconnect();
+    };
+  }
+
+  private scheduleReconnect(): void {
+    if (this.closed || this.reconnectTimer !== null) {
+      return;
+    }
+    const delayMs = Math.min(5000, 600 * Math.pow(1.6, this.reconnectAttempt));
+    this.reconnectAttempt += 1;
+    this.reconnectTimer = window.setTimeout(() => {
+      this.reconnectTimer = null;
+      this.openSocket();
+    }, delayMs);
+  }
+}

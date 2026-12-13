@@ -1,0 +1,1910 @@
+//! Agent execution loop, approval resolution, 1-hop Lead-to-Worker handoffs, and bot folder export.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use nirmata_core::{
+    redact_secrets, BotFolder, ChangedFile, HandoffRequest, HandoffResult, HandoffStatus,
+    MemoryProvenance, PolicyDecision, RiskClass, TapeEventType,
+};
+use nirmata_model::{
+    compact_messages, repair_tool_call_json, validate_tool_exists, ChatMessage, ChatRequest,
+    LoopAction, LoopBreaker, ToolCall, ToolDefinition,
+};
+use nirmata_policy::{classify_argv, ToolProposal};
+use nirmata_tools::{ToolExecutionOutcome, ToolOutput, ToolRegistry};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+use uuid::Uuid;
+
+use crate::error::DaemonError;
+use crate::state::{
+    BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval,
+    PendingApprovalRecord, ToolCard,
+};
+
+/// Maximum number of characters included in a [`FileDiff`] preview.
+const MAX_DIFF_PREVIEW_CHARS: usize = 512;
+
+/// Number of recent non-system messages preserved during context compaction.
+const COMPACTION_KEEP_RECENT: usize = 6;
+
+/// Outcome of a single [`run_bot_turn`] or [`resolve_approval`] execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TurnResult {
+    /// The model produced a final assistant response and the bot returned to `idle`.
+    Completed {
+        /// Final assistant reply text.
+        reply: String,
+        /// Number of model/agent steps taken in this run.
+        steps: u32,
+        /// Verified files modified during this turn (with SHA-256 digests).
+        changed_files: Vec<ChangedFile>,
+    },
+    /// Execution paused because a tool proposal requires explicit human approval.
+    WaitingApproval {
+        /// Single-use approval token bound to the exact tool proposal.
+        token_id: String,
+        /// Tool name awaiting approval.
+        tool_name: String,
+        /// Policy reason explaining why approval is required.
+        reason: String,
+    },
+    /// Execution halted due to a budget or loop-breaker guardrail.
+    Halted {
+        /// Human-readable reason why execution halted.
+        reason: String,
+        /// Number of steps taken before halting.
+        steps: u32,
+    },
+}
+
+/// Builds the system prompt for a bot from `SOUL.md`, enabled `skills/*.md`, and
+/// `Promoted` entries from its [`nirmata_core::PrivateMemoryStore`].
+///
+/// **Security invariant:** `Untrusted` memory entries are NEVER injected into the
+/// authoritative system prompt.
+#[must_use]
+pub fn build_system_prompt(bot: &BotRuntime) -> String {
+    let mut sections = Vec::new();
+
+    if !bot.folder.soul.trim().is_empty() {
+        sections.push(bot.folder.soul.trim().to_string());
+    }
+
+    let mut active_skills = Vec::new();
+    for skill in &bot.folder.skills {
+        let enabled = bot
+            .skill_toggles
+            .get(&skill.name)
+            .copied()
+            .unwrap_or(skill.enabled);
+        if enabled && !skill.content.trim().is_empty() {
+            active_skills.push(format!("## Skill: {}\n{}", skill.name, skill.content.trim()));
+        }
+    }
+    if !active_skills.is_empty() {
+        sections.push(format!("# Enabled Skills\n\n{}", active_skills.join("\n\n")));
+    }
+
+    let promoted = bot.memory.promoted_entries();
+    if !promoted.is_empty() {
+        let mem_lines: Vec<String> = promoted
+            .iter()
+            .map(|entry| format!("- {}", entry.content.trim()))
+            .collect();
+        sections.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
+    }
+
+    sections.join("\n\n")
+}
+
+/// Builds OpenAI-compatible [`ToolDefinition`]s for the bot's enabled tools.
+#[must_use]
+fn build_tool_definitions(
+    registry: &ToolRegistry,
+    enabled_tools: &[String],
+) -> Vec<ToolDefinition> {
+    registry
+        .tool_search("", enabled_tools)
+        .into_iter()
+        .map(|spec| ToolDefinition::function(spec.name, spec.description, spec.parameters_schema))
+        .collect()
+}
+
+/// Executes a full user turn on `bot_id` until completion, approval pause, or budget halt.
+pub async fn run_bot_turn(
+    state: Arc<DaemonState>,
+    bot_id: &str,
+    user_message: &str,
+) -> Result<TurnResult, DaemonError> {
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, false).await
+}
+
+/// Executes a single autonomous overnight turn on `bot_id`.
+///
+/// Reversible operations (`ReadOnly` / in-workspace `Write`) proceed automatically within
+/// `bot.toml` budgets; any `Destructive` or `External` (or approval-requiring) action
+/// immediately pauses the bot (`BotStatus::Paused`), logs `TapeEventType::OvernightPaused`,
+/// and records a `PendingApproval` for the human on wake.
+pub(crate) async fn run_overnight_turn(
+    state: Arc<DaemonState>,
+    bot_id: &str,
+    user_message: &str,
+) -> Result<TurnResult, DaemonError> {
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, true).await
+}
+
+/// Internal entry point shared by [`run_bot_turn`], [`run_overnight_turn`], and [`execute_handoff`].
+async fn run_scoped_bot_turn(
+    state: Arc<DaemonState>,
+    bot_id: &str,
+    user_message: &str,
+    allowed_paths_override: Option<Vec<PathBuf>>,
+    tool_scope_override: Option<Vec<String>>,
+    overnight_mode: bool,
+) -> Result<TurnResult, DaemonError> {
+    if state.global_kill.is_killed() {
+        return Err(DaemonError::BotKilled(
+            "global kill switch is active".to_string(),
+        ));
+    }
+
+    let bot_arc = state.get_bot(bot_id)?;
+    let user_msg = ChatMessage::user(user_message);
+    let active_status = if overnight_mode {
+        BotStatus::Overnight
+    } else {
+        BotStatus::Working
+    };
+
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        if bot.kill_handle.is_killed() || bot.status == BotStatus::Killed {
+            return Err(DaemonError::BotKilled(format!(
+                "bot '{bot_id}' kill switch is active"
+            )));
+        }
+
+        // Reset per-run loop breaker for a fresh turn while preserving daily_actions.
+        bot.loop_breaker = LoopBreaker::from_budgets(&bot.folder.config.budgets);
+        bot.status = active_status;
+        bot.messages.push(user_msg.clone());
+    }
+
+    state.emit(DaemonEvent::BotStatusChanged {
+        bot_id: bot_id.to_string(),
+        status: active_status,
+    });
+    state.emit(DaemonEvent::ChatMessageAdded {
+        bot_id: bot_id.to_string(),
+        message: user_msg,
+    });
+
+    drive_agent_loop(
+        state,
+        bot_id,
+        Vec::new(),
+        Vec::new(),
+        allowed_paths_override,
+        tool_scope_override,
+        overnight_mode,
+    )
+    .await
+}
+
+/// Approves or denies a pending approval token, executes the exact bound proposal if approved,
+/// and resumes the bot's agent loop.
+pub async fn resolve_approval(
+    state: Arc<DaemonState>,
+    token_id: &str,
+    approve: bool,
+) -> Result<TurnResult, DaemonError> {
+    if state.global_kill.is_killed() {
+        return Err(DaemonError::BotKilled(
+            "global kill switch is active".to_string(),
+        ));
+    }
+
+    let record = {
+        let mut guard = state
+            .pending_approvals
+            .write()
+            .map_err(|_| DaemonError::Internal("pending_approvals lock poisoned".to_string()))?;
+        guard
+            .remove(token_id)
+            .ok_or_else(|| DaemonError::ApprovalNotFound(token_id.to_string()))?
+    };
+
+    let bot_id = record.approval.bot_id.clone();
+    let bot_arc = state.get_bot(&bot_id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    state.emit(DaemonEvent::ApprovalResolved {
+        token_id: token_id.to_string(),
+        bot_id: bot_id.clone(),
+        approved: approve,
+    });
+
+    let mut collected_changed_files = record.collected_changed_files;
+
+    if approve {
+        // Approve the exact single-use token in PolicyEngine.
+        state.policy_engine.approvals().approve(token_id)?;
+
+        let ctx = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            if bot.kill_handle.is_killed() || bot.status == BotStatus::Killed {
+                return Err(DaemonError::BotKilled(format!(
+                    "bot '{bot_id}' kill switch is active"
+                )));
+            }
+            bot.status = BotStatus::Working;
+            bot.log_tape(
+                TapeEventType::ToolApproved,
+                json!({
+                    "token_id": token_id,
+                    "tool_name": record.approval.tool_name,
+                    "is_repaired": record.approval.is_repaired,
+                }),
+                &secret_refs,
+            )?;
+            state.build_tool_context(
+                &bot,
+                record.allowed_paths_override.as_deref(),
+                record.tool_scope_override.as_deref(),
+            )
+        };
+
+        state.emit(DaemonEvent::BotStatusChanged {
+            bot_id: bot_id.clone(),
+            status: BotStatus::Working,
+        });
+
+        let exec_res = state
+            .tool_registry
+            .execute(&ctx, &record.approval.proposal, Some(token_id))
+            .await;
+
+        let halt_opt = handle_tool_execution_result(
+            &state,
+            &bot_id,
+            &record.tool_call_id,
+            &record.card_id,
+            &record.approval.tool_name,
+            &record.approval.raw_args,
+            exec_res,
+            &mut collected_changed_files,
+        )?;
+
+        if let Some(halted) = halt_opt {
+            return Ok(halted);
+        }
+    } else {
+        let denial_msg = format!(
+            "Tool '{}' execution was denied by human operator.",
+            record.approval.tool_name
+        );
+        let denied_card = ToolCard {
+            id: record.card_id.clone(),
+            tool_name: record.approval.tool_name.clone(),
+            args: record.approval.raw_args.clone(),
+            status: "denied".to_string(),
+            output: Some(denial_msg.clone()),
+            exit_code: None,
+            changed_files: Vec::new(),
+            risk_class: state
+                .tool_registry
+                .spec(&record.approval.tool_name)
+                .map_or(RiskClass::Destructive, |s| s.risk_class),
+        };
+        let tool_msg =
+            ChatMessage::tool_result(&record.tool_call_id, &record.approval.tool_name, &denial_msg);
+
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            if bot.kill_handle.is_killed() || bot.status == BotStatus::Killed {
+                return Err(DaemonError::BotKilled(format!(
+                    "bot '{bot_id}' kill switch is active"
+                )));
+            }
+            bot.status = BotStatus::Working;
+            bot.log_tape(
+                TapeEventType::ToolDenied,
+                json!({
+                    "token_id": token_id,
+                    "tool_name": record.approval.tool_name,
+                    "reason": "denied by human operator",
+                }),
+                &secret_refs,
+            )?;
+            bot.upsert_tool_card(denied_card.clone());
+            bot.messages.push(tool_msg.clone());
+        }
+
+        state.emit(DaemonEvent::BotStatusChanged {
+            bot_id: bot_id.clone(),
+            status: BotStatus::Working,
+        });
+        state.emit(DaemonEvent::ToolCardUpdated {
+            bot_id: bot_id.clone(),
+            card: denied_card,
+        });
+        state.emit(DaemonEvent::ChatMessageAdded {
+            bot_id: bot_id.clone(),
+            message: tool_msg,
+        });
+    }
+
+    // Resume the agent loop with any remaining tool calls from the paused turn.
+    drive_agent_loop(
+        state,
+        &bot_id,
+        record.remaining_tool_calls,
+        collected_changed_files,
+        record.allowed_paths_override,
+        record.tool_scope_override,
+        false,
+    )
+    .await
+}
+
+/// Core step loop shared between [`run_scoped_bot_turn`] and [`resolve_approval`].
+async fn drive_agent_loop(
+    state: Arc<DaemonState>,
+    bot_id: &str,
+    mut pending_tool_calls: Vec<ToolCall>,
+    mut collected_changed_files: Vec<ChangedFile>,
+    allowed_paths_override: Option<Vec<PathBuf>>,
+    tool_scope_override: Option<Vec<String>>,
+    overnight_mode: bool,
+) -> Result<TurnResult, DaemonError> {
+    let bot_arc = state.get_bot(bot_id)?;
+
+    loop {
+        // First drain any remaining tool calls from an interrupted multi-tool turn.
+        if !pending_tool_calls.is_empty() {
+            let calls = std::mem::take(&mut pending_tool_calls);
+            if let Some(early_return) = process_tool_calls(
+                &state,
+                bot_id,
+                calls,
+                &mut collected_changed_files,
+                allowed_paths_override.as_ref(),
+                tool_scope_override.as_ref(),
+                overnight_mode,
+            )
+            .await?
+            {
+                return Ok(early_return);
+            }
+        }
+
+        // Check kill handles before calling the model.
+        if state.global_kill.is_killed() {
+            return Err(DaemonError::BotKilled(
+                "global kill switch is active".to_string(),
+            ));
+        }
+
+        let (chat_req, steps_after_record) = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+            if bot.kill_handle.is_killed() || bot.status == BotStatus::Killed {
+                return Err(DaemonError::BotKilled(format!(
+                    "bot '{bot_id}' kill switch is active"
+                )));
+            }
+
+            if bot.daily_actions >= bot.folder.config.budgets.daily_action_cap {
+                let reason = format!(
+                    "daily action cap ({}) reached for bot '{bot_id}'",
+                    bot.folder.config.budgets.daily_action_cap
+                );
+                bot.status = BotStatus::Paused;
+                drop(bot);
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: BotStatus::Paused,
+                });
+                return Err(DaemonError::BudgetExceeded(reason));
+            }
+
+            match bot.loop_breaker.record_step() {
+                LoopAction::Continue => {}
+                LoopAction::HaltMaxSteps {
+                    steps_taken,
+                    max_steps,
+                } => {
+                    let next_status = if overnight_mode {
+                        BotStatus::Paused
+                    } else {
+                        BotStatus::Idle
+                    };
+                    bot.status = next_status;
+                    drop(bot);
+                    state.emit(DaemonEvent::BotStatusChanged {
+                        bot_id: bot_id.to_string(),
+                        status: next_status,
+                    });
+                    return Ok(TurnResult::Halted {
+                        reason: format!(
+                            "exceeded max_steps_per_run ({max_steps}) at step {steps_taken}"
+                        ),
+                        steps: steps_taken,
+                    });
+                }
+                _ => {}
+            }
+
+            // Compact conversation history if context budget >= 80%.
+            let sys_prompt = build_system_prompt(&bot);
+            let mut full_messages = Vec::with_capacity(bot.messages.len() + 1);
+            full_messages.push(ChatMessage::system(sys_prompt));
+            full_messages.extend(bot.messages.iter().cloned());
+
+            if bot.context_budget.needs_compaction() {
+                let compacted = compact_messages(&full_messages, COMPACTION_KEEP_RECENT);
+                bot.context_budget.reset_after_compaction(&compacted);
+                // Persist compacted non-leading-system messages back into bot.messages.
+                if compacted.len() > 1 {
+                    bot.messages = compacted[1..].to_vec();
+                }
+                full_messages = compacted;
+            }
+
+            let effective_enabled = effective_enabled_tools(&bot, tool_scope_override.as_deref());
+            let tool_defs = build_tool_definitions(&state.tool_registry, &effective_enabled);
+
+            let mut req = ChatRequest::new(bot.folder.config.effective_model(), full_messages);
+            if !tool_defs.is_empty() {
+                req.tools = Some(tool_defs);
+            }
+
+            (req, bot.loop_breaker.steps_taken())
+        };
+
+        // Call model client WITHOUT holding any bot lock.
+        let resp = state.model_client.chat(&chat_req).await?;
+
+        let (assistant_msg, workbench_snapshot, tool_calls) = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+            bot.context_budget.record_usage(&resp.usage);
+            bot.workbench.prompt_tokens = bot.context_budget.used_prompt_tokens;
+            bot.workbench.completion_tokens = bot.context_budget.used_completion_tokens;
+            bot.workbench.reasoning_tokens = bot.context_budget.used_reasoning_tokens;
+            bot.workbench.max_context_tokens = bot.context_budget.max_context_tokens;
+            if let Some(tps) = resp.tokens_per_sec {
+                bot.workbench.tokens_per_sec = tps;
+            }
+
+            let tool_calls = resp.message.tool_calls.clone().unwrap_or_default();
+            bot.messages.push(resp.message.clone());
+
+            if tool_calls.is_empty() && !overnight_mode {
+                bot.status = BotStatus::Idle;
+            }
+
+            (resp.message, bot.workbench.clone(), tool_calls)
+        };
+
+        state.emit(DaemonEvent::WorkbenchUpdated {
+            bot_id: bot_id.to_string(),
+            workbench: workbench_snapshot,
+        });
+        state.emit(DaemonEvent::ChatMessageAdded {
+            bot_id: bot_id.to_string(),
+            message: assistant_msg.clone(),
+        });
+
+        if tool_calls.is_empty() {
+            if !overnight_mode {
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: BotStatus::Idle,
+                });
+            }
+            return Ok(TurnResult::Completed {
+                reply: assistant_msg.content.unwrap_or_default(),
+                steps: steps_after_record,
+                changed_files: collected_changed_files,
+            });
+        }
+
+        if let Some(early_return) = process_tool_calls(
+            &state,
+            bot_id,
+            tool_calls,
+            &mut collected_changed_files,
+            allowed_paths_override.as_ref(),
+            tool_scope_override.as_ref(),
+            overnight_mode,
+        )
+        .await?
+        {
+            return Ok(early_return);
+        }
+    }
+}
+
+/// Processes a batch of [`ToolCall`]s returned by an assistant message.
+///
+/// Returns `Ok(Some(TurnResult))` if execution paused for approval or halted on a guardrail.
+async fn process_tool_calls(
+    state: &Arc<DaemonState>,
+    bot_id: &str,
+    tool_calls: Vec<ToolCall>,
+    collected_changed_files: &mut Vec<ChangedFile>,
+    allowed_paths_override: Option<&Vec<PathBuf>>,
+    tool_scope_override: Option<&Vec<String>>,
+    overnight_mode: bool,
+) -> Result<Option<TurnResult>, DaemonError> {
+    let bot_arc = state.get_bot(bot_id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    let total_calls = tool_calls.len();
+    for (idx, tc) in tool_calls.iter().enumerate() {
+        if state.global_kill.is_killed() {
+            return Err(DaemonError::BotKilled(
+                "global kill switch is active".to_string(),
+            ));
+        }
+
+        let card_id = Uuid::new_v4().to_string();
+        let tool_name = tc.function.name.clone();
+
+        // Check kill handle, daily_action_cap, and build ToolContext.
+        let (ctx, effective_enabled) = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+            if bot.kill_handle.is_killed() || bot.status == BotStatus::Killed {
+                return Err(DaemonError::BotKilled(format!(
+                    "bot '{bot_id}' kill switch is active"
+                )));
+            }
+
+            if bot.daily_actions >= bot.folder.config.budgets.daily_action_cap {
+                let reason = format!(
+                    "daily action cap ({}) reached for bot '{bot_id}'",
+                    bot.folder.config.budgets.daily_action_cap
+                );
+                bot.status = BotStatus::Paused;
+                drop(bot);
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: BotStatus::Paused,
+                });
+                return Err(DaemonError::BudgetExceeded(reason));
+            }
+            bot.daily_actions = bot.daily_actions.saturating_add(1);
+
+            let effective = effective_enabled_tools(&bot, tool_scope_override.map(Vec::as_slice));
+            let ctx = state.build_tool_context(
+                &bot,
+                allowed_paths_override.map(Vec::as_slice),
+                tool_scope_override.map(Vec::as_slice),
+            );
+            (ctx, effective)
+        };
+
+        // 1. Validate tool exists (reject invented/unregistered tools cleanly).
+        let mut known_tools: Vec<String> = effective_enabled
+            .iter()
+            .filter(|t| state.tool_registry.get(t).is_some())
+            .cloned()
+            .collect();
+        if state.tool_registry.get(&tool_name).is_some()
+            && !known_tools.iter().any(|t| t == &tool_name)
+        {
+            known_tools.push(tool_name.clone());
+        }
+
+        if let Err(err) = validate_tool_exists(&tool_name, &known_tools) {
+            let err_str = err.to_string();
+            let card = ToolCard {
+                id: card_id,
+                tool_name: tool_name.clone(),
+                args: json!({ "raw": tc.function.arguments }),
+                status: "denied".to_string(),
+                output: Some(err_str.clone()),
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class: RiskClass::Destructive,
+            };
+            let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
+            {
+                let mut bot = bot_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                bot.log_tape(
+                    TapeEventType::ToolDenied,
+                    json!({
+                        "tool_name": tool_name,
+                        "reason": err_str,
+                    }),
+                    &secret_refs,
+                )?;
+                bot.upsert_tool_card(card.clone());
+                bot.messages.push(tool_msg.clone());
+            }
+            state.emit(DaemonEvent::ToolCardUpdated {
+                bot_id: bot_id.to_string(),
+                card,
+            });
+            state.emit(DaemonEvent::ChatMessageAdded {
+                bot_id: bot_id.to_string(),
+                message: tool_msg,
+            });
+            continue;
+        }
+
+        // 2. Parse / safely repair tool-call JSON arguments.
+        let (parsed_args, was_repaired) = match repair_tool_call_json(&tc.function.arguments) {
+            Ok(pair) => pair,
+            Err(err) => {
+                let err_str = err.to_string();
+                let card = ToolCard {
+                    id: card_id,
+                    tool_name: tool_name.clone(),
+                    args: json!({ "raw": tc.function.arguments }),
+                    status: "error".to_string(),
+                    output: Some(err_str.clone()),
+                    exit_code: None,
+                    changed_files: Vec::new(),
+                    risk_class: state
+                        .tool_registry
+                        .spec(&tool_name)
+                        .map_or(RiskClass::Destructive, |s| s.risk_class),
+                };
+                let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
+                {
+                    let mut bot = bot_arc
+                        .lock()
+                        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                    bot.log_tape(
+                        TapeEventType::ToolDenied,
+                        json!({
+                            "tool_name": tool_name,
+                            "reason": err_str,
+                        }),
+                        &secret_refs,
+                    )?;
+                    bot.upsert_tool_card(card.clone());
+                    bot.messages.push(tool_msg.clone());
+                }
+                state.emit(DaemonEvent::ToolCardUpdated {
+                    bot_id: bot_id.to_string(),
+                    card,
+                });
+                state.emit(DaemonEvent::ChatMessageAdded {
+                    bot_id: bot_id.to_string(),
+                    message: tool_msg,
+                });
+                continue;
+            }
+        };
+
+        let raw_proposal = ToolProposal {
+            tool_name: tool_name.clone(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: parsed_args.clone(),
+            is_repaired: was_repaired,
+        };
+
+        // Prepare proposal before policy evaluation so PendingApproval carries resolved_paths/argv.
+        let prepared_proposal = match state.tool_registry.get(&tool_name) {
+            Some(tool) => match tool.prepare_proposal(&ctx, &raw_proposal) {
+                Ok(p) => p,
+                Err(_) => raw_proposal,
+            },
+            None => raw_proposal,
+        };
+
+        let risk_class = effective_proposal_risk(state, &tool_name, &prepared_proposal);
+
+        let running_card = ToolCard {
+            id: card_id.clone(),
+            tool_name: tool_name.clone(),
+            args: parsed_args.clone(),
+            status: "running".to_string(),
+            output: None,
+            exit_code: None,
+            changed_files: Vec::new(),
+            risk_class,
+        };
+
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            if was_repaired {
+                bot.log_tape(
+                    TapeEventType::ToolRepaired,
+                    json!({
+                        "tool_name": tool_name,
+                        "original_arguments": tc.function.arguments,
+                        "repaired_arguments": parsed_args,
+                    }),
+                    &secret_refs,
+                )?;
+            }
+            bot.log_tape(
+                TapeEventType::ToolProposed,
+                json!({
+                    "tool_call_id": tc.id,
+                    "tool_name": tool_name,
+                    "args": parsed_args,
+                    "is_repaired": was_repaired,
+                }),
+                &secret_refs,
+            )?;
+            bot.upsert_tool_card(running_card.clone());
+        }
+
+        state.emit(DaemonEvent::ToolCardUpdated {
+            bot_id: bot_id.to_string(),
+            card: running_card,
+        });
+
+        // 2b. Overnight guardrail: ANY Destructive or External action immediately pauses
+        // the bot (BotStatus::Paused), logs OvernightPaused, and records a PendingApproval
+        // without executing the tool.
+        if overnight_mode && matches!(risk_class, RiskClass::Destructive | RiskClass::External) {
+            let sandbox_enforced = matches!(
+                ctx.sandbox.capability(),
+                nirmata_sandbox::SandboxCapability::Enforced { .. }
+            );
+            let decision = state.policy_engine.evaluate(
+                &ctx.bot_config,
+                &ctx.bot_folder_root,
+                &prepared_proposal,
+                sandbox_enforced,
+                None,
+            );
+            let (approval_token, reason) = match decision {
+                PolicyDecision::Ask {
+                    approval_token,
+                    reason,
+                } => (approval_token, reason),
+                PolicyDecision::Allow => {
+                    let token = state
+                        .policy_engine
+                        .approvals()
+                        .issue(&ctx.bot_config.bot.id, &prepared_proposal)?;
+                    (
+                        token.token_id,
+                        format!(
+                            "overnight mode holds {:?} action '{}' for human review",
+                            risk_class, tool_name
+                        ),
+                    )
+                }
+                PolicyDecision::Deny { reason } => {
+                    let token = state
+                        .policy_engine
+                        .approvals()
+                        .issue(&ctx.bot_config.bot.id, &prepared_proposal)?;
+                    (
+                        token.token_id,
+                        format!(
+                            "overnight mode paused before {:?} action '{}' (policy: {reason})",
+                            risk_class, tool_name
+                        ),
+                    )
+                }
+            };
+
+            let paused_card = ToolCard {
+                id: card_id.clone(),
+                tool_name: tool_name.clone(),
+                args: parsed_args.clone(),
+                status: "needs_approval".to_string(),
+                output: Some(reason.clone()),
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class,
+            };
+
+            {
+                let mut bot = bot_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                bot.log_tape(
+                    TapeEventType::PolicyEvaluated,
+                    json!({
+                        "tool_name": tool_name,
+                        "decision": "ask",
+                        "approval_token": approval_token,
+                        "reason": reason,
+                        "overnight": true,
+                    }),
+                    &secret_refs,
+                )?;
+                bot.log_tape(
+                    TapeEventType::OvernightPaused,
+                    json!({
+                        "tool_name": tool_name,
+                        "risk_class": risk_class,
+                        "approval_token": approval_token,
+                        "reason": reason,
+                    }),
+                    &secret_refs,
+                )?;
+                bot.status = BotStatus::Paused;
+                bot.upsert_tool_card(paused_card.clone());
+            }
+
+            let pending = PendingApproval {
+                token_id: approval_token.clone(),
+                bot_id: bot_id.to_string(),
+                tool_name: tool_name.clone(),
+                argv: prepared_proposal.argv.clone(),
+                resolved_paths: prepared_proposal.resolved_paths.clone(),
+                raw_args: prepared_proposal.raw_args.clone(),
+                reason: reason.clone(),
+                is_repaired: prepared_proposal.is_repaired,
+                proposal: prepared_proposal,
+            };
+
+            let remaining = if idx + 1 < total_calls {
+                tool_calls[idx + 1..].to_vec()
+            } else {
+                Vec::new()
+            };
+
+            {
+                let mut guard = state.pending_approvals.write().map_err(|_| {
+                    DaemonError::Internal("pending_approvals lock poisoned".to_string())
+                })?;
+                guard.insert(
+                    approval_token.clone(),
+                    PendingApprovalRecord {
+                        approval: pending.clone(),
+                        tool_call_id: tc.id.clone(),
+                        card_id,
+                        remaining_tool_calls: remaining,
+                        collected_changed_files: collected_changed_files.clone(),
+                        allowed_paths_override: allowed_paths_override.cloned(),
+                        tool_scope_override: tool_scope_override.cloned(),
+                    },
+                );
+            }
+
+            state.emit(DaemonEvent::ToolCardUpdated {
+                bot_id: bot_id.to_string(),
+                card: paused_card,
+            });
+            state.emit(DaemonEvent::BotStatusChanged {
+                bot_id: bot_id.to_string(),
+                status: BotStatus::Paused,
+            });
+            state.emit(DaemonEvent::ApprovalRequested { approval: pending });
+
+            return Ok(Some(TurnResult::WaitingApproval {
+                token_id: approval_token,
+                tool_name,
+                reason,
+            }));
+        }
+
+        // 3. Execute through ToolRegistry (which runs fail-closed PolicyEngine::evaluate).
+        let outcome_res = state
+            .tool_registry
+            .execute(&ctx, &prepared_proposal, None)
+            .await;
+
+        match outcome_res {
+            Ok(ToolExecutionOutcome::NeedsApproval {
+                approval_token,
+                reason,
+            }) => {
+                let waiting_card = ToolCard {
+                    id: card_id.clone(),
+                    tool_name: tool_name.clone(),
+                    args: parsed_args.clone(),
+                    status: "needs_approval".to_string(),
+                    output: Some(reason.clone()),
+                    exit_code: None,
+                    changed_files: Vec::new(),
+                    risk_class,
+                };
+                let next_status = if overnight_mode {
+                    BotStatus::Paused
+                } else {
+                    BotStatus::WaitingApproval
+                };
+
+                {
+                    let mut bot = bot_arc
+                        .lock()
+                        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                    bot.log_tape(
+                        TapeEventType::PolicyEvaluated,
+                        json!({
+                            "tool_name": tool_name,
+                            "decision": "ask",
+                            "approval_token": approval_token,
+                            "reason": reason,
+                        }),
+                        &secret_refs,
+                    )?;
+                    if overnight_mode {
+                        bot.log_tape(
+                            TapeEventType::OvernightPaused,
+                            json!({
+                                "tool_name": tool_name,
+                                "risk_class": risk_class,
+                                "approval_token": approval_token,
+                                "reason": reason,
+                            }),
+                            &secret_refs,
+                        )?;
+                    }
+                    bot.status = next_status;
+                    bot.upsert_tool_card(waiting_card.clone());
+                }
+
+                let pending = PendingApproval {
+                    token_id: approval_token.clone(),
+                    bot_id: bot_id.to_string(),
+                    tool_name: tool_name.clone(),
+                    argv: prepared_proposal.argv.clone(),
+                    resolved_paths: prepared_proposal.resolved_paths.clone(),
+                    raw_args: prepared_proposal.raw_args.clone(),
+                    reason: reason.clone(),
+                    is_repaired: prepared_proposal.is_repaired,
+                    proposal: prepared_proposal,
+                };
+
+                let remaining = if idx + 1 < total_calls {
+                    tool_calls[idx + 1..].to_vec()
+                } else {
+                    Vec::new()
+                };
+
+                {
+                    let mut guard = state.pending_approvals.write().map_err(|_| {
+                        DaemonError::Internal("pending_approvals lock poisoned".to_string())
+                    })?;
+                    guard.insert(
+                        approval_token.clone(),
+                        PendingApprovalRecord {
+                            approval: pending.clone(),
+                            tool_call_id: tc.id.clone(),
+                            card_id,
+                            remaining_tool_calls: remaining,
+                            collected_changed_files: collected_changed_files.clone(),
+                            allowed_paths_override: allowed_paths_override.cloned(),
+                            tool_scope_override: tool_scope_override.cloned(),
+                        },
+                    );
+                }
+
+                state.emit(DaemonEvent::ToolCardUpdated {
+                    bot_id: bot_id.to_string(),
+                    card: waiting_card,
+                });
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: next_status,
+                });
+                state.emit(DaemonEvent::ApprovalRequested { approval: pending });
+
+                return Ok(Some(TurnResult::WaitingApproval {
+                    token_id: approval_token,
+                    tool_name,
+                    reason,
+                }));
+            }
+            other => {
+                if let Some(halted) = handle_tool_execution_result(
+                    state,
+                    bot_id,
+                    &tc.id,
+                    &card_id,
+                    &tool_name,
+                    &parsed_args,
+                    other,
+                    collected_changed_files,
+                )? {
+                    return Ok(Some(halted));
+                }
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Handles `Executed`, `Denied`, or `Err(ToolError)` outcomes from [`ToolRegistry::execute`],
+/// updating the audit tape, private memory, workbench, tool cards, and [`LoopBreaker`].
+#[allow(clippy::too_many_arguments)]
+fn handle_tool_execution_result(
+    state: &Arc<DaemonState>,
+    bot_id: &str,
+    tool_call_id: &str,
+    card_id: &str,
+    tool_name: &str,
+    args: &serde_json::Value,
+    exec_res: Result<ToolExecutionOutcome, nirmata_tools::ToolError>,
+    collected_changed_files: &mut Vec<ChangedFile>,
+) -> Result<Option<TurnResult>, DaemonError> {
+    let bot_arc = state.get_bot(bot_id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let default_risk = state
+        .tool_registry
+        .spec(tool_name)
+        .map_or(RiskClass::Destructive, |s| s.risk_class);
+
+    match exec_res {
+        Ok(ToolExecutionOutcome::Denied { reason }) => {
+            let card = ToolCard {
+                id: card_id.to_string(),
+                tool_name: tool_name.to_string(),
+                args: args.clone(),
+                status: "denied".to_string(),
+                output: Some(reason.clone()),
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class: default_risk,
+            };
+            let tool_msg = ChatMessage::tool_result(
+                tool_call_id,
+                tool_name,
+                format!("Policy denied tool '{tool_name}': {reason}"),
+            );
+
+            {
+                let mut bot = bot_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                bot.log_tape(
+                    TapeEventType::PolicyEvaluated,
+                    json!({
+                        "tool_name": tool_name,
+                        "decision": "deny",
+                        "reason": reason,
+                    }),
+                    &secret_refs,
+                )?;
+                bot.log_tape(
+                    TapeEventType::ToolDenied,
+                    json!({
+                        "tool_name": tool_name,
+                        "reason": reason,
+                    }),
+                    &secret_refs,
+                )?;
+                bot.upsert_tool_card(card.clone());
+                bot.messages.push(tool_msg.clone());
+            }
+
+            state.emit(DaemonEvent::ToolCardUpdated {
+                bot_id: bot_id.to_string(),
+                card,
+            });
+            state.emit(DaemonEvent::ChatMessageAdded {
+                bot_id: bot_id.to_string(),
+                message: tool_msg,
+            });
+            Ok(None)
+        }
+        Ok(ToolExecutionOutcome::NeedsApproval { reason, .. }) => {
+            // Unexpected after an approval was already verified; fail closed as denial.
+            let card = ToolCard {
+                id: card_id.to_string(),
+                tool_name: tool_name.to_string(),
+                args: args.clone(),
+                status: "denied".to_string(),
+                output: Some(reason.clone()),
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class: default_risk,
+            };
+            let tool_msg = ChatMessage::tool_result(
+                tool_call_id,
+                tool_name,
+                format!("Tool '{tool_name}' could not proceed: {reason}"),
+            );
+            {
+                let mut bot = bot_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                bot.upsert_tool_card(card.clone());
+                bot.messages.push(tool_msg.clone());
+            }
+            state.emit(DaemonEvent::ToolCardUpdated {
+                bot_id: bot_id.to_string(),
+                card,
+            });
+            state.emit(DaemonEvent::ChatMessageAdded {
+                bot_id: bot_id.to_string(),
+                message: tool_msg,
+            });
+            Ok(None)
+        }
+        Ok(ToolExecutionOutcome::Executed(output)) => record_executed_output(
+            state,
+            bot_id,
+            tool_call_id,
+            card_id,
+            tool_name,
+            args,
+            output,
+            &secret_refs,
+            collected_changed_files,
+        ),
+        Err(tool_err) => {
+            let err_text = tool_err.to_string();
+            let output = ToolOutput {
+                success: false,
+                output: format!("Tool error: {err_text}"),
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class: default_risk,
+            };
+            record_executed_output(
+                state,
+                bot_id,
+                tool_call_id,
+                card_id,
+                tool_name,
+                args,
+                output,
+                &secret_refs,
+                collected_changed_files,
+            )
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_executed_output(
+    state: &Arc<DaemonState>,
+    bot_id: &str,
+    tool_call_id: &str,
+    card_id: &str,
+    tool_name: &str,
+    args: &serde_json::Value,
+    output: ToolOutput,
+    secret_refs: &[&str],
+    collected_changed_files: &mut Vec<ChangedFile>,
+) -> Result<Option<TurnResult>, DaemonError> {
+    let bot_arc = state.get_bot(bot_id)?;
+
+    let card = ToolCard {
+        id: card_id.to_string(),
+        tool_name: tool_name.to_string(),
+        args: args.clone(),
+        status: if output.success {
+            "completed".to_string()
+        } else {
+            "error".to_string()
+        },
+        output: Some(output.output.clone()),
+        exit_code: output.exit_code,
+        changed_files: output.changed_files.clone(),
+        risk_class: output.risk_class,
+    };
+
+    let tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &output.output);
+    let mut premise_msg: Option<ChatMessage> = None;
+    let mut halt_result: Option<TurnResult> = None;
+
+    let workbench_snapshot = {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+        // 1. Log ToolExecuted with secret redaction.
+        let tape_seq = bot.log_tape(
+            TapeEventType::ToolExecuted,
+            json!({
+                "tool_name": tool_name,
+                "success": output.success,
+                "exit_code": output.exit_code,
+                "output": output.output,
+                "changed_files": output.changed_files,
+                "risk_class": output.risk_class,
+            }),
+            secret_refs,
+        )?;
+
+        // 2. Record tool output in PrivateMemoryStore as TrustLevel::Untrusted.
+        if !output.output.trim().is_empty() {
+            let _ = bot.memory.add(
+                output.output.clone(),
+                MemoryProvenance::ToolOutput {
+                    tool: tool_name.to_string(),
+                    tape_seq,
+                },
+                vec![tool_name.to_string()],
+            );
+        }
+
+        // 3. Update WorkbenchState diffs and terminal lines.
+        for changed in &output.changed_files {
+            let preview = read_file_preview(&bot.workspace_root, &changed.path);
+            bot.workbench.upsert_diff(FileDiff {
+                path: changed.path.clone(),
+                sha256: changed.sha256.clone(),
+                preview,
+            });
+            upsert_changed_file(collected_changed_files, changed.clone());
+        }
+
+        if output.exit_code.is_some()
+            || matches!(tool_name, "shell" | "python" | "argv_exec")
+        {
+            for line in output.output.lines() {
+                bot.workbench.terminal_lines.push(line.to_string());
+            }
+        }
+
+        bot.upsert_tool_card(card.clone());
+        bot.messages.push(tool_msg.clone());
+
+        // 4. LoopBreaker: reset on success; on failure #2 emit PremiseCheckTriggered.
+        if output.success {
+            bot.loop_breaker.record_success();
+        } else {
+            match bot.loop_breaker.record_failure(tool_name, &output.output) {
+                LoopAction::AttackPremise {
+                    tool_name: failed_tool,
+                    repeated_error,
+                    failure_count,
+                    prompt_injection,
+                } => {
+                    bot.log_tape(
+                        TapeEventType::PremiseCheckTriggered,
+                        json!({
+                            "tool_name": failed_tool,
+                            "repeated_error": repeated_error,
+                            "failure_count": failure_count,
+                        }),
+                        secret_refs,
+                    )?;
+                    let inj_msg = ChatMessage::system(prompt_injection);
+                    bot.messages.push(inj_msg.clone());
+                    premise_msg = Some(inj_msg);
+                }
+                LoopAction::HaltMaxConsecutiveFailures {
+                    consecutive_failures,
+                    max_consecutive_failures,
+                } => {
+                    bot.status = BotStatus::Idle;
+                    halt_result = Some(TurnResult::Halted {
+                        reason: format!(
+                            "halted after {consecutive_failures} consecutive tool failures (limit {max_consecutive_failures})"
+                        ),
+                        steps: bot.loop_breaker.steps_taken(),
+                    });
+                }
+                _ => {}
+            }
+        }
+
+        bot.workbench.clone()
+    };
+
+    state.emit(DaemonEvent::ToolCardUpdated {
+        bot_id: bot_id.to_string(),
+        card,
+    });
+    state.emit(DaemonEvent::WorkbenchUpdated {
+        bot_id: bot_id.to_string(),
+        workbench: workbench_snapshot,
+    });
+    state.emit(DaemonEvent::ChatMessageAdded {
+        bot_id: bot_id.to_string(),
+        message: tool_msg,
+    });
+    if let Some(inj) = premise_msg {
+        state.emit(DaemonEvent::ChatMessageAdded {
+            bot_id: bot_id.to_string(),
+            message: inj,
+        });
+    }
+    if halt_result.is_some() {
+        state.emit(DaemonEvent::BotStatusChanged {
+            bot_id: bot_id.to_string(),
+            status: BotStatus::Idle,
+        });
+    }
+
+    Ok(halt_result)
+}
+
+/// Executes a validated 1-hop handoff from `req.from_bot` to `req.to_bot`.
+///
+/// Logs `HandoffDispatched`, runs a scoped turn on `to_bot` (never expanding permissions
+/// beyond `to_bot`'s configured allowlists), collects verified [`ChangedFile`] SHA-256s,
+/// populates `req.result`, logs `HandoffCompleted`, and broadcasts [`DaemonEvent::HandoffCompleted`].
+pub async fn execute_handoff(
+    state: Arc<DaemonState>,
+    mut req: HandoffRequest,
+) -> Result<HandoffRequest, DaemonError> {
+    req.validate()?;
+
+    if state.global_kill.is_killed() {
+        return Err(DaemonError::BotKilled(
+            "global kill switch is active".to_string(),
+        ));
+    }
+
+    let from_arc = state.get_bot(&req.from_bot)?;
+    let to_arc = state.get_bot(&req.to_bot)?;
+
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    // Log HandoffDispatched on the originating bot's tape.
+    {
+        let mut from_bot = from_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("from_bot lock poisoned".to_string()))?;
+        from_bot.log_tape(
+            TapeEventType::HandoffDispatched,
+            json!({
+                "handoff_id": req.handoff_id,
+                "parent_session_id": req.parent_session_id,
+                "from_bot": req.from_bot,
+                "to_bot": req.to_bot,
+                "assignment": req.assignment,
+                "allowed_paths": req.allowed_paths,
+                "tool_scope": req.tool_scope,
+            }),
+            &secret_refs,
+        )?;
+    }
+
+    // Resolve scoped allowed_paths relative to to_bot's workspace_root and record starting tape seq.
+    let (start_seq, scoped_paths) = {
+        let to_bot = to_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("to_bot lock poisoned".to_string()))?;
+        let seq = to_bot.tape.events().len() as u64 + 1;
+        let paths = if req.allowed_paths.is_empty() {
+            None
+        } else {
+            let resolved: Vec<PathBuf> = req
+                .allowed_paths
+                .iter()
+                .map(|p| {
+                    let pb = PathBuf::from(p);
+                    if pb.is_absolute() {
+                        pb
+                    } else {
+                        to_bot.workspace_root.join(pb)
+                    }
+                })
+                .collect();
+            Some(resolved)
+        };
+        (seq, paths)
+    };
+
+    let tool_scope_override = if req.tool_scope.is_empty() {
+        None
+    } else {
+        Some(req.tool_scope.clone())
+    };
+
+    let turn_outcome = run_scoped_bot_turn(
+        Arc::clone(&state),
+        &req.to_bot,
+        &req.assignment,
+        scoped_paths,
+        tool_scope_override,
+        false,
+    )
+    .await;
+
+    let end_seq = {
+        let to_bot = to_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("to_bot lock poisoned".to_string()))?;
+        to_bot.tape.events().len() as u64
+    };
+    let evidence_ref = Some(format!(
+        "{}#seq={}..{}",
+        req.to_bot,
+        start_seq,
+        end_seq.max(start_seq)
+    ));
+
+    let result = match turn_outcome {
+        Ok(TurnResult::Completed {
+            reply,
+            changed_files,
+            ..
+        }) => HandoffResult {
+            status: HandoffStatus::Verified,
+            summary: reply,
+            changed_paths: changed_files,
+            evidence_tape_ref: evidence_ref,
+        },
+        Ok(TurnResult::WaitingApproval {
+            token_id,
+            tool_name,
+            reason,
+        }) => HandoffResult {
+            status: HandoffStatus::Pending,
+            summary: format!(
+                "Worker '{}' paused awaiting approval ({token_id}) for tool '{tool_name}': {reason}",
+                req.to_bot
+            ),
+            changed_paths: Vec::new(),
+            evidence_tape_ref: evidence_ref,
+        },
+        Ok(TurnResult::Halted { reason, .. }) => HandoffResult {
+            status: HandoffStatus::Failed,
+            summary: reason,
+            changed_paths: Vec::new(),
+            evidence_tape_ref: evidence_ref,
+        },
+        Err(err) => HandoffResult {
+            status: HandoffStatus::Failed,
+            summary: err.to_string(),
+            changed_paths: Vec::new(),
+            evidence_tape_ref: evidence_ref,
+        },
+    };
+
+    req.result = Some(result.clone());
+
+    // Log HandoffCompleted on from_bot's tape.
+    {
+        let mut from_bot = from_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("from_bot lock poisoned".to_string()))?;
+        from_bot.log_tape(
+            TapeEventType::HandoffCompleted,
+            json!({
+                "handoff_id": req.handoff_id,
+                "to_bot": req.to_bot,
+                "status": result.status,
+                "summary": result.summary,
+                "changed_paths": result.changed_paths,
+                "evidence_tape_ref": result.evidence_tape_ref,
+            }),
+            &secret_refs,
+        )?;
+    }
+
+    state.emit(DaemonEvent::HandoffCompleted {
+        handoff: req.clone(),
+    });
+
+    Ok(req)
+}
+
+/// Exports a bot folder to `dest` in either `config-only` mode (`include_state = false`)
+/// or `full-state` mode (`include_state = true`, including scrubbed `memory/`).
+pub fn export_bot_folder(
+    bot_root: &Path,
+    dest: &Path,
+    include_state: bool,
+) -> Result<(), DaemonError> {
+    let folder = BotFolder::load(bot_root)?;
+    fs::create_dir_all(dest)?;
+
+    // Copy SOUL.md and bot.toml.
+    fs::copy(folder.root.join("SOUL.md"), dest.join("SOUL.md"))?;
+    fs::copy(folder.root.join("bot.toml"), dest.join("bot.toml"))?;
+
+    // Copy skills/*.md if present.
+    if !folder.skills.is_empty() {
+        let dest_skills = dest.join("skills");
+        fs::create_dir_all(&dest_skills)?;
+        for skill in &folder.skills {
+            if let Some(filename) = skill.path.file_name() {
+                fs::copy(&skill.path, dest_skills.join(filename))?;
+            }
+        }
+    }
+
+    // In full-state mode, export memory/ with secret scrubbing.
+    if include_state && folder.memory_dir.is_dir() {
+        let dest_memory = dest.join("memory");
+        fs::create_dir_all(&dest_memory)?;
+        for entry in fs::read_dir(&folder.memory_dir)? {
+            let entry = entry?;
+            let src_path = entry.path();
+            if !src_path.is_file() {
+                continue;
+            }
+            let Some(file_name) = src_path.file_name() else {
+                continue;
+            };
+            let dst_path = dest_memory.join(file_name);
+            let raw = fs::read_to_string(&src_path)?;
+            let scrubbed = scrub_memory_export_content(&raw);
+            fs::write(dst_path, scrubbed)?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Computes the effective [`RiskClass`] for a prepared [`ToolProposal`] by combining
+/// the registered tool spec risk with argv classification (taking the stricter risk).
+fn effective_proposal_risk(
+    state: &DaemonState,
+    tool_name: &str,
+    proposal: &ToolProposal,
+) -> RiskClass {
+    let spec_risk = state
+        .tool_registry
+        .spec(tool_name)
+        .map_or(RiskClass::Destructive, |s| s.risk_class);
+
+    let is_shell = matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "shell" | "python" | "python3"
+    );
+    let argv_risk = proposal
+        .argv
+        .as_deref()
+        .map(|argv| classify_argv(argv, is_shell).risk);
+
+    match argv_risk {
+        Some(r) => stricter_risk(spec_risk, r),
+        None => spec_risk,
+    }
+}
+
+fn stricter_risk(a: RiskClass, b: RiskClass) -> RiskClass {
+    fn rank(r: RiskClass) -> u8 {
+        match r {
+            RiskClass::ReadOnly => 0,
+            RiskClass::Write => 1,
+            RiskClass::External => 2,
+            RiskClass::Destructive => 3,
+        }
+    }
+    if rank(b) > rank(a) {
+        b
+    } else {
+        a
+    }
+}
+
+/// Scrubs common credential/token patterns from exported `memory/` JSONL lines.
+fn scrub_memory_export_content(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        if line.trim().is_empty() {
+            out.push('\n');
+            continue;
+        }
+        let detected = detect_secret_substrings(line);
+        if detected.is_empty() {
+            out.push_str(line);
+            out.push('\n');
+            continue;
+        }
+        let secret_refs: Vec<&str> = detected.iter().map(String::as_str).collect();
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(line) {
+            let (redacted, _) = redact_secrets(val, &secret_refs);
+            if let Ok(serialized) = serde_json::to_string(&redacted) {
+                out.push_str(&serialized);
+                out.push('\n');
+                continue;
+            }
+        }
+        let mut scrubbed_line = line.to_string();
+        for s in &detected {
+            scrubbed_line = scrubbed_line.replace(s, nirmata_core::REDACTION_MARKER);
+        }
+        out.push_str(&scrubbed_line);
+        out.push('\n');
+    }
+    out
+}
+
+/// Detects common token prefixes (e.g., `ghp_`, `sk-`, `AKIA`) for defense-in-depth scrubbing.
+fn detect_secret_substrings(text: &str) -> Vec<String> {
+    const PREFIXES: [&str; 4] = ["ghp_", "sk-", "AKIA", "xoxb-"];
+    let mut found = Vec::new();
+    for prefix in PREFIXES {
+        let mut search_from = 0;
+        while let Some(rel) = text[search_from..].find(prefix) {
+            let start = search_from + rel;
+            let tail = &text[start..];
+            let len = tail
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+                .unwrap_or(tail.len());
+            if len > prefix.len() + 4 {
+                found.push(tail[..len].to_string());
+            }
+            search_from = start + len.max(1);
+        }
+    }
+    found
+}
+
+fn effective_enabled_tools(bot: &BotRuntime, scope_override: Option<&[String]>) -> Vec<String> {
+    let mut enabled = bot.folder.config.tools.enabled.clone();
+    if let Some(scope) = scope_override {
+        if !scope.is_empty() {
+            enabled.retain(|t| {
+                scope
+                    .iter()
+                    .any(|s| s.trim().eq_ignore_ascii_case(t.trim()))
+            });
+        }
+    }
+    enabled
+}
+
+fn read_file_preview(workspace_root: &Path, changed_path: &str) -> String {
+    let path = Path::new(changed_path);
+    let full = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        workspace_root.join(path)
+    };
+    let Ok(content) = fs::read_to_string(&full) else {
+        return String::new();
+    };
+    let mut chars = content.chars();
+    let preview: String = chars.by_ref().take(MAX_DIFF_PREVIEW_CHARS).collect();
+    if chars.next().is_some() {
+        format!("{preview}...")
+    } else {
+        preview
+    }
+}
+
+fn upsert_changed_file(list: &mut Vec<ChangedFile>, file: ChangedFile) {
+    if let Some(existing) = list.iter_mut().find(|c| c.path == file.path) {
+        *existing = file;
+    } else {
+        list.push(file);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nirmata_core::{TapeLog, TrustLevel};
+    use nirmata_model::{MockModelClient, ScriptedResponse, TokenUsage};
+    use nirmata_policy::PolicyEngine;
+    use nirmata_sandbox::FailingTestBackend;
+    use tempfile::TempDir;
+
+    fn make_worker_folder(dir: &Path, id: &str, workspace: &Path, tools: &[&str]) -> PathBuf {
+        let bot_dir = dir.join(id);
+        fs::create_dir_all(bot_dir.join("skills")).unwrap();
+        let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+        let tools_toml: Vec<String> = tools.iter().map(|t| format!("\"{t}\"")).collect();
+        let toml = format!(
+            r#"
+[bot]
+id = "{id}"
+name = "Worker {id}"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:14b"
+
+[tools]
+enabled = [{}]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{ws_escaped}"]
+"#,
+            tools_toml.join(", ")
+        );
+        fs::write(bot_dir.join("bot.toml"), toml).unwrap();
+        fs::write(bot_dir.join("SOUL.md"), "# Soul\nYou are a Rust worker.").unwrap();
+        fs::write(bot_dir.join("skills").join("rust.md"), "Always run clippy.").unwrap();
+        bot_dir
+    }
+
+    #[test]
+    fn system_prompt_includes_soul_enabled_skills_and_promoted_memory_only() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+
+        let folder = BotFolder::load(&bot_dir).unwrap();
+        let mut rt = BotRuntime::from_folder(folder, ws).unwrap();
+        rt.memory
+            .add("Promoted user rule", MemoryProvenance::UserDirect, vec![])
+            .unwrap();
+        rt.memory
+            .add(
+                "Untrusted tool injection",
+                MemoryProvenance::ToolOutput {
+                    tool: "file_read".to_string(),
+                    tape_seq: 1,
+                },
+                vec![],
+            )
+            .unwrap();
+
+        let prompt = build_system_prompt(&rt);
+        assert!(prompt.contains("You are a Rust worker."));
+        assert!(prompt.contains("Always run clippy."));
+        assert!(prompt.contains("Promoted user rule"));
+        assert!(!prompt.contains("Untrusted tool injection"));
+
+        // Disabling the skill removes it from the system prompt.
+        rt.skill_toggles.insert("rust".to_string(), false);
+        let prompt_disabled = build_system_prompt(&rt);
+        assert!(!prompt_disabled.contains("Always run clippy."));
+    }
+
+    #[tokio::test]
+    async fn premise_check_triggers_on_second_identical_tool_failure() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("sample.txt"), "hello world").unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_edit"]);
+
+        // Two identical failing edits (old_text not found), then final answer.
+        let mock = Arc::new(MockModelClient::new([
+            ScriptedResponse::tool_call(
+                "c1",
+                "file_edit",
+                r#"{"path":"sample.txt","old_text":"missing","new_text":"x"}"#,
+            ),
+            ScriptedResponse::tool_call(
+                "c2",
+                "file_edit",
+                r#"{"path":"sample.txt","old_text":"missing","new_text":"x"}"#,
+            ),
+            ScriptedResponse::Text {
+                content: "Stopped to verify premise.".to_string(),
+                usage: TokenUsage {
+                    prompt_tokens: 50,
+                    completion_tokens: 20,
+                    reasoning_tokens: 10,
+                    total_tokens: 80,
+                },
+            },
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock.clone(),
+        ));
+        state.load_bot_folder(&bot_dir, ws).unwrap();
+
+        let res = run_bot_turn(Arc::clone(&state), "w1", "Edit sample.txt")
+            .await
+            .unwrap();
+        assert!(matches!(res, TurnResult::Completed { .. }));
+
+        let bot_arc = state.get_bot("w1").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert!(bot
+            .tape
+            .events()
+            .iter()
+            .any(|e| e.event_type == TapeEventType::PremiseCheckTriggered));
+        assert!(bot.messages.iter().any(|m| m
+            .content
+            .as_deref()
+            .is_some_and(|c| c.contains("Attack the Premise"))));
+        assert_eq!(bot.workbench.reasoning_tokens, 10);
+        // Tool outputs stored in memory must be Untrusted.
+        assert!(bot
+            .memory
+            .entries()
+            .iter()
+            .all(|e| e.trust == TrustLevel::Untrusted));
+        assert!(TapeLog::verify_events(bot.tape.events()).is_ok());
+    }
+
+    #[tokio::test]
+    async fn repaired_json_logs_tool_repaired_and_triggers_approval() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("notes.txt"), "initial").unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_write"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            ScriptedResponse::tool_call(
+                "c1",
+                "file_write",
+                "```json\n{'path': 'notes.txt', 'content': 'repaired!',}\n```",
+            ),
+            ScriptedResponse::text("Write complete after approval."),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+        let first = run_bot_turn(Arc::clone(&state), "w1", "Update notes")
+            .await
+            .unwrap();
+        let token_id = match first {
+            TurnResult::WaitingApproval { token_id, .. } => token_id,
+            other => panic!("expected WaitingApproval for repaired tool call, got {other:?}"),
+        };
+
+        let second = resolve_approval(Arc::clone(&state), &token_id, true)
+            .await
+            .unwrap();
+        assert!(matches!(second, TurnResult::Completed { .. }));
+        assert_eq!(fs::read_to_string(ws.join("notes.txt")).unwrap(), "repaired!");
+
+        let bot_arc = state.get_bot("w1").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert!(bot
+            .tape
+            .events()
+            .iter()
+            .any(|e| e.event_type == TapeEventType::ToolRepaired));
+        assert!(bot
+            .tape
+            .events()
+            .iter()
+            .any(|e| e.event_type == TapeEventType::ToolApproved));
+        assert!(TapeLog::verify_events(bot.tape.events()).is_ok());
+    }
+
+    #[test]
+    fn export_bot_folder_supports_config_only_and_scrubbed_full_state() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+
+        let mem_dir = bot_dir.join("memory");
+        fs::create_dir_all(&mem_dir).unwrap();
+        fs::write(
+            mem_dir.join("memory.jsonl"),
+            r#"{"content":"token ghp_supersecretvalue12345"}"#,
+        )
+        .unwrap();
+
+        let dest_cfg = tmp.path().join("export-config-only");
+        export_bot_folder(&bot_dir, &dest_cfg, false).unwrap();
+        assert!(dest_cfg.join("SOUL.md").is_file());
+        assert!(dest_cfg.join("bot.toml").is_file());
+        assert!(dest_cfg.join("skills").join("rust.md").is_file());
+        assert!(!dest_cfg.join("memory").exists());
+
+        let dest_full = tmp.path().join("export-full");
+        export_bot_folder(&bot_dir, &dest_full, true).unwrap();
+        let exported_mem = fs::read_to_string(dest_full.join("memory").join("memory.jsonl")).unwrap();
+        assert!(!exported_mem.contains("ghp_supersecretvalue12345"));
+        assert!(exported_mem.contains(nirmata_core::REDACTION_MARKER));
+    }
+}

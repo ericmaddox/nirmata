@@ -1,0 +1,34 @@
+//! Headless Nirmata daemon: agent loop, private memory, scheduler, overnight mode, advisory gate, golden tape replay, kill switch, and HTTP/WS API.
+
+pub mod advisory_gate;
+pub mod agent_loop;
+pub mod api;
+pub mod error;
+pub mod overnight;
+pub mod replay;
+pub mod scheduler;
+pub mod state;
+
+pub use advisory_gate::{
+    AdvisoryVerdict, DeterministicIntentGate, IntentScope, SecondaryIntentScorer,
+    SecondaryModelScore, DEFAULT_ALIGNMENT_THRESHOLD,
+};
+pub use agent_loop::{
+    build_system_prompt, execute_handoff, export_bot_folder, resolve_approval, run_bot_turn,
+    TurnResult,
+};
+pub use api::{
+    build_router, serve, serve_with_listener, BotKillResponse, BotSessionResponse, BotSummary,
+    BotTapeResponse, ChatTurnRequest, CreateScheduleRequest, GlobalKillResponse, HealthResponse,
+    KillRequest, OvernightRunRequest, ReplayRequest, ToggleSkillRequest, ToggleSkillResponse,
+};
+pub use error::DaemonError;
+pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};
+pub use replay::{GoldenCase, GoldenTapeSuite, ReplayRegression, ReplayReport};
+pub use scheduler::{
+    BotSchedule, ScheduleRunOutcome, ScheduleRunReport, Scheduler, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+};
+pub use state::{
+    BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval, ToolCard,
+    WorkbenchState,
+};

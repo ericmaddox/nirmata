@@ -1,0 +1,455 @@
+//! Interval/cron metadata scheduler with automatic consecutive-failure circuit breaker.
+
+use std::collections::HashMap;
+use std::sync::{Arc, RwLock};
+
+use chrono::{DateTime, Utc};
+use serde::{Deserialize, Serialize};
+
+use crate::agent_loop::{run_bot_turn, TurnResult};
+use crate::error::DaemonError;
+use crate::state::DaemonState;
+
+/// Default maximum consecutive failures before a schedule is automatically paused.
+pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// Per-bot recurring schedule definition and failure-tracking state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotSchedule {
+    /// Unique identifier for this schedule.
+    pub id: String,
+    /// Target bot identifier.
+    pub bot_id: String,
+    /// Execution interval in seconds (must be `>= 1`).
+    pub interval_secs: u64,
+    /// Optional cron expression metadata (e.g. `"0 2 * * *"`).
+    #[serde(default)]
+    pub cron_expr: Option<String>,
+    /// Prompt dispatched to the bot on each scheduled run.
+    pub prompt: String,
+    /// Whether this schedule is enabled by the operator.
+    pub enabled: bool,
+    /// Number of consecutive failed/halted runs observed since the last success or reset.
+    #[serde(default)]
+    pub consecutive_failures: u32,
+    /// Circuit-breaker threshold; reaching this automatically sets `auto_paused = true`.
+    pub max_consecutive_failures: u32,
+    /// Automatically set to `true` when `consecutive_failures >= max_consecutive_failures`.
+    /// Refuses further scheduled runs until explicitly reset by a human.
+    #[serde(default)]
+    pub auto_paused: bool,
+    /// UTC timestamp of the most recent execution attempt.
+    #[serde(default)]
+    pub last_run_utc: Option<DateTime<Utc>>,
+}
+
+impl BotSchedule {
+    /// Validates required schedule invariants (fail-closed).
+    pub fn validate(&self) -> Result<(), DaemonError> {
+        if self.id.trim().is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "schedule id must not be empty".to_string(),
+            ));
+        }
+        if self.bot_id.trim().is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "schedule bot_id must not be empty".to_string(),
+            ));
+        }
+        if self.prompt.trim().is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "schedule prompt must not be empty".to_string(),
+            ));
+        }
+        if self.interval_secs == 0 {
+            return Err(DaemonError::InvalidRequest(
+                "schedule interval_secs must be >= 1".to_string(),
+            ));
+        }
+        if self.max_consecutive_failures == 0 {
+            return Err(DaemonError::InvalidRequest(
+                "schedule max_consecutive_failures must be >= 1".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if this schedule is eligible and due to run at `now`.
+    #[must_use]
+    pub fn is_due(&self, now: DateTime<Utc>) -> bool {
+        if !self.enabled || self.auto_paused {
+            return false;
+        }
+        match self.last_run_utc {
+            None => true,
+            Some(last) => {
+                let elapsed = now.signed_duration_since(last).num_seconds();
+                elapsed >= (self.interval_secs as i64)
+            }
+        }
+    }
+}
+
+/// Outcome of executing a single scheduled run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "outcome", rename_all = "snake_case")]
+pub enum ScheduleRunOutcome {
+    /// Scheduled turn completed (or paused cleanly waiting for human approval).
+    Succeeded {
+        /// Underlying [`TurnResult`].
+        turn: TurnResult,
+    },
+    /// Scheduled turn failed or halted; records updated failure count and auto-pause state.
+    Failed {
+        /// Error or halt reason.
+        reason: String,
+        /// Updated consecutive failure count.
+        consecutive_failures: u32,
+        /// Whether this failure tripped the auto-pause circuit breaker.
+        auto_paused: bool,
+    },
+}
+
+/// Report entry returned for each schedule executed by [`Scheduler::tick_due`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRunReport {
+    /// Schedule identifier.
+    pub schedule_id: String,
+    /// Bot identifier.
+    pub bot_id: String,
+    /// UTC timestamp when the run completed.
+    pub ran_at_utc: DateTime<Utc>,
+    /// Execution outcome.
+    pub outcome: ScheduleRunOutcome,
+}
+
+/// Thread-safe manager for per-bot recurring schedules.
+#[derive(Debug, Default)]
+pub struct Scheduler {
+    schedules: RwLock<HashMap<String, BotSchedule>>,
+}
+
+impl Scheduler {
+    /// Creates an empty [`Scheduler`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            schedules: RwLock::new(HashMap::new()),
+        }
+    }
+
+    /// Validates and registers (or updates) a [`BotSchedule`].
+    pub fn add_schedule(&self, schedule: BotSchedule) -> Result<BotSchedule, DaemonError> {
+        schedule.validate()?;
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        guard.insert(schedule.id.clone(), schedule.clone());
+        Ok(schedule)
+    }
+
+    /// Returns a sorted snapshot of all registered [`BotSchedule`]s.
+    pub fn list_schedules(&self) -> Result<Vec<BotSchedule>, DaemonError> {
+        let guard = self
+            .schedules
+            .read()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        let mut items: Vec<BotSchedule> = guard.values().cloned().collect();
+        items.sort_by(|a, b| a.id.cmp(&b.id));
+        Ok(items)
+    }
+
+    /// Looks up a single [`BotSchedule`] by ID.
+    pub fn get_schedule(&self, schedule_id: &str) -> Result<Option<BotSchedule>, DaemonError> {
+        let guard = self
+            .schedules
+            .read()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        Ok(guard.get(schedule_id).cloned())
+    }
+
+    /// Removes a schedule by ID, returning `true` if it existed.
+    pub fn remove_schedule(&self, schedule_id: &str) -> Result<bool, DaemonError> {
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        Ok(guard.remove(schedule_id).is_some())
+    }
+
+    /// Human operator reset: clears `auto_paused` and resets `consecutive_failures` to `0`.
+    pub fn reset_auto_pause(&self, schedule_id: &str) -> Result<BotSchedule, DaemonError> {
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        let sched = guard.get_mut(schedule_id).ok_or_else(|| {
+            DaemonError::InvalidRequest(format!("schedule '{schedule_id}' not found"))
+        })?;
+        sched.auto_paused = false;
+        sched.consecutive_failures = 0;
+        Ok(sched.clone())
+    }
+
+    /// Executes a single schedule immediately via [`run_bot_turn`], enforcing `enabled` and
+    /// `auto_paused` circuit-breaker guards.
+    ///
+    /// Refuses execution if `auto_paused == true` or `enabled == false`.
+    pub async fn run_schedule(
+        &self,
+        state: Arc<DaemonState>,
+        schedule_id: &str,
+    ) -> Result<ScheduleRunReport, DaemonError> {
+        let schedule = {
+            let guard = self
+                .schedules
+                .read()
+                .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+            guard.get(schedule_id).cloned().ok_or_else(|| {
+                DaemonError::InvalidRequest(format!("schedule '{schedule_id}' not found"))
+            })?
+        };
+
+        if !schedule.enabled {
+            return Err(DaemonError::InvalidRequest(format!(
+                "schedule '{}' is disabled",
+                schedule.id
+            )));
+        }
+        if schedule.auto_paused {
+            return Err(DaemonError::InvalidRequest(format!(
+                "schedule '{}' is auto-paused after {} consecutive failures; human reset required",
+                schedule.id, schedule.consecutive_failures
+            )));
+        }
+
+        let turn_res = run_bot_turn(state, &schedule.bot_id, &schedule.prompt).await;
+        let now = Utc::now();
+
+        let outcome = {
+            let mut guard = self
+                .schedules
+                .write()
+                .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+            let entry = guard.get_mut(schedule_id).ok_or_else(|| {
+                DaemonError::InvalidRequest(format!("schedule '{schedule_id}' not found"))
+            })?;
+            entry.last_run_utc = Some(now);
+
+            match turn_res {
+                Ok(turn @ (TurnResult::Completed { .. } | TurnResult::WaitingApproval { .. })) => {
+                    entry.consecutive_failures = 0;
+                    ScheduleRunOutcome::Succeeded { turn }
+                }
+                Ok(TurnResult::Halted { reason, .. }) => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    if entry.consecutive_failures >= entry.max_consecutive_failures {
+                        entry.auto_paused = true;
+                    }
+                    ScheduleRunOutcome::Failed {
+                        reason,
+                        consecutive_failures: entry.consecutive_failures,
+                        auto_paused: entry.auto_paused,
+                    }
+                }
+                Err(err) => {
+                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                    if entry.consecutive_failures >= entry.max_consecutive_failures {
+                        entry.auto_paused = true;
+                    }
+                    ScheduleRunOutcome::Failed {
+                        reason: err.to_string(),
+                        consecutive_failures: entry.consecutive_failures,
+                        auto_paused: entry.auto_paused,
+                    }
+                }
+            }
+        };
+
+        Ok(ScheduleRunReport {
+            schedule_id: schedule.id,
+            bot_id: schedule.bot_id,
+            ran_at_utc: now,
+            outcome,
+        })
+    }
+
+    /// Finds all schedules due at `now` and executes each via [`Self::run_schedule`].
+    pub async fn tick_due(
+        &self,
+        state: Arc<DaemonState>,
+        now: DateTime<Utc>,
+    ) -> Result<Vec<ScheduleRunReport>, DaemonError> {
+        let due_ids: Vec<String> = {
+            let guard = self
+                .schedules
+                .read()
+                .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+            let mut ids: Vec<String> = guard
+                .values()
+                .filter(|s| s.is_due(now))
+                .map(|s| s.id.clone())
+                .collect();
+            ids.sort();
+            ids
+        };
+
+        let mut reports = Vec::with_capacity(due_ids.len());
+        for id in due_ids {
+            let report = self.run_schedule(Arc::clone(&state), &id).await?;
+            reports.push(report);
+        }
+        Ok(reports)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use async_trait::async_trait;
+    use chrono::Duration;
+    use nirmata_model::{ChatRequest, ChatResponse, ModelClient, ModelError};
+    use nirmata_policy::PolicyEngine;
+    use nirmata_sandbox::FailingTestBackend;
+    use nirmata_tools::ToolRegistry;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    /// Always-failing model client to test consecutive failure auto-pause.
+    #[derive(Debug, Default)]
+    struct AlwaysFailModelClient;
+
+    #[async_trait]
+    impl ModelClient for AlwaysFailModelClient {
+        async fn chat(&self, _request: &ChatRequest) -> Result<ChatResponse, ModelError> {
+            Err(ModelError::ApiError {
+                status: 503,
+                body: "simulated inference outage".to_string(),
+            })
+        }
+
+        async fn resolve_digest(&self, _model: &str) -> Result<Option<String>, ModelError> {
+            Ok(None)
+        }
+
+        async fn verify_pinned_digest(
+            &self,
+            _model: &str,
+            _expected_digest: &str,
+        ) -> Result<(), ModelError> {
+            Ok(())
+        }
+    }
+
+    fn create_bot(dir: &Path, id: &str, workspace: &Path) -> PathBuf {
+        let bot_dir = dir.join(id);
+        fs::create_dir_all(bot_dir.join("skills")).unwrap();
+        let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+        let toml = format!(
+            r#"
+[bot]
+id = "{id}"
+name = "Bot {id}"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5:14b"
+
+[tools]
+enabled = ["file_read"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{ws_escaped}"]
+"#
+        );
+        fs::write(bot_dir.join("bot.toml"), toml).unwrap();
+        fs::write(bot_dir.join("SOUL.md"), "# Soul\nBe concise.").unwrap();
+        bot_dir
+    }
+
+    #[tokio::test]
+    async fn scheduler_auto_pauses_after_max_consecutive_failures_and_refuses_further_runs() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = create_bot(tmp.path(), "sched-bot", &ws);
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(AlwaysFailModelClient),
+        ));
+        state.load_bot_folder(&bot_dir, ws).unwrap();
+
+        let scheduler = Scheduler::new();
+        scheduler
+            .add_schedule(BotSchedule {
+                id: "nightly-check".to_string(),
+                bot_id: "sched-bot".to_string(),
+                interval_secs: 60,
+                cron_expr: Some("*/1 * * * *".to_string()),
+                prompt: "Run nightly health check".to_string(),
+                enabled: true,
+                consecutive_failures: 0,
+                max_consecutive_failures: 2,
+                auto_paused: false,
+                last_run_utc: None,
+            })
+            .unwrap();
+
+        // Failure #1
+        let r1 = scheduler
+            .run_schedule(Arc::clone(&state), "nightly-check")
+            .await
+            .unwrap();
+        assert!(matches!(
+            r1.outcome,
+            ScheduleRunOutcome::Failed {
+                consecutive_failures: 1,
+                auto_paused: false,
+                ..
+            }
+        ));
+
+        // Failure #2 trips auto_paused = true
+        let r2 = scheduler
+            .run_schedule(Arc::clone(&state), "nightly-check")
+            .await
+            .unwrap();
+        assert!(matches!(
+            r2.outcome,
+            ScheduleRunOutcome::Failed {
+                consecutive_failures: 2,
+                auto_paused: true,
+                ..
+            }
+        ));
+
+        let sched = scheduler.get_schedule("nightly-check").unwrap().unwrap();
+        assert!(sched.auto_paused);
+        assert_eq!(sched.consecutive_failures, 2);
+
+        // Further runs are refused until human reset.
+        let err = scheduler
+            .run_schedule(Arc::clone(&state), "nightly-check")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("auto-paused"));
+
+        // tick_due must also skip auto-paused schedules even far in the future.
+        let future = Utc::now() + Duration::hours(2);
+        let due_reports = scheduler.tick_due(Arc::clone(&state), future).await.unwrap();
+        assert!(due_reports.is_empty());
+
+        // Human reset re-enables execution.
+        let reset = scheduler.reset_auto_pause("nightly-check").unwrap();
+        assert!(!reset.auto_paused);
+        assert_eq!(reset.consecutive_failures, 0);
+    }
+}

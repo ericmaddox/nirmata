@@ -1,0 +1,22 @@
+[package]
+name = "nirmata-tools"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+nirmata-core.workspace = true
+nirmata-egress.workspace = true
+nirmata-policy.workspace = true
+nirmata-sandbox.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+hex.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true

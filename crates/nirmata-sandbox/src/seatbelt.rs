@@ -1,0 +1,447 @@
+//! macOS Seatbelt (`.sb`) profile generator (compiled on all platforms) and
+//! `SeatbeltBackend` execution wrapper (compiled on `target_os = "macos"`).
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use crate::types::{CommandSpec, NetworkMode, SandboxError};
+
+/// Validates a path for safe embedding inside a Seatbelt `.sb` string literal.
+///
+/// Rejects empty paths, non-UTF-8 paths, quotes, backslashes, NUL bytes, newlines,
+/// and any ASCII/Unicode control characters to prevent Seatbelt profile injection.
+pub fn validate_seatbelt_path(path: &Path) -> Result<String, SandboxError> {
+    let s = path.to_str().ok_or_else(|| {
+        SandboxError::SetupFailed("seatbelt path is not valid UTF-8".to_string())
+    })?;
+    if s.is_empty() {
+        return Err(SandboxError::SetupFailed(
+            "seatbelt path must not be empty".to_string(),
+        ));
+    }
+    if s.chars()
+        .any(|c| matches!(c, '"' | '\\' | '\0' | '\n' | '\r') || c.is_control())
+    {
+        return Err(SandboxError::SetupFailed(format!(
+            "seatbelt path contains forbidden characters: {s:?}"
+        )));
+    }
+    if !s.starts_with('/') {
+        return Err(SandboxError::SetupFailed(format!(
+            "seatbelt path must be absolute: {s:?}"
+        )));
+    }
+    let normalized = if s.len() > 1 {
+        s.trim_end_matches('/')
+    } else {
+        s
+    };
+    Ok(normalized.to_string())
+}
+
+/// Generates a fail-closed macOS Seatbelt (`.sb`) sandbox profile for `spec`.
+///
+/// Always compiled on all platforms so profile generation invariants are tested
+/// everywhere.
+pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxError> {
+    let cwd = validate_seatbelt_path(&spec.cwd)?;
+    let program = validate_seatbelt_path(&spec.program)?;
+
+    let mut read_paths = BTreeSet::new();
+    read_paths.insert(cwd);
+    for path in &spec.allowed_read_paths {
+        read_paths.insert(validate_seatbelt_path(path)?);
+    }
+
+    let mut write_paths = BTreeSet::new();
+    for path in &spec.allowed_write_paths {
+        let validated = validate_seatbelt_path(path)?;
+        // Write access implies read access to the same path.
+        read_paths.insert(validated.clone());
+        write_paths.insert(validated);
+    }
+
+    if let NetworkMode::LoopbackProxy { port } = spec.network {
+        if port == 0 {
+            return Err(SandboxError::SetupFailed(
+                "loopback proxy port must be non-zero".to_string(),
+            ));
+        }
+    }
+
+    let mut profile = String::new();
+    profile.push_str("(version 1)\n");
+    profile.push_str("(deny default)\n");
+    profile.push('\n');
+
+    // Minimal process lifecycle & runtime primitives.
+    profile.push_str("(allow process-fork)\n");
+    profile.push_str("(allow signal (target same-sandbox))\n");
+    profile.push_str("(allow sysctl-read)\n");
+    profile.push('\n');
+
+    // Minimal system read/exec paths required to launch standard macOS binaries.
+    profile.push_str("(allow file-read* process-exec\n");
+    profile.push_str("  (subpath \"/usr/lib\")\n");
+    profile.push_str("  (subpath \"/System/Library\")\n");
+    profile.push_str("  (subpath \"/bin\")\n");
+    profile.push_str("  (subpath \"/usr/bin\")\n");
+    profile.push_str("  (literal \"/dev/null\")\n");
+    profile.push_str("  (literal \"/dev/urandom\")\n");
+    profile.push_str("  (literal \"/dev/zero\")\n");
+    profile.push_str(&format!("  (literal \"{program}\"))\n"));
+    profile.push_str("(allow file-write* (literal \"/dev/null\"))\n");
+    profile.push('\n');
+
+    // Explicit read allowlist (allowed_read_paths + cwd + allowed_write_paths).
+    if !read_paths.is_empty() {
+        profile.push_str("(allow file-read*\n");
+        for p in &read_paths {
+            profile.push_str(&format!("  (subpath \"{p}\")\n"));
+        }
+        profile.push_str(")\n\n");
+    }
+
+    // Explicit write allowlist (allowed_write_paths ONLY).
+    if !write_paths.is_empty() {
+        profile.push_str("(allow file-write*\n");
+        for p in &write_paths {
+            profile.push_str(&format!("  (subpath \"{p}\")\n"));
+        }
+        profile.push_str(")\n\n");
+    }
+
+    // Network policy: deny all by default; optionally allow ONLY the loopback egress proxy.
+    profile.push_str("(deny network*)\n");
+    if let NetworkMode::LoopbackProxy { port } = spec.network {
+        profile.push_str(&format!(
+            "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
+        ));
+    }
+
+    Ok(profile)
+}
+
+#[cfg(target_os = "macos")]
+mod macos_impl {
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::os::unix::fs::OpenOptionsExt;
+    use std::os::unix::process::CommandExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Stdio;
+    use std::time::Duration;
+
+    use async_trait::async_trait;
+    use tokio::io::AsyncReadExt;
+    use tokio::process::Command;
+    use tokio::sync::watch;
+    use uuid::Uuid;
+
+    use super::generate_seatbelt_profile;
+    use crate::types::{
+        wait_for_kill, CommandSpec, SandboxBackend, SandboxCapability, SandboxError, SandboxOutput,
+    };
+
+    const SANDBOX_EXEC_PATH: &str = "/usr/bin/sandbox-exec";
+
+    struct TempProfileGuard {
+        path: PathBuf,
+    }
+
+    impl Drop for TempProfileGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    /// macOS Seatbelt sandbox backend backed by `/usr/bin/sandbox-exec`.
+    #[derive(Debug, Default, Clone)]
+    pub struct SeatbeltBackend;
+
+    impl SeatbeltBackend {
+        pub fn new() -> Self {
+            Self
+        }
+
+        fn write_temp_profile(contents: &str) -> Result<TempProfileGuard, SandboxError> {
+            let path = std::env::temp_dir()
+                .join(format!("nirmata-seatbelt-{}.sb", Uuid::new_v4().simple()));
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&path)
+                .map_err(|e| {
+                    SandboxError::SetupFailed(format!(
+                        "failed to create seatbelt profile file {}: {e}",
+                        path.display()
+                    ))
+                })?;
+            file.write_all(contents.as_bytes()).map_err(|e| {
+                let _ = std::fs::remove_file(&path);
+                SandboxError::SetupFailed(format!(
+                    "failed to write seatbelt profile file {}: {e}",
+                    path.display()
+                ))
+            })?;
+            Ok(TempProfileGuard { path })
+        }
+
+        fn kill_process_group(pid: u32) {
+            // Negative PID targets the entire process group created via setpgid(0, 0).
+            unsafe {
+                let _ = libc::kill(-(pid as libc::pid_t), libc::SIGKILL);
+            }
+        }
+    }
+
+    #[async_trait]
+    impl SandboxBackend for SeatbeltBackend {
+        fn name(&self) -> &'static str {
+            "macos-seatbelt"
+        }
+
+        fn capability(&self) -> SandboxCapability {
+            if Path::new(SANDBOX_EXEC_PATH).exists() {
+                SandboxCapability::Enforced {
+                    backend: self.name().to_string(),
+                }
+            } else {
+                SandboxCapability::Unavailable {
+                    reason: format!("{SANDBOX_EXEC_PATH} not found"),
+                }
+            }
+        }
+
+        async fn run(
+            &self,
+            spec: &CommandSpec,
+            kill_rx: watch::Receiver<bool>,
+        ) -> Result<SandboxOutput, SandboxError> {
+            if *kill_rx.borrow() {
+                return Err(SandboxError::Killed);
+            }
+
+            if !Path::new(SANDBOX_EXEC_PATH).exists() {
+                return Err(SandboxError::LaunchFailed(format!(
+                    "{SANDBOX_EXEC_PATH} not found; refusing unsandboxed execution"
+                )));
+            }
+
+            let profile = generate_seatbelt_profile(spec)?;
+            let profile_guard = Self::write_temp_profile(&profile)?;
+
+            let mut cmd = Command::new(SANDBOX_EXEC_PATH);
+            cmd.arg("-f")
+                .arg(&profile_guard.path)
+                .arg("--")
+                .arg(&spec.program)
+                .args(&spec.args)
+                .current_dir(&spec.cwd)
+                .env_clear()
+                .envs(
+                    spec.env_allowlist
+                        .iter()
+                        .map(|(k, v)| (k.as_str(), v.as_str())),
+                )
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+
+            // SAFETY: pre_exec runs in the forked child before execve. We only call
+            // async-signal-safe syscalls: setpgid, getrlimit, and close.
+            unsafe {
+                cmd.pre_exec(|| {
+                    if libc::setpgid(0, 0) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    let mut limit = libc::rlimit {
+                        rlim_cur: 0,
+                        rlim_max: 0,
+                    };
+                    let max_fd = if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) == 0 {
+                        limit.rlim_cur.min(4096) as i32
+                    } else {
+                        1024
+                    };
+                    for fd in 3..max_fd {
+                        let _ = libc::close(fd);
+                    }
+                    Ok(())
+                });
+            }
+
+            let mut child = cmd.spawn().map_err(|e| {
+                SandboxError::LaunchFailed(format!("failed to spawn {SANDBOX_EXEC_PATH}: {e}"))
+            })?;
+
+            let pid = child.id().ok_or_else(|| {
+                SandboxError::LaunchFailed("spawned seatbelt process missing PID".to_string())
+            })?;
+
+            let mut stdout_pipe = child.stdout.take();
+            let mut stderr_pipe = child.stderr.take();
+
+            let stdout_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stdout_pipe {
+                    let _ = pipe.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+
+            let stderr_task = tokio::spawn(async move {
+                let mut buf = Vec::new();
+                if let Some(ref mut pipe) = stderr_pipe {
+                    let _ = pipe.read_to_end(&mut buf).await;
+                }
+                buf
+            });
+
+            let timeout_fut = async {
+                if spec.timeout_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(spec.timeout_ms)).await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+
+            let status = tokio::select! {
+                res = child.wait() => {
+                    res.map_err(SandboxError::Io)?
+                }
+                _ = wait_for_kill(kill_rx) => {
+                    Self::kill_process_group(pid);
+                    let _ = child.wait().await;
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    return Err(SandboxError::Killed);
+                }
+                _ = timeout_fut => {
+                    Self::kill_process_group(pid);
+                    let _ = child.wait().await;
+                    let _ = stdout_task.await;
+                    let _ = stderr_task.await;
+                    return Err(SandboxError::Timeout);
+                }
+            };
+
+            let stdout = stdout_task.await.unwrap_or_default();
+            let stderr = stderr_task.await.unwrap_or_default();
+
+            Ok(SandboxOutput {
+                exit_code: status.code().unwrap_or(-1),
+                stdout,
+                stderr,
+                killed: false,
+                sandbox_backend: self.name().to_string(),
+            })
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub use macos_impl::SeatbeltBackend;
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+
+    fn sample_spec() -> CommandSpec {
+        CommandSpec {
+            program: PathBuf::from("/usr/bin/env"),
+            args: vec![],
+            cwd: PathBuf::from("/tmp/workspace"),
+            allowed_read_paths: vec![PathBuf::from("/tmp/data")],
+            allowed_write_paths: vec![PathBuf::from("/tmp/workspace/out")],
+            env_allowlist: vec![],
+            network: NetworkMode::Disabled,
+            timeout_ms: 5_000,
+        }
+    }
+
+    #[test]
+    fn seatbelt_profile_starts_with_version_and_deny_default() {
+        let profile = generate_seatbelt_profile(&sample_spec()).unwrap();
+        let mut lines = profile.lines();
+        assert_eq!(lines.next(), Some("(version 1)"));
+        assert_eq!(lines.next(), Some("(deny default)"));
+    }
+
+    #[test]
+    fn seatbelt_profile_includes_minimal_system_and_scoped_paths() {
+        let profile = generate_seatbelt_profile(&sample_spec()).unwrap();
+
+        for sys_path in ["/usr/lib", "/System/Library", "/bin", "/usr/bin"] {
+            assert!(
+                profile.contains(&format!("(subpath \"{sys_path}\")")),
+                "missing system path {sys_path}"
+            );
+        }
+
+        // Read paths include allowed_read_paths, cwd, and allowed_write_paths.
+        assert!(profile.contains("(allow file-read*\n"));
+        assert!(profile.contains("(subpath \"/tmp/workspace\")"));
+        assert!(profile.contains("(subpath \"/tmp/data\")"));
+        assert!(profile.contains("(subpath \"/tmp/workspace/out\")"));
+
+        // Write paths include ONLY allowed_write_paths, NOT allowed_read_paths or cwd.
+        let write_section = profile
+            .split("(allow file-write*\n")
+            .nth(1)
+            .expect("write section missing")
+            .split("\n)\n")
+            .next()
+            .unwrap();
+        assert!(write_section.contains("(subpath \"/tmp/workspace/out\")"));
+        assert!(!write_section.contains("\"/tmp/data\""));
+        assert!(!write_section.contains("\"/tmp/workspace\")"));
+    }
+
+    #[test]
+    fn seatbelt_profile_network_disabled_denies_all() {
+        let profile = generate_seatbelt_profile(&sample_spec()).unwrap();
+        assert!(profile.contains("(deny network*)"));
+        assert!(!profile.contains("allow network-outbound"));
+    }
+
+    #[test]
+    fn seatbelt_profile_network_loopback_proxy_allows_only_configured_port() {
+        let mut spec = sample_spec();
+        spec.network = NetworkMode::LoopbackProxy { port: 18080 };
+        let profile = generate_seatbelt_profile(&spec).unwrap();
+        assert!(profile.contains("(deny network*)"));
+        assert!(profile.contains("(allow network-outbound (remote ip \"localhost:18080\"))"));
+    }
+
+    #[test]
+    fn seatbelt_profile_rejects_zero_proxy_port() {
+        let mut spec = sample_spec();
+        spec.network = NetworkMode::LoopbackProxy { port: 0 };
+        let err = generate_seatbelt_profile(&spec).unwrap_err();
+        assert!(matches!(err, SandboxError::SetupFailed(_)));
+    }
+
+    #[test]
+    fn seatbelt_profile_rejects_injection_characters() {
+        for bad in [
+            "/tmp/evil\"(allow default)",
+            "/tmp/line\nbreak",
+            "/tmp/carriage\rreturn",
+            "/tmp/nul\0byte",
+            "/tmp/back\\slash",
+            "",
+        ] {
+            let mut spec = sample_spec();
+            spec.allowed_read_paths.push(PathBuf::from(bad));
+            let err = generate_seatbelt_profile(&spec).unwrap_err();
+            assert!(
+                matches!(err, SandboxError::SetupFailed(_)),
+                "expected SetupFailed for path {bad:?}, got {err:?}"
+            );
+        }
+    }
+}

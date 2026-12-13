@@ -1,0 +1,59 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/nirmata-core",
+    "crates/nirmata-policy",
+    "crates/nirmata-sandbox",
+    "crates/nirmata-egress",
+    "crates/nirmata-model",
+    "crates/nirmata-tools",
+    "crates/nirmata-daemon",
+    "crates/nirmata-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+authors = ["EricM"]
+
+[workspace.dependencies]
+anyhow = "1.0"
+async-trait = "0.1"
+axum = { version = "0.8", features = ["ws", "json"] }
+chrono = { version = "0.4", features = ["serde"] }
+clap = { version = "4.5", features = ["derive"] }
+futures-util = "0.3"
+hex = "0.4"
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "stream", "rustls-tls"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+tempfile = "3.15"
+thiserror = "2.0"
+tokio = { version = "1.43", features = ["full"] }
+toml = "0.8"
+tower-http = { version = "0.6", features = ["cors", "trace"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+url = "2.5"
+uuid = { version = "1.12", features = ["v4", "serde"] }
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Security_Isolation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+] }
+
+nirmata-core = { path = "crates/nirmata-core" }
+nirmata-policy = { path = "crates/nirmata-policy" }
+nirmata-sandbox = { path = "crates/nirmata-sandbox" }
+nirmata-egress = { path = "crates/nirmata-egress" }
+nirmata-model = { path = "crates/nirmata-model" }
+nirmata-tools = { path = "crates/nirmata-tools" }
+nirmata-daemon = { path = "crates/nirmata-daemon" }

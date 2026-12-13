@@ -1,0 +1,27 @@
+//! Structured file/edit tools, restricted argv executor, lazy tool search,
+//! opt-in sandboxed shell/Python, egress-gated web fetch and browser control,
+//! and VM-isolated computer control.
+
+pub mod browser_tool;
+pub mod computer_control;
+pub mod error;
+pub mod exec_tools;
+pub mod fs_tools;
+pub mod registry;
+pub mod web_tools;
+
+pub use browser_tool::{
+    BrowserAction, BrowserDriver, BrowserTool, CdpBrowserDriver, MockBrowserDriver,
+};
+pub use computer_control::{
+    ComputerAction, ComputerControlTool, InputDriver, MockInputDriver, MouseButton,
+    UnavailableInputDriver, VmIsolationStatus,
+};
+pub use error::ToolError;
+pub use exec_tools::{ArgvExecTool, PythonTool, ShellTool};
+pub use fs_tools::{FileEditTool, FileReadTool, FileWriteTool, SearchFilesTool};
+pub use registry::{
+    compute_bytes_sha256, compute_file_sha256, Tool, ToolContext, ToolExecutionOutcome,
+    ToolOutput, ToolRegistry, ToolSpec,
+};
+pub use web_tools::WebFetchTool;

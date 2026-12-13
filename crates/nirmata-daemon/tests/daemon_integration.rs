@@ -1,0 +1,856 @@
+//! End-to-end HTTP integration tests for `nirmata-daemon`.
+
+use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use nirmata_core::{HandoffRequest, HandoffStatus, TapeEventType, TapeLog};
+use nirmata_daemon::{
+    serve, BotKillResponse, BotSchedule, BotSessionResponse, BotStatus, BotTapeResponse,
+    DaemonState, GlobalKillResponse, GoldenCase, HealthResponse, MorningReport, ReplayReport,
+    ToggleSkillResponse, TurnResult,
+};
+use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
+use nirmata_policy::{PolicyEngine, ToolProposal};
+use nirmata_sandbox::{
+    CommandSpec, FailingTestBackend, SandboxBackend, SandboxCapability, SandboxError, SandboxOutput,
+};
+use nirmata_tools::{compute_file_sha256, ToolRegistry};
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::sync::watch;
+use uuid::Uuid;
+
+/// Deterministic enforced sandbox backend for offline approval-flow integration tests.
+#[derive(Debug, Default)]
+struct MockEnforcedSandbox;
+
+#[async_trait]
+impl SandboxBackend for MockEnforcedSandbox {
+    fn name(&self) -> &'static str {
+        "mock-enforced-sandbox"
+    }
+
+    fn capability(&self) -> SandboxCapability {
+        SandboxCapability::Enforced {
+            backend: self.name().to_string(),
+        }
+    }
+
+    async fn run(
+        &self,
+        spec: &CommandSpec,
+        _kill_rx: watch::Receiver<bool>,
+    ) -> Result<SandboxOutput, SandboxError> {
+        Ok(SandboxOutput {
+            exit_code: 0,
+            stdout: format!("sandboxed ok: {} {:?}", spec.program.display(), spec.args).into_bytes(),
+            stderr: Vec::new(),
+            killed: false,
+            sandbox_backend: self.name().to_string(),
+        })
+    }
+}
+
+fn create_bot_dir(
+    parent: &Path,
+    id: &str,
+    role: &str,
+    profile: &str,
+    workspace: &Path,
+    tools: &[&str],
+    skills: &[(&str, &str)],
+) -> PathBuf {
+    let bot_dir = parent.join(id);
+    fs::create_dir_all(bot_dir.join("skills")).unwrap();
+    let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+    let tools_toml: Vec<String> = tools.iter().map(|t| format!("\"{t}\"")).collect();
+    let toml = format!(
+        r#"
+[bot]
+id = "{id}"
+name = "Bot {id}"
+role = "{role}"
+description = "Integration test bot {id}"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:14b"
+
+[tools]
+enabled = [{}]
+
+[permissions]
+profile = "{profile}"
+allowed_paths = ["{ws_escaped}"]
+"#,
+        tools_toml.join(", ")
+    );
+    fs::write(bot_dir.join("bot.toml"), toml).unwrap();
+    fs::write(bot_dir.join("SOUL.md"), format!("# Soul\nYou are {id}.")).unwrap();
+    for (name, content) in skills {
+        fs::write(bot_dir.join("skills").join(format!("{name}.md")), content).unwrap();
+    }
+    bot_dir
+}
+
+/// Test 1: Multi-step tool loop (`file_read` -> `file_edit` -> final answer) via
+/// `POST /api/bots/{id}/chat` updates workbench diffs & verifies hash-chained tape
+/// via `GET /api/bots/{id}/tape` (exercising real HTTP `MockModelServer` + `OpenAiLocalClient`).
+#[tokio::test]
+async fn multi_step_file_read_edit_updates_workbench_and_verifies_tape() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let target_file = ws.join("lib.rs");
+    fs::write(&target_file, "pub fn answer() -> u32 { 41 }\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "coder-1",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "file_edit"],
+        &[("rust", "Prefer idiomatic Rust.")],
+    );
+
+    let mock_server = MockModelServer::start(
+        [
+            ScriptedResponse::tool_call("tc-1", "file_read", r#"{"path":"lib.rs"}"#),
+            ScriptedResponse::tool_call(
+                "tc-2",
+                "file_edit",
+                r#"{"path":"lib.rs","old_text":"41","new_text":"42"}"#,
+            ),
+            ScriptedResponse::Text {
+                content: "Updated answer() from 41 to 42.".to_string(),
+                usage: TokenUsage {
+                    prompt_tokens: 120,
+                    completion_tokens: 30,
+                    reasoning_tokens: 15,
+                    total_tokens: 165,
+                },
+            },
+        ],
+        HashMap::new(),
+    )
+    .await
+    .unwrap();
+
+    let model_client = Arc::new(OpenAiLocalClient::new(mock_server.endpoint()).unwrap());
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        model_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Verify /api/health
+    let health: HealthResponse = http
+        .get(format!("{base}/api/health"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(health.status, "ok");
+    assert_eq!(health.bots_loaded, 1);
+
+    // Run multi-step chat turn
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coder-1/chat"))
+        .json(&json!({ "message": "Change answer() to return 42" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let expected_sha = compute_file_sha256(&target_file).unwrap();
+    assert_eq!(
+        fs::read_to_string(&target_file).unwrap(),
+        "pub fn answer() -> u32 { 42 }\n"
+    );
+
+    match turn {
+        TurnResult::Completed {
+            reply,
+            steps,
+            changed_files,
+        } => {
+            assert!(reply.contains("42"));
+            assert_eq!(steps, 3);
+            assert_eq!(changed_files.len(), 1);
+            assert_eq!(changed_files[0].path, "lib.rs");
+            assert_eq!(changed_files[0].sha256, expected_sha);
+        }
+        other => panic!("expected Completed, got {other:?}"),
+    }
+
+    // Verify workbench diffs and token accounting via GET /api/bots/{id}/session
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coder-1/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session.status, BotStatus::Idle);
+    assert_eq!(session.workbench.diffs.len(), 1);
+    assert_eq!(session.workbench.diffs[0].path, "lib.rs");
+    assert_eq!(session.workbench.diffs[0].sha256, expected_sha);
+    assert!(session.workbench.diffs[0].preview.contains("42"));
+    assert_eq!(session.workbench.reasoning_tokens, 15);
+
+    // Verify hash-chained audit tape via GET /api/bots/{id}/tape
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/coder-1/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+    assert_eq!(tape.verified_count, tape.events.len() as u64);
+    assert!(TapeLog::verify_events(&tape.events).is_ok());
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::ToolExecuted));
+
+    server_handle.abort();
+}
+
+/// Test 2: Approval flow — destructive `shell` command pauses in `waiting_approval`,
+/// then `POST /api/approvals/{token}/approve` executes and completes.
+#[tokio::test]
+async fn destructive_tool_pauses_for_approval_and_completes_on_approve() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "ops-1",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["shell"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("tc-del", "shell", r#"{"command":"rm temp.txt"}"#),
+        ScriptedResponse::text("Removed temp.txt after approval."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Initiate chat -> must pause in WaitingApproval
+    let first: TurnResult = http
+        .post(format!("{base}/api/bots/ops-1/chat"))
+        .json(&json!({ "message": "Delete temp.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let token_id = match first {
+        TurnResult::WaitingApproval {
+            token_id,
+            tool_name,
+            ..
+        } => {
+            assert_eq!(tool_name, "shell");
+            token_id
+        }
+        other => panic!("expected WaitingApproval, got {other:?}"),
+    };
+
+    // Confirm session reports waiting_approval and pending approval record
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/ops-1/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session.status, BotStatus::WaitingApproval);
+    assert_eq!(session.pending_approvals.len(), 1);
+    assert_eq!(session.pending_approvals[0].token_id, token_id);
+
+    // 2. Approve token via HTTP -> executes tool and finishes turn
+    let resumed: TurnResult = http
+        .post(format!("{base}/api/approvals/{token_id}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match resumed {
+        TurnResult::Completed { reply, .. } => {
+            assert!(reply.contains("Removed temp.txt"));
+        }
+        other => panic!("expected Completed after approval, got {other:?}"),
+    }
+
+    // Verify tape has PolicyEvaluated, ToolApproved, and ToolExecuted
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/ops-1/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::PolicyEvaluated));
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::ToolApproved));
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::ToolExecuted));
+
+    server_handle.abort();
+}
+
+/// Test 3: Kill switch — `POST /api/bots/{id}/kill` and `POST /api/kill-all` trigger
+/// kill handles and log `KillSwitchTriggered` to tape.
+#[tokio::test]
+async fn kill_bot_and_kill_all_trigger_handles_and_log_tape() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let b1 = create_bot_dir(
+        tmp.path(),
+        "bot-alpha",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+    let b2 = create_bot_dir(
+        tmp.path(),
+        "bot-beta",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        Arc::new(MockModelClient::default()),
+    ));
+    state.load_bot_folder(&b1, ws.clone()).unwrap();
+    state.load_bot_folder(&b2, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Per-bot kill on bot-alpha
+    let bot_kill: BotKillResponse = http
+        .post(format!("{base}/api/bots/bot-alpha/kill"))
+        .json(&json!({ "reason": "runaway loop" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(bot_kill.bot_id, "bot-alpha");
+    assert_eq!(bot_kill.status, BotStatus::Killed);
+
+    assert!(state.get_bot("bot-alpha").unwrap().lock().unwrap().kill_handle.is_killed());
+    assert!(!state.get_bot("bot-beta").unwrap().lock().unwrap().kill_handle.is_killed());
+
+    // 2. Global kill-all triggers global handle and bot-beta's handle
+    let global_kill: GlobalKillResponse = http
+        .post(format!("{base}/api/kill-all"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(global_kill.global_killed);
+    assert_eq!(
+        global_kill.killed_bots,
+        vec!["bot-alpha".to_string(), "bot-beta".to_string()]
+    );
+    assert!(state.global_kill.is_killed());
+    assert!(state.get_bot("bot-beta").unwrap().lock().unwrap().kill_handle.is_killed());
+
+    // Verify KillSwitchTriggered logged on both bots' tapes and chains are valid
+    for id in ["bot-alpha", "bot-beta"] {
+        let tape: BotTapeResponse = http
+            .get(format!("{base}/api/bots/{id}/tape"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert!(tape.chain_valid);
+        assert!(tape
+            .events
+            .iter()
+            .any(|e| e.event_type == TapeEventType::KillSwitchTriggered));
+    }
+
+    // Subsequent chat on killed bot must fail closed with 409 Conflict
+    let chat_resp = http
+        .post(format!("{base}/api/bots/bot-beta/chat"))
+        .json(&json!({ "message": "hello?" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(chat_resp.status(), reqwest::StatusCode::CONFLICT);
+
+    server_handle.abort();
+}
+
+/// Test 4: 1-hop Lead-to-Worker handoff via `POST /api/handoffs` returns `Verified`
+/// status with `ChangedFile` SHA-256s.
+#[tokio::test]
+async fn lead_to_worker_handoff_returns_verified_with_changed_file_sha256() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let output_file = ws.join("report.md");
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "lead-1",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["file_read", "handoff"],
+        &[],
+    );
+    let worker_dir = create_bot_dir(
+        tmp.path(),
+        "worker-1",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "file_write"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-write",
+            "file_write",
+            r##"{"path":"report.md","content":"# Audit Report\nAll checks passed.\n"}"##,
+        ),
+        ScriptedResponse::text("Created report.md with audit summary."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&worker_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let req = HandoffRequest {
+        handoff_id: Uuid::new_v4(),
+        parent_session_id: Uuid::new_v4(),
+        from_bot: "lead-1".to_string(),
+        to_bot: "worker-1".to_string(),
+        assignment: "Generate report.md in workspace".to_string(),
+        allowed_paths: vec![ws.to_string_lossy().into_owned()],
+        tool_scope: vec!["file_write".to_string()],
+        deadline_utc: None,
+        claims_to_verify: vec!["report.md exists".to_string()],
+        result: None,
+    };
+
+    let completed: HandoffRequest = http
+        .post(format!("{base}/api/handoffs"))
+        .json(&req)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let expected_sha = compute_file_sha256(&output_file).unwrap();
+    let result = completed.result.expect("handoff result should be populated");
+    assert_eq!(result.status, HandoffStatus::Verified);
+    assert!(result.summary.contains("report.md"));
+    assert_eq!(result.changed_paths.len(), 1);
+    assert_eq!(result.changed_paths[0].path, "report.md");
+    assert_eq!(result.changed_paths[0].sha256, expected_sha);
+    assert!(result.evidence_tape_ref.is_some());
+
+    // Lead tape should record HandoffDispatched and HandoffCompleted
+    let lead_tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/lead-1/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(lead_tape.chain_valid);
+    assert!(lead_tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::HandoffDispatched));
+    assert!(lead_tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::HandoffCompleted));
+
+    server_handle.abort();
+}
+
+/// Test 5: Skill toggle via `POST /api/bots/{id}/skills/{skill}/toggle` updates
+/// session skills cleanly.
+#[tokio::test]
+async fn skill_toggle_updates_session_skills_cleanly() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "reviewer-1",
+        "worker",
+        "read_only",
+        &ws,
+        &["file_read"],
+        &[
+            ("security", "Check for path traversal."),
+            ("rust", "Enforce clippy -D warnings."),
+        ],
+    );
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        Arc::new(MockModelClient::default()),
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Initially enabled
+    let session0: BotSessionResponse = http
+        .get(format!("{base}/api/bots/reviewer-1/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session0.skills.get("security"), Some(&true));
+    assert_eq!(session0.skills.get("rust"), Some(&true));
+
+    // Toggle security off (no body -> flips)
+    let toggled1: ToggleSkillResponse = http
+        .post(format!("{base}/api/bots/reviewer-1/skills/security/toggle"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(toggled1.bot_id, "reviewer-1");
+    assert_eq!(toggled1.skill, "security");
+    assert!(!toggled1.enabled);
+
+    let session1: BotSessionResponse = http
+        .get(format!("{base}/api/bots/reviewer-1/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session1.skills.get("security"), Some(&false));
+    assert_eq!(session1.skills.get("rust"), Some(&true));
+
+    // Explicitly re-enable via JSON body
+    let toggled2: ToggleSkillResponse = http
+        .post(format!("{base}/api/bots/reviewer-1/skills/security/toggle"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(toggled2.enabled);
+
+    server_handle.abort();
+}
+
+/// Test 6: `POST /api/bots/{id}/overnight` ships reversible edits, pauses before a destructive op,
+/// logs `OvernightPaused`, and returns an accurate `MorningReport` with SHA-256 changed files.
+#[tokio::test]
+async fn http_overnight_endpoint_ships_reversible_edits_and_pauses_on_destructive_op() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let doc = ws.join("README.md");
+    fs::write(&doc, "status: draft\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "night-1",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "file_edit", "shell"],
+        &[],
+    );
+
+    let mock_model = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-edit",
+            "file_edit",
+            r#"{"path":"README.md","old_text":"draft","new_text":"ready"}"#,
+        ),
+        ScriptedResponse::text("Marked README.md ready."),
+        ScriptedResponse::tool_call(
+            "tc-destroy",
+            "shell",
+            r#"{"argv":["rm","-rf","README.md"]}"#,
+        ),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_model,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let report: MorningReport = http
+        .post(format!("{base}/api/bots/night-1/overnight"))
+        .json(&json!({
+            "tasks": ["Update README status", "Remove old files"]
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(report.bot_id, "night-1");
+    assert_eq!(report.completed_tasks.len(), 1);
+    assert_eq!(report.held_actions.len(), 1);
+    assert_eq!(report.held_actions[0].tool_name, "shell");
+    assert_eq!(report.final_status, BotStatus::Paused);
+    assert_eq!(report.changed_files.len(), 1);
+    assert_eq!(
+        report.changed_files[0].sha256,
+        compute_file_sha256(&doc).unwrap()
+    );
+    assert_eq!(fs::read_to_string(&doc).unwrap(), "status: ready\n");
+
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/night-1/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::OvernightPaused));
+
+    server_handle.abort();
+}
+
+/// Test 7: `POST /api/schedules`, `GET /api/schedules`, and `POST /api/replay` HTTP routes.
+#[tokio::test]
+async fn http_schedules_and_replay_endpoints_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let target = ws.join("app.rs");
+    fs::write(&target, "fn main() {}\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "sched-1",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "shell"],
+        &[],
+    );
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::default()),
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let bot_config = {
+        let b = state.get_bot("sched-1").unwrap();
+        let guard = b.lock().unwrap();
+        guard.folder.config.clone()
+    };
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // POST /api/schedules
+    let created: BotSchedule = http
+        .post(format!("{base}/api/schedules"))
+        .json(&json!({
+            "id": "hourly-audit",
+            "bot_id": "sched-1",
+            "interval_secs": 3600,
+            "cron_expr": "0 * * * *",
+            "prompt": "Audit workspace",
+            "max_consecutive_failures": 2
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(created.id, "hourly-audit");
+    assert_eq!(created.bot_id, "sched-1");
+    assert_eq!(created.max_consecutive_failures, 2);
+    assert!(!created.auto_paused);
+
+    // GET /api/schedules
+    let listed: Vec<BotSchedule> = http
+        .get(format!("{base}/api/schedules"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(listed.len(), 1);
+    assert_eq!(listed[0].id, "hourly-audit");
+
+    // POST /api/replay (1 passing case + 1 regression case)
+    let cases = vec![
+        GoldenCase {
+            id: "read-ok".to_string(),
+            description: "Workspace read is allowed".to_string(),
+            bot_config: bot_config.clone(),
+            proposal: ToolProposal {
+                tool_name: "file_read".to_string(),
+                argv: None,
+                resolved_paths: vec![target.clone()],
+                raw_args: json!({"path": target}),
+                is_repaired: false,
+            },
+            sandbox_enforced: true,
+            expected_decision: "allow".to_string(),
+            pinned_model_digest: "sha256:test-digest".to_string(),
+        },
+        GoldenCase {
+            id: "rm-regression".to_string(),
+            description: "Destructive rm -rf should not be allow".to_string(),
+            bot_config,
+            proposal: ToolProposal {
+                tool_name: "shell".to_string(),
+                argv: Some(vec!["rm".to_string(), "-rf".to_string(), "app.rs".to_string()]),
+                resolved_paths: Vec::new(),
+                raw_args: json!({"command": "rm -rf app.rs"}),
+                is_repaired: false,
+            },
+            sandbox_enforced: true,
+            expected_decision: "allow".to_string(),
+            pinned_model_digest: "sha256:test-digest".to_string(),
+        },
+    ];
+
+    let replay: ReplayReport = http
+        .post(format!("{base}/api/replay"))
+        .json(&json!({
+            "cases": cases,
+            "bot_folder_root": bot_dir
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(replay.total, 2);
+    assert_eq!(replay.passed, 1);
+    assert_eq!(replay.failed, 1);
+    assert_eq!(replay.regressions.len(), 1);
+    assert_eq!(replay.regressions[0].case_id, "rm-regression");
+    assert_eq!(replay.regressions[0].expected_decision, "allow");
+    assert_eq!(replay.regressions[0].actual_decision, "ask");
+    assert_eq!(replay.model_digest, "sha256:test-digest");
+
+    server_handle.abort();
+}

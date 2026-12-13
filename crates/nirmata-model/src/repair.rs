@@ -1,0 +1,415 @@
+//! Safe JSON repair for local-model tool calls and registered-tool validation.
+
+use serde_json::Value;
+
+use crate::error::ModelError;
+
+/// Parses raw tool-call arguments as JSON, applying safe deterministic repairs for common
+/// local-model formatting errors without ever fabricating missing arguments.
+///
+/// Returns `(parsed_value, was_repaired)`:
+/// - `was_repaired == false` when `raw` (trimmed) is already valid JSON.
+/// - `was_repaired == true` when one or more safe structural repairs were required:
+///   1. Stripping markdown code fences (```` ```json ... ``` ````).
+///   2. Extracting a JSON object/array from leading or trailing prose.
+///   3. Converting single-quoted JSON keys/strings to double-quoted strings.
+///   4. Removing trailing commas before `}` or `]`.
+///   5. Closing unclosed trailing `{` / `[` delimiters.
+///
+/// If the input remains unparseable after repair, returns [`ModelError::MalformedToolCall`].
+pub fn repair_tool_call_json(raw: &str) -> Result<(Value, bool), ModelError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ModelError::MalformedToolCall(
+            "tool call arguments are empty".to_string(),
+        ));
+    }
+
+    // Fast path: already valid JSON.
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        return Ok((val, false));
+    }
+
+    // Repair pipeline (order matters: strip fences -> extract container -> fix quotes ->
+    // strip trailing commas -> close unclosed braces/brackets).
+    let mut candidate = strip_markdown_fence(trimmed);
+    if let Ok(val) = serde_json::from_str::<Value>(&candidate) {
+        return Ok((val, true));
+    }
+
+    if let Some(extracted) = extract_json_container(&candidate) {
+        candidate = extracted;
+        if let Ok(val) = serde_json::from_str::<Value>(&candidate) {
+            return Ok((val, true));
+        }
+    }
+
+    candidate = repair_single_quotes(&candidate);
+    if let Ok(val) = serde_json::from_str::<Value>(&candidate) {
+        return Ok((val, true));
+    }
+
+    candidate = strip_trailing_commas(&candidate);
+    if let Ok(val) = serde_json::from_str::<Value>(&candidate) {
+        return Ok((val, true));
+    }
+
+    if let Some(closed) = close_unclosed_delimiters(&candidate) {
+        // Re-strip trailing commas in case the truncation left one right before EOF.
+        let cleaned = strip_trailing_commas(&closed);
+        if let Ok(val) = serde_json::from_str::<Value>(&cleaned) {
+            return Ok((val, true));
+        }
+    }
+
+    Err(ModelError::MalformedToolCall(format!(
+        "unable to parse or safely repair tool call JSON: {trimmed}"
+    )))
+}
+
+/// Validates that a model-proposed tool name exists in the bot's registered tools list.
+///
+/// Rejects empty names and invented/unregistered tools (fail-closed).
+pub fn validate_tool_exists(name: &str, registered_tools: &[String]) -> Result<(), ModelError> {
+    if name.trim().is_empty() || !registered_tools.iter().any(|t| t == name) {
+        return Err(ModelError::UnknownTool {
+            tool: name.to_string(),
+            registered: registered_tools.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+/// Strips a markdown fenced code block (e.g. ```` ```json ... ``` ````), including any
+/// surrounding prose outside the fence if a fence is present.
+fn strip_markdown_fence(input: &str) -> String {
+    let Some(fence_start) = input.find("```") else {
+        return input.to_string();
+    };
+
+    let after_open = &input[fence_start + 3..];
+    // Skip optional language tag up to the first newline.
+    let body_start = match after_open.find('\n') {
+        Some(nl) => &after_open[nl + 1..],
+        None => after_open,
+    };
+
+    let body = match body_start.rfind("```") {
+        Some(end_idx) => &body_start[..end_idx],
+        None => body_start,
+    };
+
+    body.trim().to_string()
+}
+
+/// Extracts the first JSON object (`{...}`) or array (`[...]`) from text that may contain
+/// leading or trailing prose.
+///
+/// Respects both double- and single-quoted string literals so braces inside strings do not
+/// prematurely terminate extraction. If the container is unclosed, returns the slice from
+/// the opening delimiter to the end of `input` so later stages can attempt delimiter closure.
+fn extract_json_container(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let start = bytes.iter().position(|&b| b == b'{' || b == b'[')?;
+    let slice = &input[start..];
+
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_string: Option<char> = None;
+    let mut escaped = false;
+
+    for (idx, ch) in slice.char_indices() {
+        if let Some(quote) = in_string {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == quote {
+                in_string = None;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' | '\'' => {
+                in_string = Some(ch);
+            }
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                    if stack.is_empty() {
+                        return Some(slice[..idx + ch.len_utf8()].to_string());
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Unclosed container: return from opening delimiter to end so delimiter closure can run.
+    Some(slice.trim().to_string())
+}
+
+/// Converts single-quoted JSON keys and string literals (`'...'`) into standard
+/// double-quoted JSON strings while leaving existing double-quoted strings untouched.
+fn repair_single_quotes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    let mut chars = input.chars().peekable();
+    let mut in_double = false;
+    let mut escaped = false;
+
+    while let Some(ch) = chars.next() {
+        if in_double {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_double = true;
+                out.push('"');
+            }
+            '\'' => {
+                out.push('"');
+                let mut inner_escaped = false;
+                for inner in chars.by_ref() {
+                    if inner_escaped {
+                        if inner == '\'' {
+                            // Unescape \' inside double-quoted JSON string.
+                            out.push('\'');
+                        } else {
+                            out.push('\\');
+                            out.push(inner);
+                        }
+                        inner_escaped = false;
+                    } else if inner == '\\' {
+                        inner_escaped = true;
+                    } else if inner == '\'' {
+                        break;
+                    } else if inner == '"' {
+                        out.push('\\');
+                        out.push('"');
+                    } else {
+                        out.push(inner);
+                    }
+                }
+                out.push('"');
+            }
+            _ => out.push(ch),
+        }
+    }
+
+    out
+}
+
+/// Removes trailing commas immediately preceding `}` or `]` outside of string literals.
+fn strip_trailing_commas(input: &str) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut out = String::with_capacity(input.len());
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+
+    while i < chars.len() {
+        let ch = chars[i];
+        if in_double {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        if ch == '"' {
+            in_double = true;
+            out.push(ch);
+            i += 1;
+            continue;
+        }
+
+        if ch == ',' {
+            // Look ahead past whitespace for a closing '}' or ']'.
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && (chars[j] == '}' || chars[j] == ']') {
+                // Skip this trailing comma.
+                i += 1;
+                continue;
+            }
+        }
+
+        out.push(ch);
+        i += 1;
+    }
+
+    out
+}
+
+/// Appends missing closing `}` / `]` delimiters if the JSON stopped with unclosed
+/// containers (and is NOT inside an unclosed string literal).
+fn close_unclosed_delimiters(input: &str) -> Option<String> {
+    let mut stack: Vec<char> = Vec::new();
+    let mut in_double = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+            continue;
+        }
+
+        match ch {
+            '"' => in_double = true,
+            '{' => stack.push('}'),
+            '[' => stack.push(']'),
+            '}' | ']' => {
+                if stack.last() == Some(&ch) {
+                    stack.pop();
+                } else {
+                    return None;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // Refuse to fabricate closing quotes for truncated string values.
+    if in_double || stack.is_empty() {
+        return None;
+    }
+
+    let mut out = input.to_string();
+    while let Some(closer) = stack.pop() {
+        out.push(closer);
+    }
+    Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn valid_json_passes_without_repair() {
+        let (val, repaired) = repair_tool_call_json(r#"{"path": "Cargo.toml", "limit": 50}"#)
+            .expect("valid JSON should parse");
+        assert!(!repaired);
+        assert_eq!(val, json!({"path": "Cargo.toml", "limit": 50}));
+    }
+
+    #[test]
+    fn repairs_markdown_code_fences() {
+        let raw = "```json\n{\"path\": \"src/lib.rs\"}\n```";
+        let (val, repaired) = repair_tool_call_json(raw).expect("fenced JSON should repair");
+        assert!(repaired);
+        assert_eq!(val, json!({"path": "src/lib.rs"}));
+    }
+
+    #[test]
+    fn repairs_trailing_commas_in_objects_and_arrays() {
+        let raw = r#"{"files": ["a.rs", "b.rs",], "note": "keep,}", }"#;
+        let (val, repaired) = repair_tool_call_json(raw).expect("trailing commas should repair");
+        assert!(repaired);
+        assert_eq!(val, json!({"files": ["a.rs", "b.rs"], "note": "keep,}"}));
+    }
+
+    #[test]
+    fn repairs_single_quoted_keys_and_strings() {
+        let raw = "{'path': 'src/main.rs', 'message': 'it\\'s \"ok\"'}";
+        let (val, repaired) = repair_tool_call_json(raw).expect("single quotes should repair");
+        assert!(repaired);
+        assert_eq!(
+            val,
+            json!({"path": "src/main.rs", "message": "it's \"ok\""})
+        );
+    }
+
+    #[test]
+    fn preserves_apostrophes_inside_double_quoted_strings() {
+        let raw = "Sure: {\"note\": \"don't touch\",}";
+        let (val, repaired) = repair_tool_call_json(raw).expect("should repair");
+        assert!(repaired);
+        assert_eq!(val, json!({"note": "don't touch"}));
+    }
+
+    #[test]
+    fn repairs_unclosed_trailing_braces_and_brackets() {
+        let raw = r#"{"cmd": "cargo", "args": ["test", "--quiet""#;
+        let (val, repaired) = repair_tool_call_json(raw).expect("unclosed delimiters should repair");
+        assert!(repaired);
+        assert_eq!(val, json!({"cmd": "cargo", "args": ["test", "--quiet"]}));
+    }
+
+    #[test]
+    fn repairs_leading_and_trailing_prose() {
+        let raw = "I will read the file now: {\"path\": \"README.md\"} Hope that helps!";
+        let (val, repaired) = repair_tool_call_json(raw).expect("prose around JSON should repair");
+        assert!(repaired);
+        assert_eq!(val, json!({"path": "README.md"}));
+    }
+
+    #[test]
+    fn repairs_combined_local_model_defects() {
+        let raw = "Calling tool:\n```json\n{'path': 'src/lib.rs', 'lines': [1, 2,],\n```";
+        let (val, repaired) = repair_tool_call_json(raw).expect("combined defects should repair");
+        assert!(repaired);
+        assert_eq!(val, json!({"path": "src/lib.rs", "lines": [1, 2]}));
+    }
+
+    #[test]
+    fn rejects_unparseable_and_never_fabricates_arguments() {
+        for bad in [
+            "",
+            "   ",
+            "I don't know which tool to call",
+            r#"{"path": "#,
+            r#"{"path": "unterminated string"#,
+        ] {
+            let err = repair_tool_call_json(bad).unwrap_err();
+            assert!(
+                matches!(err, ModelError::MalformedToolCall(_)),
+                "expected MalformedToolCall for {bad:?}, got {err:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn validates_registered_tools_and_rejects_invented_tools() {
+        let registered = vec!["read_file".to_string(), "write_file".to_string()];
+        assert!(validate_tool_exists("read_file", &registered).is_ok());
+
+        let err = validate_tool_exists("delete_everything", &registered).unwrap_err();
+        assert!(matches!(
+            err,
+            ModelError::UnknownTool { ref tool, .. } if tool == "delete_everything"
+        ));
+
+        let empty_err = validate_tool_exists("", &registered).unwrap_err();
+        assert!(matches!(empty_err, ModelError::UnknownTool { .. }));
+    }
+}
