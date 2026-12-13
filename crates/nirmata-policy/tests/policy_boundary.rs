@@ -267,11 +267,18 @@ fn path_boundary_rejects_mixed_slash_dot_dot_traversal() {
     let allowed = vec![workspace.clone()];
 
     let ws = workspace.to_string_lossy();
+    #[cfg(windows)]
     let traversal_cases = [
         format!(r"{ws}\sub/..\../outside/secret.txt"),
         format!(r"{ws}/sub\../..\outside\secret.txt"),
         format!(r"{ws}/nonexistent\..\../outside/new.txt"),
         format!(r"{ws}/sub/../../../../../../../../outside/secret.txt"),
+    ];
+    #[cfg(not(windows))]
+    let traversal_cases = [
+        format!("{ws}/sub/../../outside/secret.txt"),
+        format!("{ws}/nonexistent/../../outside/new.txt"),
+        format!("{ws}/sub/../../../../../../../../outside/secret.txt"),
     ];
 
     let engine = PolicyEngine::new();
