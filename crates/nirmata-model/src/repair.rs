@@ -180,10 +180,8 @@ fn extract_json_container(input: &str) -> Option<String> {
             }
             '{' => stack.push('}'),
             '[' => stack.push(']'),
-            '}' | ']' => {
-                if stack.pop_if(|c| *c == ch).is_some() && stack.is_empty() {
-                    return Some(slice[..idx + ch.len_utf8()].to_string());
-                }
+            '}' | ']' if stack.pop_if(|c| *c == ch).is_some() && stack.is_empty() => {
+                return Some(slice[..idx + ch.len_utf8()].to_string());
             }
             _ => {}
         }
