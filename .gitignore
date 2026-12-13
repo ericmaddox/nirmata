@@ -9,6 +9,7 @@ apps/nirmata-ui/src-tauri/gen/
 **/.vite/
 
 # Runtime bot state, tapes, and temporary files
+bots/dorothy/
 bots/*/memory/
 *.tape.jsonl
 tape.jsonl

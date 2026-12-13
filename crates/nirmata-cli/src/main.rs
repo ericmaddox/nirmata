@@ -839,7 +839,7 @@ mod tests {
     }
 
     #[test]
-    fn starter_bots_forge_and_dorothy_load_cleanly() {
+    fn starter_bots_forge_and_coordinator_load_cleanly() {
         let workspace_root = Path::new(env!("CARGO_MANIFEST_DIR"))
             .parent()
             .and_then(Path::parent)
@@ -871,19 +871,19 @@ mod tests {
             .any(|s| s.name == "rust-engineering" && s.enabled));
         assert!(bots_dir.join("forge").join("workspace").join("README.md").is_file());
 
-        let dorothy = BotFolder::load(bots_dir.join("dorothy"))
-            .expect("starter bot bots/dorothy must load cleanly");
-        assert_eq!(dorothy.config.bot.id, "dorothy");
-        assert_eq!(dorothy.config.bot.role, BotRole::Lead);
+        let coordinator = BotFolder::load(bots_dir.join("coordinator"))
+            .expect("starter bot bots/coordinator must load cleanly");
+        assert_eq!(coordinator.config.bot.id, "coordinator");
+        assert_eq!(coordinator.config.bot.role, BotRole::Lead);
         assert_eq!(
-            dorothy.config.permissions.profile,
+            coordinator.config.permissions.profile,
             PermissionProfile::LeadCoordinator
         );
         assert_eq!(
-            dorothy.config.tools.enabled,
+            coordinator.config.tools.enabled,
             vec!["file_read", "search_files", "handoff", "tool_search"]
         );
-        assert!(dorothy
+        assert!(coordinator
             .skills
             .iter()
             .any(|s| s.name == "coordination" && s.enabled));

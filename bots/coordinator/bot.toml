@@ -1,6 +1,6 @@
 [bot]
-id = "dorothy"
-name = "Dorothy"
+id = "coordinator"
+name = "Coordinator"
 role = "lead"
 description = "Lead coordinator bot that plans work, reviews evidence, and delegates scoped tasks to worker bots."
 

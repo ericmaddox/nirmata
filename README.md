@@ -61,7 +61,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 | `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, kill switches, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay. |
 | `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 23-fixture Phase-0 evaluation harness. |
 | `apps/nirmata-ui` | Tauri v2 + React + TypeScript 3-column desktop client (flat roster + lead badge, streaming chat with inline tool/approval cards, live workbench, global kill switch). |
-| `bots/` | Starter bot folders: `bots/forge` (workspace writer worker) and `bots/dorothy` (non-destructive lead coordinator). |
+| `bots/` | Starter bot folders: `bots/forge` (workspace writer worker) and `bots/coordinator` (non-destructive lead coordinator). |
 
 ## Prerequisites
 
