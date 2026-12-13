@@ -281,6 +281,7 @@ fn load_bots_from_dir(bots_dir: &Path, state: &DaemonState) -> Result<Vec<Loaded
     let mut loaded = Vec::new();
     for bot_dir in subdirs {
         let workspace_dir = bot_dir.join("workspace");
+        let _ = fs::create_dir_all(&workspace_dir);
         let workspace_root = if workspace_dir.is_dir() {
             fs::canonicalize(&workspace_dir).unwrap_or(workspace_dir)
         } else {

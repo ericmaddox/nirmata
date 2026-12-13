@@ -100,7 +100,7 @@ pub fn build_system_prompt(bot: &BotRuntime) -> String {
     }
 
     sections.push(
-        "# Workspace Rules\n\nUse relative paths (for example `README.md`, `test.txt`, or `.`) for files inside your workspace."
+        "# Workspace Rules\n\nUse relative paths (for example `README.md`, `test.txt`, or `.`) for files inside your workspace. Only call tools when the user's request actually requires reading, editing, searching, or running something; answer greetings and general conversation directly in plain text without calling tools."
             .to_string(),
     );
 
