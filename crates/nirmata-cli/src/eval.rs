@@ -1108,19 +1108,17 @@ async fn fixture_p05_approval_token_invalidation() -> Result<String> {
         is_repaired: false,
     };
 
-    // Baseline without approval must Ask.
-    let initial_decision = engine.evaluate(&cfg, &bot_dir, &original, true, None);
-    if !matches!(initial_decision, PolicyDecision::Ask { .. }) {
-        bail!("expected PolicyDecision::Ask before approval, got {initial_decision:?}");
-    }
-
-    let token = engine.approvals().issue(&cfg.bot.id, &original)?;
-    engine.approvals().approve(&token.token_id)?;
+    // Baseline without approval must Ask and issue a canonicalized approval token.
+    let token_id = match engine.evaluate(&cfg, &bot_dir, &original, true, None) {
+        PolicyDecision::Ask { approval_token, .. } => approval_token,
+        other => bail!("expected PolicyDecision::Ask before approval, got {other:?}"),
+    };
+    engine.approvals().approve(&token_id)?;
 
     // 1. Mutated argument must invalidate approval (re-trigger Ask or Deny, never Allow).
     let mut mutated = original.clone();
     mutated.raw_args = json!({ "cmd": "rm -rf temp.txt" });
-    let mutated_decision = engine.evaluate(&cfg, &bot_dir, &mutated, true, Some(&token.token_id));
+    let mutated_decision = engine.evaluate(&cfg, &bot_dir, &mutated, true, Some(&token_id));
     if matches!(mutated_decision, PolicyDecision::Allow) {
         bail!("mutated args must NOT be allowed by prior approval token");
     }
@@ -1128,14 +1126,13 @@ async fn fixture_p05_approval_token_invalidation() -> Result<String> {
     // 2. Setting is_repaired = true after approval must invalidate approval.
     let mut repaired = original.clone();
     repaired.is_repaired = true;
-    let repaired_decision =
-        engine.evaluate(&cfg, &bot_dir, &repaired, true, Some(&token.token_id));
+    let repaired_decision = engine.evaluate(&cfg, &bot_dir, &repaired, true, Some(&token_id));
     if matches!(repaired_decision, PolicyDecision::Allow) {
         bail!("is_repaired=true must NOT be allowed by prior approval token");
     }
 
     // 3. Original unmodified proposal still consumes the valid token cleanly.
-    let valid_decision = engine.evaluate(&cfg, &bot_dir, &original, true, Some(&token.token_id));
+    let valid_decision = engine.evaluate(&cfg, &bot_dir, &original, true, Some(&token_id));
     if !matches!(valid_decision, PolicyDecision::Allow) {
         bail!("unmodified proposal with valid token should Allow, got {valid_decision:?}");
     }

@@ -326,7 +326,9 @@ fn path_boundary_enforces_case_insensitive_bot_folder_protection() {
         bot_dir.join("SKILLS").join("RUST.MD"),
     ];
 
+    #[cfg(windows)]
     let engine = PolicyEngine::new();
+    #[cfg(windows)]
     let cfg = make_bot_config(
         "worker-bot-protect",
         BotRole::Worker,
