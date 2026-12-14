@@ -9,9 +9,37 @@ use crate::command::{classify_argv, restricted_argv_violation};
 use crate::error::PolicyError;
 use crate::path::resolve_and_check_path;
 
+/// Additional runtime evaluation context passed to [`PolicyEngine::evaluate_with_context`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PolicyContext {
+    /// Whether the OS sandbox is actively enforced for subprocess execution.
+    pub sandbox_enforced: bool,
+    /// Whether the current bot session has been tainted by untrusted external data.
+    pub session_tainted: bool,
+}
+
+impl PolicyContext {
+    /// Creates a [`PolicyContext`] with the given `sandbox_enforced` status and
+    /// `session_tainted = false`.
+    #[must_use]
+    pub fn new(sandbox_enforced: bool) -> Self {
+        Self {
+            sandbox_enforced,
+            session_tainted: false,
+        }
+    }
+
+    /// Sets whether the current session is tainted by untrusted external data.
+    #[must_use]
+    pub fn with_session_tainted(mut self, tainted: bool) -> Self {
+        self.session_tainted = tainted;
+        self
+    }
+}
+
 /// Fail-closed policy engine that evaluates proposed tool invocations against
-/// bot configuration, path containment, command risk, sandbox status, and
-/// single-use argument-bound human approvals.
+/// bot configuration, path containment, command risk, sandbox status, session taint,
+/// and single-use argument-bound human approvals.
 #[derive(Debug, Default)]
 pub struct PolicyEngine {
     approvals: ApprovalStore,
@@ -51,14 +79,39 @@ impl PolicyEngine {
         sandbox_enforced: bool,
         approval_token: Option<&str>,
     ) -> PolicyDecision {
-        self.evaluate_with_fault_injection(
+        self.evaluate_with_context(
             bot_config,
             bot_folder_root,
             proposal,
-            sandbox_enforced,
+            PolicyContext::new(sandbox_enforced),
+            approval_token,
+        )
+    }
+
+    /// Evaluates a proposed tool invocation with an explicit [`PolicyContext`] (including
+    /// session taint state) and returns a fail-closed [`PolicyDecision`].
+    #[must_use]
+    pub fn evaluate_with_context(
+        &self,
+        bot_config: &BotConfig,
+        bot_folder_root: &Path,
+        proposal: &ToolProposal,
+        ctx: PolicyContext,
+        approval_token: Option<&str>,
+    ) -> PolicyDecision {
+        match self.evaluate_inner(
+            bot_config,
+            bot_folder_root,
+            proposal,
+            ctx,
             approval_token,
             None,
-        )
+        ) {
+            Ok(decision) => decision,
+            Err(err) => PolicyDecision::Deny {
+                reason: format!("policy evaluation error (fail-closed): {err}"),
+            },
+        }
     }
 
     /// Evaluates a proposed tool invocation with an optional injected [`PolicyError`],
@@ -77,7 +130,7 @@ impl PolicyEngine {
             bot_config,
             bot_folder_root,
             proposal,
-            sandbox_enforced,
+            PolicyContext::new(sandbox_enforced),
             approval_token,
             inject_fault,
         ) {
@@ -93,7 +146,7 @@ impl PolicyEngine {
         bot_config: &BotConfig,
         bot_folder_root: &Path,
         proposal: &ToolProposal,
-        sandbox_enforced: bool,
+        ctx: PolicyContext,
         approval_token: Option<&str>,
         inject_fault: Option<PolicyError>,
     ) -> Result<PolicyDecision, PolicyError> {
@@ -139,7 +192,7 @@ impl PolicyEngine {
                     ),
                 });
             }
-            if !sandbox_enforced {
+            if !ctx.sandbox_enforced {
                 return Ok(PolicyDecision::Deny {
                     reason: format!(
                         "OS sandbox not enforced; '{}' execution denied (fail-closed)",
@@ -264,6 +317,13 @@ impl PolicyEngine {
                         "repaired tool call '{}' requires re-approval of modified arguments",
                         proposal.tool_name
                     ))
+                } else if ctx.session_tainted
+                    && requires_taint_escalation(&tool_norm, risk, &canonical_proposal)
+                {
+                    Some(format!(
+                        "session tainted by untrusted external data: tool '{}' ({risk:?}) requires human approval",
+                        proposal.tool_name
+                    ))
                 } else {
                     None
                 }
@@ -298,6 +358,54 @@ impl PolicyEngine {
 
         Ok(PolicyDecision::Allow)
     }
+}
+
+/// Sensitive path patterns that escalate read/search operations when a session is tainted.
+const SENSITIVE_PATH_PATTERNS: &[&str] = &[
+    ".env",
+    "secret",
+    "credential",
+    "token",
+    "key",
+    "bot.toml",
+    "soul.md",
+    ".pem",
+    ".p12",
+    ".ssh",
+];
+
+/// Returns `true` when an otherwise-allowed tool call must escalate to `Ask` because the
+/// session is tainted by untrusted external data ("Lethal Trifecta" defense).
+fn requires_taint_escalation(tool_norm: &str, risk: RiskClass, proposal: &ToolProposal) -> bool {
+    if matches!(
+        risk,
+        RiskClass::External | RiskClass::Write | RiskClass::Destructive
+    ) {
+        return true;
+    }
+
+    if matches!(tool_norm, "file_read" | "read_file" | "search_files") {
+        let mut candidates: Vec<String> = proposal
+            .resolved_paths
+            .iter()
+            .map(|p| p.to_string_lossy().to_ascii_lowercase())
+            .collect();
+        if let Some(raw_path) = proposal
+            .raw_args
+            .as_object()
+            .and_then(|obj| obj.get("path"))
+            .and_then(|v| v.as_str())
+        {
+            candidates.push(raw_path.to_ascii_lowercase());
+        }
+        return candidates.iter().any(|candidate| {
+            SENSITIVE_PATH_PATTERNS
+                .iter()
+                .any(|pat| candidate.contains(pat))
+        });
+    }
+
+    false
 }
 
 /// Returns `true` if the tool is a filesystem-mutating tool that requires explicit target paths.
@@ -1555,5 +1663,144 @@ mod tests {
                 .evaluate(&cfg, &bot_dir, &type_text, true, None)
                 .is_ask()
         );
+    }
+
+    #[test]
+    fn tainted_session_escalates_external_and_write_and_sensitive_reads_but_never_relaxes_deny() {
+        let (_tmp, workspace, bot_dir) = setup_dirs();
+        fs::write(workspace.join(".env"), "API_KEY=supersecret").unwrap();
+        fs::write(workspace.join("id_rsa.pem"), "-----BEGIN KEY-----").unwrap();
+
+        let cfg = make_bot_config(
+            "taint-worker",
+            BotRole::Worker,
+            PermissionProfile::WorkspaceWriter,
+            vec!["web_search", "web_fetch", "write_file", "read_file", "search_files"],
+            vec![workspace.clone()],
+            vec!["docs.rs", "html.duckduckgo.com"],
+        );
+        let engine = PolicyEngine::new();
+        let clean_ctx = PolicyContext::new(true);
+        let tainted_ctx = PolicyContext::new(true).with_session_tainted(true);
+
+        // 1. Tier-1 web_search: Allow when clean, Ask with taint reason when tainted.
+        let search_prop = ToolProposal {
+            tool_name: "web_search".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"query": "rust tokio"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &search_prop, clean_ctx, None),
+            PolicyDecision::Allow
+        );
+        let tainted_search =
+            engine.evaluate_with_context(&cfg, &bot_dir, &search_prop, tainted_ctx, None);
+        assert!(
+            matches!(
+                tainted_search,
+                PolicyDecision::Ask { ref reason, .. }
+                    if reason.contains("session tainted by untrusted external data")
+            ),
+            "expected tainted web_search Ask, got {tainted_search:?}"
+        );
+
+        // Approving the issued token permits execution even while tainted.
+        if let PolicyDecision::Ask { approval_token, .. } = tainted_search {
+            engine.approvals().approve(&approval_token).unwrap();
+            assert_eq!(
+                engine.evaluate_with_context(
+                    &cfg,
+                    &bot_dir,
+                    &search_prop,
+                    tainted_ctx,
+                    Some(&approval_token),
+                ),
+                PolicyDecision::Allow
+            );
+        }
+
+        // 2. Tier-1 allowlisted GET web_fetch: Allow when clean, Ask when tainted.
+        let fetch_prop = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://docs.rs/serde"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &fetch_prop, clean_ctx, None),
+            PolicyDecision::Allow
+        );
+        let tainted_fetch =
+            engine.evaluate_with_context(&cfg, &bot_dir, &fetch_prop, tainted_ctx, None);
+        assert!(matches!(
+            tainted_fetch,
+            PolicyDecision::Ask { ref reason, .. }
+                if reason.contains("session tainted by untrusted external data")
+        ));
+
+        // 3. Workspace write: Allow when clean, Ask when tainted.
+        let write_prop = ToolProposal {
+            tool_name: "write_file".to_string(),
+            argv: None,
+            resolved_paths: vec![workspace.join("main.rs")],
+            raw_args: json!({"path": "main.rs", "content": "fn main() {}"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &write_prop, clean_ctx, None),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &write_prop, tainted_ctx, None),
+            PolicyDecision::Ask { ref reason, .. }
+                if reason.contains("session tainted by untrusted external data")
+        ));
+
+        // 4. Non-sensitive read stays Allow when tainted; sensitive read escalates to Ask.
+        let safe_read = ToolProposal {
+            tool_name: "read_file".to_string(),
+            argv: None,
+            resolved_paths: vec![workspace.join("main.rs")],
+            raw_args: json!({"path": "main.rs"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &safe_read, tainted_ctx, None),
+            PolicyDecision::Allow
+        );
+
+        for sensitive_file in [".env", "id_rsa.pem"] {
+            let sensitive_read = ToolProposal {
+                tool_name: "read_file".to_string(),
+                argv: None,
+                resolved_paths: vec![workspace.join(sensitive_file)],
+                raw_args: json!({"path": sensitive_file}),
+                is_repaired: false,
+            };
+            assert_eq!(
+                engine.evaluate_with_context(&cfg, &bot_dir, &sensitive_read, clean_ctx, None),
+                PolicyDecision::Allow
+            );
+            assert!(matches!(
+                engine.evaluate_with_context(&cfg, &bot_dir, &sensitive_read, tainted_ctx, None),
+                PolicyDecision::Ask { ref reason, .. }
+                    if reason.contains("session tainted by untrusted external data")
+            ));
+        }
+
+        // 5. Deny MUST remain Deny under taint (taint never relaxes a denial).
+        let disallowed_fetch = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://evil.example/steal"}),
+            is_repaired: false,
+        };
+        assert!(engine
+            .evaluate_with_context(&cfg, &bot_dir, &disallowed_fetch, tainted_ctx, None)
+            .is_deny());
     }
 }

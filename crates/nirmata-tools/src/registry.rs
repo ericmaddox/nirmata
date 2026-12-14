@@ -8,7 +8,7 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use nirmata_core::{BotConfig, ChangedFile, PolicyDecision, RiskClass};
 use nirmata_egress::EgressClient;
-use nirmata_policy::{PolicyEngine, ToolProposal};
+use nirmata_policy::{PolicyContext, PolicyEngine, ToolProposal};
 use nirmata_sandbox::{NetworkMode, SandboxBackend, SandboxCapability};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -57,6 +57,8 @@ pub struct ToolContext {
     pub egress_proxy_port: Option<u16>,
     /// Verified disposable VM isolation status (defaults to `HostBareMetal`, fail-closed).
     pub vm_isolation: VmIsolationStatus,
+    /// Whether the current bot session has been tainted by untrusted external data.
+    pub session_tainted: bool,
     /// Kill-switch receiver that terminates active sandboxed processes when `true`.
     pub kill_rx: watch::Receiver<bool>,
 }
@@ -72,6 +74,7 @@ impl std::fmt::Debug for ToolContext {
             .field("egress_configured", &self.egress.is_some())
             .field("egress_proxy_port", &self.egress_proxy_port)
             .field("vm_isolation", &self.vm_isolation)
+            .field("session_tainted", &self.session_tainted)
             .finish()
     }
 }
@@ -96,6 +99,7 @@ impl ToolContext {
             egress: None,
             egress_proxy_port: None,
             vm_isolation: VmIsolationStatus::HostBareMetal,
+            session_tainted: false,
             kill_rx,
         }
     }
@@ -118,6 +122,13 @@ impl ToolContext {
     #[must_use]
     pub fn with_vm_isolation(mut self, vm_isolation: VmIsolationStatus) -> Self {
         self.vm_isolation = vm_isolation;
+        self
+    }
+
+    /// Configures whether the current session is tainted by untrusted external data.
+    #[must_use]
+    pub fn with_session_tainted(mut self, tainted: bool) -> Self {
+        self.session_tainted = tainted;
         self
     }
 
@@ -485,12 +496,14 @@ impl ToolRegistry {
 
         let sandbox_enforced = ctx.sandbox_enforced();
         let (policy_cfg, policy_proposal) = normalize_for_policy(&ctx.bot_config, &prepared);
+        let policy_ctx =
+            PolicyContext::new(sandbox_enforced).with_session_tainted(ctx.session_tainted);
 
-        let decision = ctx.policy_engine.evaluate(
+        let decision = ctx.policy_engine.evaluate_with_context(
             &policy_cfg,
             &ctx.bot_folder_root,
             &policy_proposal,
-            sandbox_enforced,
+            policy_ctx,
             approval_token,
         );
 

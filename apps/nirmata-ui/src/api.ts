@@ -5,6 +5,7 @@ import type {
   BotSessionResponse,
   BotSummary,
   BotTapeResponse,
+  ClearTaintResponse,
   ConnectionState,
   CreateBotRequest,
   CreateScheduleRequest,
@@ -104,6 +105,16 @@ export class DaemonApiClient {
     return requestJson<BotSessionResponse>(
       this.baseUrl,
       `/api/bots/${encodeURIComponent(botId)}/session`,
+    );
+  }
+
+  clearBotTaint(botId: string): Promise<ClearTaintResponse> {
+    return requestJson<ClearTaintResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/taint/clear`,
+      {
+        method: "POST",
+      },
     );
   }
 

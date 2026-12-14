@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nirmata_core::{HandoffRequest, HandoffStatus, TapeEventType, TapeLog};
+use nirmata_core::{HandoffRequest, HandoffStatus, TaintState, TapeEventType, TapeLog};
 use nirmata_daemon::{
     serve, BotKillResponse, BotResetResponse, BotSchedule, BotSessionResponse, BotStatus,
-    BotSummary, BotTapeResponse, DaemonEvent, DaemonState, DeleteScheduleResponse,
-    GlobalKillResponse, GlobalResetResponse, GoldenCase, HealthResponse, MorningReport,
-    ReplayReport, ToggleSkillResponse, TurnResult,
+    BotSummary, BotTapeResponse, ClearTaintResponse, DaemonEvent, DaemonState,
+    DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse, GoldenCase, HealthResponse,
+    MorningReport, ReplayReport, ToggleSkillResponse, TurnResult,
 };
 use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
 use nirmata_policy::{PolicyEngine, ToolProposal};
@@ -1767,5 +1767,242 @@ async fn browser_tool_screenshot_streams_to_workbench_session_and_events() {
         );
     }
 
+    server_handle.abort();
+}
+
+/// Phase 1 (v0.3.0) Session Taint Tracking ("Lethal Trifecta" Defense):
+/// 1. Executing a Tier-1 allowlisted `GET web_fetch` marks `taint_state` as `Tainted` and logs `SessionTainted`.
+/// 2. A subsequent Tier-1 allowlisted `GET web_fetch` pauses with `WaitingApproval` mentioning taint.
+/// 3. Calling `POST /api/bots/{id}/taint/clear` resets `taint_state` to `Clean` and logs `SessionTaintCleared`.
+#[tokio::test]
+async fn session_taint_marks_escalates_and_clears_via_api() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    // Spin up a local offline HTTP server representing an allowlisted external endpoint.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mock_port = listener.local_addr().unwrap().port();
+    let mock_http_handle = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let body = "<html><body><h1>Docs Page</h1><p>Untrusted external content.</p></body></html>";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let tmp = TempDir::new().unwrap();
+    let bots_dir = tmp.path().join("bots");
+    fs::create_dir_all(&bots_dir).unwrap();
+
+    let url1 = format!("http://127.0.0.1:{mock_port}/page-1");
+    let url2 = format!("http://127.0.0.1:{mock_port}/page-2");
+    let url3 = format!("http://127.0.0.1:{mock_port}/page-3");
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // Turn 1: Clean Tier-1 GET web_fetch -> auto-allowed, taints session -> final answer.
+        ScriptedResponse::tool_call(
+            "tc-fetch-1",
+            "web_fetch",
+            serde_json::to_string(&json!({ "url": url1 })).unwrap(),
+        ),
+        ScriptedResponse::text("Fetched page 1."),
+        // Turn 2: Second Tier-1 GET web_fetch while tainted -> must pause with WaitingApproval!
+        ScriptedResponse::tool_call(
+            "tc-fetch-2",
+            "web_fetch",
+            serde_json::to_string(&json!({ "url": url2 })).unwrap(),
+        ),
+        // After denying approval, bot completes turn 2.
+        ScriptedResponse::text("Understood, fetch 2 was denied."),
+        // Turn 3: After clearing taint, Tier-1 GET web_fetch auto-allows again.
+        ScriptedResponse::tool_call(
+            "tc-fetch-3",
+            "web_fetch",
+            serde_json::to_string(&json!({ "url": url3 })).unwrap(),
+        ),
+        ScriptedResponse::text("Fetched page 3 after taint cleared."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.set_bots_dir(bots_dir);
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Create bot with allowlisted 127.0.0.1:<mock_port> and web_fetch enabled.
+    let create_resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "taint-bot",
+            "name": "Taint Test Bot",
+            "role": "worker",
+            "description": "Session taint tracking test bot",
+            "model": "qwen2.5-coder:14b",
+            "profile": "workspace_writer",
+            "tools_enabled": ["file_read", "web_fetch"],
+            "allow_public_web": false,
+            "network_allowlist": [format!("127.0.0.1:{mock_port}")],
+            "soul_markdown": "# Taint Bot\nFetch docs carefully."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+    let created: BotSummary = create_resp.json().await.unwrap();
+    assert_eq!(created.taint_state, TaintState::Clean);
+
+    // 1. Turn 1: Clean Tier-1 GET web_fetch executes automatically and taints the session.
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/taint-bot/chat"))
+        .json(&json!({ "message": "Fetch page 1" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(turn1, TurnResult::Completed { .. }),
+        "expected Turn 1 Completed, got {turn1:?}"
+    );
+
+    // Verify GET /api/bots/taint-bot/session reports taint_state = Tainted.
+    let session_after_t1: BotSessionResponse = http
+        .get(format!("{base}/api/bots/taint-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(session_after_t1.taint_state.is_tainted());
+    assert_eq!(session_after_t1.taint_state.sources().len(), 1);
+    assert_eq!(session_after_t1.taint_state.sources()[0].tool, "web_fetch");
+    assert_eq!(session_after_t1.taint_state.sources()[0].summary, url1);
+
+    // Verify SessionTainted was logged to the hash-chained audit tape.
+    let tape1: BotTapeResponse = http
+        .get(format!("{base}/api/bots/taint-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape1.chain_valid);
+    assert!(tape1
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::SessionTainted));
+
+    // 2. Turn 2: Subsequent Tier-1 external call pauses with WaitingApproval mentioning taint.
+    let turn2: TurnResult = http
+        .post(format!("{base}/api/bots/taint-bot/chat"))
+        .json(&json!({ "message": "Fetch page 2" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_id = match turn2 {
+        TurnResult::WaitingApproval {
+            token_id,
+            tool_name,
+            reason,
+        } => {
+            assert_eq!(tool_name, "web_fetch");
+            assert!(
+                reason.contains("session tainted by untrusted external data"),
+                "expected taint reason, got: {reason}"
+            );
+            token_id
+        }
+        other => panic!("expected WaitingApproval on tainted session, got {other:?}"),
+    };
+
+    // Deny the pending approval to return the bot to idle.
+    let denied_turn: TurnResult = http
+        .post(format!("{base}/api/approvals/{token_id}/deny"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(denied_turn, TurnResult::Completed { .. }));
+
+    // 3. Call POST /api/bots/taint-bot/taint/clear -> resets taint_state to Clean & logs SessionTaintCleared.
+    let clear_resp: ClearTaintResponse = http
+        .post(format!("{base}/api/bots/taint-bot/taint/clear"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(clear_resp.ok);
+    assert_eq!(clear_resp.taint_state, TaintState::Clean);
+
+    // Verify GET /api/bots/taint-bot/session now reports Clean.
+    let session_after_clear: BotSessionResponse = http
+        .get(format!("{base}/api/bots/taint-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_after_clear.taint_state, TaintState::Clean);
+
+    // Verify SessionTaintCleared was logged to the tape and hash chain remains valid.
+    let tape2: BotTapeResponse = http
+        .get(format!("{base}/api/bots/taint-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape2.chain_valid);
+    assert!(TapeLog::verify_events(&tape2.events).is_ok());
+    assert!(tape2
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::SessionTaintCleared));
+
+    // Turn 3: Now that taint is cleared, Tier-1 GET web_fetch auto-allows again.
+    let turn3: TurnResult = http
+        .post(format!("{base}/api/bots/taint-bot/chat"))
+        .json(&json!({ "message": "Fetch page 3" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(turn3, TurnResult::Completed { .. }),
+        "expected Turn 3 Completed after taint clear, got {turn3:?}"
+    );
+
+    mock_http_handle.abort();
     server_handle.abort();
 }

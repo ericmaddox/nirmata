@@ -13,7 +13,7 @@ use nirmata_model::{
     ChatMessage, ChatRequest, LoopAction, LoopBreaker, ToolCall, ToolDefinition,
     CONTENT_REPAIRED_CALL_PREFIX,
 };
-use nirmata_policy::{classify_argv, ToolProposal};
+use nirmata_policy::{classify_argv, PolicyContext, ToolProposal};
 use nirmata_tools::{ToolContext, ToolExecutionOutcome, ToolOutput, ToolRegistry};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -879,11 +879,13 @@ async fn process_tool_calls(
                 ctx.sandbox.capability(),
                 nirmata_sandbox::SandboxCapability::Enforced { .. }
             );
-            let decision = state.policy_engine.evaluate(
+            let policy_ctx =
+                PolicyContext::new(sandbox_enforced).with_session_tainted(ctx.session_tainted);
+            let decision = state.policy_engine.evaluate_with_context(
                 &ctx.bot_config,
                 &ctx.bot_folder_root,
                 &prepared_proposal,
-                sandbox_enforced,
+                policy_ctx,
                 None,
             );
             let (approval_token, reason) = match decision {
@@ -1372,6 +1374,7 @@ fn record_executed_output(
     let tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &output.output);
     let mut premise_msg: Option<ChatMessage> = None;
     let mut halt_result: Option<TurnResult> = None;
+    let mut taint_snapshot: Option<nirmata_core::TaintState> = None;
 
     let workbench_snapshot = {
         let mut bot = bot_arc
@@ -1391,6 +1394,24 @@ fn record_executed_output(
             }),
             secret_refs,
         )?;
+
+        // 1b. Session Taint Tracking ("Lethal Trifecta" defense):
+        // Any RiskClass::External tool execution marks the session as tainted and records
+        // a SessionTainted event on the hash-chained audit tape.
+        if output.risk_class == RiskClass::External {
+            let summary = summarize_external_taint_source(tool_name, args);
+            bot.taint_state.mark_tainted(tool_name, summary.clone());
+            bot.log_tape(
+                TapeEventType::SessionTainted,
+                json!({
+                    "tool_name": tool_name,
+                    "summary": summary,
+                    "tape_seq": tape_seq,
+                }),
+                secret_refs,
+            )?;
+            taint_snapshot = Some(bot.taint_state.clone());
+        }
 
         // 2. Record tool output in PrivateMemoryStore as TrustLevel::Untrusted.
         if !output.output.trim().is_empty() {
@@ -1485,6 +1506,12 @@ fn record_executed_output(
         bot_id: bot_id.to_string(),
         message: tool_msg,
     });
+    if let Some(taint_state) = taint_snapshot {
+        state.emit(DaemonEvent::TaintStateChanged {
+            bot_id: bot_id.to_string(),
+            taint_state,
+        });
+    }
     if let Some(inj) = premise_msg {
         state.emit(DaemonEvent::ChatMessageAdded {
             bot_id: bot_id.to_string(),
@@ -1499,6 +1526,37 @@ fn record_executed_output(
     }
 
     Ok(halt_result)
+}
+
+/// Extracts a concise, safely truncated (`<= 160` chars) taint summary from an external
+/// tool invocation's arguments (`url`, `query`, `action`, `host`, or fallback `tool_name`).
+fn summarize_external_taint_source(tool_name: &str, args: &serde_json::Value) -> String {
+    const MAX_TAINT_SUMMARY_CHARS: usize = 160;
+    let raw = args
+        .as_object()
+        .and_then(|obj| {
+            obj.get("url")
+                .or_else(|| obj.get("query"))
+                .or_else(|| obj.get("action"))
+                .or_else(|| obj.get("host"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or(tool_name);
+
+    let mut chars = raw.chars();
+    let truncated: String = chars.by_ref().take(MAX_TAINT_SUMMARY_CHARS).collect();
+    if chars.next().is_some() {
+        let mut out: String = truncated
+            .chars()
+            .take(MAX_TAINT_SUMMARY_CHARS.saturating_sub(3))
+            .collect();
+        out.push_str("...");
+        out
+    } else {
+        truncated
+    }
 }
 
 /// Extracts an optional `Vec<String>` parameter from tool JSON arguments.

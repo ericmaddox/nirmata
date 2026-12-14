@@ -46,6 +46,10 @@ pub enum TapeEventType {
     OvernightPaused,
     /// Premise check guardrail was triggered.
     PremiseCheckTriggered,
+    /// Session was marked tainted after ingesting untrusted external data.
+    SessionTainted,
+    /// Session taint was explicitly cleared by the operator.
+    SessionTaintCleared,
 }
 
 /// Single immutable, hash-chained record in the JSONL audit tape.
@@ -593,5 +597,32 @@ mod tests {
         assert_eq!(ev.payload["token"], json!("[REDACTED]"));
         assert_eq!(ev.redacted_fields, vec!["token".to_string()]);
         assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 1);
+    }
+
+    #[test]
+    fn session_taint_tape_events_serialize_and_verify_chain() {
+        let mut log = TapeLog::in_memory();
+        let e1 = log
+            .append(make_event(
+                TapeEventType::SessionTainted,
+                json!({"tool": "web_search", "summary": "rust async"}),
+            ))
+            .unwrap();
+        let e2 = log
+            .append(make_event(
+                TapeEventType::SessionTaintCleared,
+                json!({"bot_id": "coder-1"}),
+            ))
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&e1.event_type).unwrap(),
+            "\"session_tainted\""
+        );
+        assert_eq!(
+            serde_json::to_string(&e2.event_type).unwrap(),
+            "\"session_taint_cleared\""
+        );
+        assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 2);
     }
 }

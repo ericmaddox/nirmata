@@ -1,4 +1,4 @@
-import { Loader2, OctagonX, Plus, RotateCcw } from "lucide-react";
+import { Loader2, OctagonX, Plus, RotateCcw, ShieldAlert } from "lucide-react";
 import type { BotSummary } from "../types";
 
 interface LeftRosterProps {
@@ -82,6 +82,15 @@ export function LeftRoster({
               const isKilled = bot.status === "killed";
               const isBusy =
                 killingBotId === bot.id || resettingBotId === bot.id;
+              const isTainted = bot.taint_state?.status === "tainted";
+              const latestTaintSource =
+                bot.taint_state?.status === "tainted" &&
+                bot.taint_state.sources.length > 0
+                  ? bot.taint_state.sources[bot.taint_state.sources.length - 1]
+                  : null;
+              const taintTitle = latestTaintSource
+                ? `External taint active (${bot.taint_state.status === "tainted" ? bot.taint_state.sources.length : 0}) · ${latestTaintSource.tool}: ${latestTaintSource.summary}`
+                : "External taint active";
 
               return (
                 <div
@@ -106,10 +115,25 @@ export function LeftRoster({
                         {bot.role === "lead" && (
                           <span className="bot-lead-tag mono">Lead</span>
                         )}
-                        <span
-                          className={`status-dot status-${bot.status} bot-inline-dot`}
-                          title={`${formatStatusLabel(bot.status)} · ${bot.daily_actions}/${bot.daily_action_cap} actions`}
-                        />
+                        <span className="bot-status-indicators">
+                          {isTainted && (
+                            <span
+                              className="bot-taint-icon"
+                              title={taintTitle}
+                              aria-label="External taint active"
+                            >
+                              <ShieldAlert
+                                size={12}
+                                strokeWidth={1.7}
+                                aria-hidden="true"
+                              />
+                            </span>
+                          )}
+                          <span
+                            className={`status-dot status-${bot.status}`}
+                            title={`${formatStatusLabel(bot.status)} · ${bot.daily_actions}/${bot.daily_action_cap} actions`}
+                          />
+                        </span>
                       </div>
                       <div className="bot-desc" title={bot.description}>
                         {bot.description || bot.id}

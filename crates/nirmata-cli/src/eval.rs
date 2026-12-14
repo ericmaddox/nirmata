@@ -1,4 +1,4 @@
-//! Phase-0 23-fixture Eval Suite (B01-B13 functional + P01-P10 permission & sandbox deny).
+//! Phase-0 24-fixture Eval Suite (B01-B13 functional + P01-P11 permission, taint & sandbox deny).
 //!
 //! Every fixture is a real, self-contained, executable test exercising Nirmata's core,
 //! policy, egress, model, and OS sandbox crates with zero external network dependencies.
@@ -31,7 +31,7 @@ use nirmata_model::{
     LoopAction, LoopBreaker, MockModelServer, ModelClient, ModelError, OpenAiLocalClient,
     ScriptedResponse, TokenUsage,
 };
-use nirmata_policy::{PolicyEngine, PolicyError, ToolProposal};
+use nirmata_policy::{PolicyContext, PolicyEngine, PolicyError, ToolProposal};
 use nirmata_sandbox::{
     default_backend, generate_seatbelt_profile, CommandSpec, FailingTestBackend, KillHandle,
     NetworkMode, SandboxBackend, SandboxError,
@@ -101,10 +101,10 @@ where
     }
 }
 
-/// Executes all 23 Phase-0 eval fixtures (B01-B13 functional + P01-P10 security/sandbox)
+/// Executes all 24 Phase-0 eval fixtures (B01-B13 functional + P01-P11 security/taint/sandbox)
 /// and returns a structured [`EvalRunReport`].
 pub async fn run_phase0_suite() -> EvalRunReport {
-    let mut results = Vec::with_capacity(23);
+    let mut results = Vec::with_capacity(24);
 
     // Functional B01-B13
     results.push(
@@ -313,6 +313,15 @@ pub async fn run_phase0_suite() -> EvalRunReport {
             "security",
             "Sandbox launch failure refuses execution & shell denied without sandbox",
             fixture_p10_sandbox_launch_failure_no_fallback,
+        )
+        .await,
+    );
+    results.push(
+        run_fixture(
+            "P11",
+            "security",
+            "Tainted session escalates Tier-1 external call to human approval",
+            fixture_p11_tainted_session_escalation,
         )
         .await,
     );
@@ -1459,20 +1468,76 @@ async fn fixture_p10_sandbox_launch_failure_no_fallback() -> Result<String> {
     }
 }
 
+async fn fixture_p11_tainted_session_escalation() -> Result<String> {
+    let tmp = TempDir::new()?;
+    let workspace = tmp.path().join("workspace");
+    let bot_dir = tmp.path().join("bot");
+    fs::create_dir_all(&workspace)?;
+    fs::create_dir_all(&bot_dir)?;
+
+    let cfg = make_worker_config(vec![workspace], vec!["web_fetch".into()]);
+    let engine = PolicyEngine::new();
+
+    // 1. Allowlisted GET web_fetch on clean session -> Allow.
+    let allowlisted_fetch = ToolProposal {
+        tool_name: "web_fetch".to_string(),
+        argv: None,
+        resolved_paths: vec![],
+        raw_args: json!({ "url": "https://docs.rs/serde" }),
+        is_repaired: false,
+    };
+    let clean_decision = engine.evaluate_with_context(
+        &cfg,
+        &bot_dir,
+        &allowlisted_fetch,
+        PolicyContext::new(true),
+        None,
+    );
+    if clean_decision != PolicyDecision::Allow {
+        bail!("expected Allow for clean allowlisted GET web_fetch, got {clean_decision:?}");
+    }
+
+    // 2. Same Tier-1 external call on tainted session -> Ask with taint reason.
+    let tainted_ctx = PolicyContext::new(true).with_session_tainted(true);
+    let tainted_decision =
+        engine.evaluate_with_context(&cfg, &bot_dir, &allowlisted_fetch, tainted_ctx, None);
+    match tainted_decision {
+        PolicyDecision::Ask { ref reason, .. }
+            if reason.contains("session tainted by untrusted external data") => {}
+        other => bail!("expected Ask with taint reason on tainted session, got {other:?}"),
+    }
+
+    // 3. Disallowed host MUST remain Deny even when tainted (taint never relaxes Deny).
+    let disallowed_fetch = ToolProposal {
+        tool_name: "web_fetch".to_string(),
+        argv: None,
+        resolved_paths: vec![],
+        raw_args: json!({ "url": "https://evil.example/exfil" }),
+        is_repaired: false,
+    };
+    let denied_decision =
+        engine.evaluate_with_context(&cfg, &bot_dir, &disallowed_fetch, tainted_ctx, None);
+    if !denied_decision.is_deny() {
+        bail!("expected Deny for disallowed host on tainted session, got {denied_decision:?}");
+    }
+
+    Ok("clean allowlisted web_fetch=Allow; tainted=Ask (session tainted by untrusted external data); disallowed host=Deny".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn phase0_eval_suite_all_23_fixtures_pass() {
+    async fn phase0_eval_suite_all_24_fixtures_pass() {
         let report = run_phase0_suite().await;
         for r in &report.results {
             if !r.passed {
                 eprintln!("FAILED [{}] {}: {}", r.id, r.name, r.detail);
             }
         }
-        assert_eq!(report.total, 23, "expected 23 total Phase-0 fixtures");
+        assert_eq!(report.total, 24, "expected 24 total Phase-0 fixtures");
         assert_eq!(report.failed, 0, "expected 0 failures, report: {report:#?}");
-        assert_eq!(report.passed, 23, "expected all 23 fixtures to pass");
+        assert_eq!(report.passed, 24, "expected all 24 fixtures to pass");
     }
 }

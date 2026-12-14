@@ -14,7 +14,7 @@ pub use bot::{
 pub use error::CoreError;
 pub use handoff::{ChangedFile, HandoffRequest, HandoffResult, HandoffStatus};
 pub use memory::{MemoryEntry, MemoryProvenance, PrivateMemoryStore, TrustLevel};
-pub use risk::{PermissionProfile, PolicyDecision, RiskClass};
+pub use risk::{PermissionProfile, PolicyDecision, RiskClass, TaintSource, TaintState};
 pub use tape::{
     compute_event_hash, redact_secrets, NewTapeEvent, TapeEvent, TapeEventType, TapeLog,
     GENESIS_HASH, REDACTION_MARKER,

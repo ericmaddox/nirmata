@@ -11,6 +11,7 @@ import {
   Moon,
   OctagonX,
   RotateCcw,
+  ShieldAlert,
   X,
 } from "lucide-react";
 import type {
@@ -22,6 +23,7 @@ import type {
   DeleteScheduleResponse,
   HandoffRequest,
   MorningReport,
+  TaintState,
 } from "../types";
 import { copyToClipboard, formatDisplayPath, generateUuid } from "../utils";
 import { ApprovalCard } from "./ApprovalCard";
@@ -38,6 +40,7 @@ interface CenterChatProps {
   sending: boolean;
   resolvingToken: string | null;
   resettingBotId: string | null;
+  clearingTaintBotId: string | null;
   runningOvernight: boolean;
   dispatchingHandoff: boolean;
   morningReport: MorningReport | null;
@@ -58,8 +61,26 @@ interface CenterChatProps {
   onApprove: (tokenId: string) => void;
   onDeny: (tokenId: string) => void;
   onResetBot: (botId: string) => void;
+  onClearTaint: (botId: string) => void;
   onRunOvernight: (botId: string, tasks: string[]) => Promise<void>;
   onDispatchHandoff: (req: HandoffRequest) => Promise<void>;
+}
+
+function formatTaintTooltip(
+  taintState: Extract<TaintState, { status: "tainted" }>,
+): string {
+  const recent = [...taintState.sources].slice(-5).reverse();
+  const header =
+    taintState.sources.length === 1
+      ? "External taint active (1 source) — sensitive tools require approval:"
+      : `External taint active (${taintState.sources.length} sources) — sensitive tools require approval:`;
+  const lines = recent.map((s) => `• ${s.tool}: ${s.summary}`);
+  if (taintState.sources.length > recent.length) {
+    lines.push(
+      `…and ${taintState.sources.length - recent.length} earlier source(s)`,
+    );
+  }
+  return [header, ...lines].join("\n");
 }
 
 function stripOuterCodeFence(raw: string): string {
@@ -234,6 +255,7 @@ export function CenterChat({
   sending,
   resolvingToken,
   resettingBotId,
+  clearingTaintBotId,
   runningOvernight,
   dispatchingHandoff,
   morningReport,
@@ -254,6 +276,7 @@ export function CenterChat({
   onApprove,
   onDeny,
   onResetBot,
+  onClearTaint,
   onRunOvernight,
   onDispatchHandoff,
 }: CenterChatProps) {
@@ -275,12 +298,15 @@ export function CenterChat({
   const toolCards = session?.tool_cards ?? [];
   const pendingApprovals = session?.pending_approvals ?? [];
   const status = session?.status ?? bot?.status ?? "idle";
+  const taintState: TaintState =
+    session?.taint_state ?? bot?.taint_state ?? { status: "clean" };
 
   const isKilled = status === "killed";
   const isWaitingApproval =
     status === "waiting_approval" || pendingApprovals.length > 0;
   const inputDisabled = !bot || isKilled || isWaitingApproval || sending;
   const isResetting = bot !== null && resettingBotId === bot.id;
+  const isClearingTaint = bot !== null && clearingTaintBotId === bot.id;
 
   const workerBots = bots.filter(
     (b) => bot && b.id !== bot.id && b.role === "worker",
@@ -420,6 +446,52 @@ export function CenterChat({
                 ·
               </span>
               <span className="chat-header-profile mono">{bot.profile}</span>
+              {taintState.status === "tainted" && (
+                <div
+                  className="chat-taint-group"
+                  role="status"
+                  aria-live="polite"
+                >
+                  <span
+                    className="chat-taint-pill"
+                    title={formatTaintTooltip(taintState)}
+                  >
+                    <ShieldAlert
+                      size={12}
+                      strokeWidth={1.7}
+                      aria-hidden="true"
+                    />
+                    <span>External Taint</span>
+                    {taintState.sources.length > 1 && (
+                      <span className="chat-taint-count tabular">
+                        {taintState.sources.length}
+                      </span>
+                    )}
+                  </span>
+                  <button
+                    type="button"
+                    className="chat-taint-clear-btn"
+                    disabled={isClearingTaint}
+                    onClick={() => onClearTaint(bot.id)}
+                    title={`Clear session taint for ${bot.name} (POST /api/bots/${bot.id}/taint/clear)`}
+                    aria-label={`Clear external taint for ${bot.name}`}
+                  >
+                    {isClearingTaint ? (
+                      <>
+                        <Loader2
+                          size={11}
+                          strokeWidth={1.7}
+                          className="spin-icon"
+                          aria-hidden="true"
+                        />
+                        <span>Clearing…</span>
+                      </>
+                    ) : (
+                      <span>Clear Taint</span>
+                    )}
+                  </button>
+                </div>
+              )}
             </div>
             <div className="chat-header-right">
               {bot.role === "lead" && (

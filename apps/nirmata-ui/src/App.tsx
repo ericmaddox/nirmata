@@ -55,6 +55,9 @@ export function App() {
   const [togglingSkillKey, setTogglingSkillKey] = useState<string | null>(null);
   const [killingBotId, setKillingBotId] = useState<string | null>(null);
   const [resettingBotId, setResettingBotId] = useState<string | null>(null);
+  const [clearingTaintBotId, setClearingTaintBotId] = useState<string | null>(
+    null,
+  );
   const [killingAll, setKillingAll] = useState(false);
   const [revivingAll, setRevivingAll] = useState(false);
   const [runningOvernight, setRunningOvernight] = useState(false);
@@ -305,6 +308,27 @@ export function App() {
             });
           break;
         }
+        case "taint_state_changed": {
+          setBots((prev) =>
+            prev.map((b) =>
+              b.id === event.bot_id
+                ? { ...b, taint_state: event.taint_state }
+                : b,
+            ),
+          );
+          setSessions((prev) => {
+            const existing = prev[event.bot_id];
+            if (!existing) return prev;
+            return {
+              ...prev,
+              [event.bot_id]: {
+                ...existing,
+                taint_state: event.taint_state,
+              },
+            };
+          });
+          break;
+        }
       }
     },
     [api, refreshAll],
@@ -479,6 +503,39 @@ export function App() {
     }
   };
 
+  const handleClearTaint = async (botId: string) => {
+    setClearingTaintBotId(botId);
+    setErrorMessage(null);
+    try {
+      const res = await api.clearBotTaint(botId);
+      setBots((prev) =>
+        prev.map((b) =>
+          b.id === botId ? { ...b, taint_state: res.taint_state } : b,
+        ),
+      );
+      setSessions((prev) => {
+        const existing = prev[botId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [botId]: {
+            ...existing,
+            taint_state: res.taint_state,
+          },
+        };
+      });
+      if (selectedBotIdRef.current === botId) {
+        void fetchTape(botId);
+      }
+    } catch (err) {
+      setErrorMessage(
+        `Failed to clear taint for ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setClearingTaintBotId(null);
+    }
+  };
+
   const handleKillAll = async () => {
     setKillingAll(true);
     setErrorMessage(null);
@@ -637,6 +694,7 @@ export function App() {
           sending={sending}
           resolvingToken={resolvingToken}
           resettingBotId={resettingBotId}
+          clearingTaintBotId={clearingTaintBotId}
           runningOvernight={runningOvernight}
           dispatchingHandoff={dispatchingHandoff}
           morningReport={morningReport}
@@ -657,6 +715,7 @@ export function App() {
           onApprove={handleApprove}
           onDeny={handleDeny}
           onResetBot={handleResetBot}
+          onClearTaint={handleClearTaint}
           onRunOvernight={handleRunOvernight}
           onDispatchHandoff={handleDispatchHandoff}
         />

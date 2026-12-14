@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 use nirmata_core::{
     BotFolder, ChangedFile, HandoffRequest, NewTapeEvent, PrivateMemoryStore, RiskClass,
-    TapeEventType, TapeLog,
+    TaintState, TapeEventType, TapeLog,
 };
 use nirmata_egress::{EgressClient, EgressProxy, HostAllowlist, SecretVault};
 use nirmata_model::{ChatMessage, ContextBudget, LoopBreaker, ModelClient, ToolCall};
@@ -218,6 +218,13 @@ pub enum DaemonEvent {
     },
     /// The daemon's bot roster changed (e.g., a new bot was created and hot-loaded).
     BotsUpdated,
+    /// A bot's session taint state changed (marked tainted or cleared).
+    TaintStateChanged {
+        /// Bot identifier.
+        bot_id: String,
+        /// Updated session taint state.
+        taint_state: TaintState,
+    },
 }
 
 /// Per-bot mutable runtime state managed by [`DaemonState`].
@@ -258,6 +265,8 @@ pub struct BotRuntime {
     pub egress_proxy_port: Option<u16>,
     /// Live loopback egress proxy handle kept alive for the lifetime of this bot runtime.
     egress_proxy: Option<EgressProxy>,
+    /// Session-level taint state tracking exposure to untrusted external data.
+    pub taint_state: TaintState,
 }
 
 impl BotRuntime {
@@ -344,6 +353,7 @@ impl BotRuntime {
             egress_client,
             egress_proxy_port: None,
             egress_proxy: None,
+            taint_state: TaintState::Clean,
         })
     }
 
@@ -597,7 +607,8 @@ impl DaemonState {
             Arc::clone(&self.policy_engine),
             Arc::clone(&self.sandbox),
             bot.kill_handle.subscribe(),
-        );
+        )
+        .with_session_tainted(bot.taint_state.is_tainted());
         if let Some(ref egress) = self.egress {
             ctx = ctx.with_egress(Arc::clone(egress));
         } else if let Some(ref egress) = bot.egress_client {
@@ -792,6 +803,7 @@ impl DaemonState {
             bot.loop_breaker = LoopBreaker::from_budgets(&bot.folder.config.budgets);
             bot.kill_handle = KillHandle::new();
             bot._kill_rx = bot.kill_handle.subscribe();
+            bot.taint_state = TaintState::Clean;
             bot.status = BotStatus::Idle;
 
             bot.log_tape(
@@ -819,8 +831,46 @@ impl DaemonState {
             bot_id: bot_id.to_string(),
             workbench: workbench_snapshot,
         });
+        self.emit(DaemonEvent::TaintStateChanged {
+            bot_id: bot_id.to_string(),
+            taint_state: TaintState::Clean,
+        });
 
         Ok(())
+    }
+
+    /// Explicitly clears a bot's session taint back to [`TaintState::Clean`],
+    /// logs [`TapeEventType::SessionTaintCleared`] to its audit tape, and broadcasts
+    /// [`DaemonEvent::TaintStateChanged`].
+    pub fn clear_bot_taint(&self, bot_id: &str) -> Result<TaintState, DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            let was_tainted = bot.taint_state.is_tainted();
+            let previous_sources_count = bot.taint_state.sources().len();
+            bot.taint_state = TaintState::Clean;
+            bot.log_tape(
+                TapeEventType::SessionTaintCleared,
+                json!({
+                    "bot_id": bot_id,
+                    "was_tainted": was_tainted,
+                    "previous_sources_count": previous_sources_count,
+                }),
+                &secret_refs,
+            )?;
+        }
+
+        self.emit(DaemonEvent::TaintStateChanged {
+            bot_id: bot_id.to_string(),
+            taint_state: TaintState::Clean,
+        });
+
+        Ok(TaintState::Clean)
     }
 
     /// Clears the global kill switch state (if active) and resets every loaded bot back to

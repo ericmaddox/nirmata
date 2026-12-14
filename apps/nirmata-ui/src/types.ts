@@ -20,6 +20,21 @@ export type PermissionProfile =
 
 export type RiskClass = "read_only" | "write" | "destructive" | "external";
 
+export interface TaintSource {
+  tool: string;
+  summary: string;
+  tainted_at: string;
+}
+
+export type TaintState =
+  | { status: "clean" }
+  | { status: "tainted"; sources: TaintSource[]; tainted_at: string };
+
+export interface ClearTaintResponse {
+  ok: boolean;
+  taint_state: TaintState;
+}
+
 export type MessageRole = "system" | "user" | "assistant" | "tool";
 
 export type SandboxCapability =
@@ -45,6 +60,7 @@ export interface BotSummary {
   skills: Record<string, boolean>;
   daily_actions: number;
   daily_action_cap: number;
+  taint_state: TaintState;
 }
 
 export interface CreateBotRequest {
@@ -179,6 +195,7 @@ export interface BotSessionResponse {
   skills: Record<string, boolean>;
   pending_approvals: PendingApproval[];
   daily_actions: number;
+  taint_state: TaintState;
 }
 
 export interface BotKillResponse {
@@ -349,6 +366,11 @@ export type DaemonEvent =
     }
   | {
       type: "bots_updated";
+    }
+  | {
+      type: "taint_state_changed";
+      bot_id: string;
+      taint_state: TaintState;
     };
 
 export type ConnectionState = "connected" | "connecting" | "disconnected";

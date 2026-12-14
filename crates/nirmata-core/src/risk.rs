@@ -1,6 +1,10 @@
-//! Risk classification, permission profiles, and policy decision types.
+//! Risk classification, permission profiles, session taint tracking, and policy decision types.
 
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+
+/// Maximum number of [`TaintSource`] entries retained in [`TaintState::Tainted`].
+pub const MAX_TAINT_SOURCES: usize = 20;
 
 /// Risk classification assigned to tool actions and operations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -67,6 +71,76 @@ impl PolicyDecision {
     #[must_use]
     pub fn is_deny(&self) -> bool {
         matches!(self, Self::Deny { .. })
+    }
+}
+
+/// Record of an untrusted external data source that tainted a bot session.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaintSource {
+    /// Name of the external tool that introduced untrusted data (e.g., `web_search`, `web_fetch`).
+    pub tool: String,
+    /// Concise summary of the untrusted source (e.g., URL, search query, or browser action).
+    pub summary: String,
+    /// UTC timestamp when this source tainted the session.
+    pub tainted_at: DateTime<Utc>,
+}
+
+/// Session-level taint state tracking exposure to untrusted external data ("Lethal Trifecta" defense).
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum TaintState {
+    /// Session has not been exposed to untrusted external data (or taint was explicitly cleared).
+    #[default]
+    Clean,
+    /// Session has ingested untrusted external data and requires elevated human approval.
+    Tainted {
+        /// Bounded history of external sources (most recent [`MAX_TAINT_SOURCES`] entries).
+        sources: Vec<TaintSource>,
+        /// UTC timestamp when the session initially became tainted.
+        tainted_at: DateTime<Utc>,
+    },
+}
+
+impl TaintState {
+    /// Returns `true` if the session is currently tainted.
+    #[must_use]
+    pub fn is_tainted(&self) -> bool {
+        matches!(self, Self::Tainted { .. })
+    }
+
+    /// Returns the recorded taint sources (empty when [`TaintState::Clean`]).
+    #[must_use]
+    pub fn sources(&self) -> &[TaintSource] {
+        match self {
+            Self::Clean => &[],
+            Self::Tainted { sources, .. } => sources.as_slice(),
+        }
+    }
+
+    /// Marks the session as tainted by `tool` with `summary`, capping stored sources
+    /// to the most recent [`MAX_TAINT_SOURCES`] (20) entries so state never grows unbounded.
+    pub fn mark_tainted(&mut self, tool: impl Into<String>, summary: impl Into<String>) {
+        let now = Utc::now();
+        let source = TaintSource {
+            tool: tool.into(),
+            summary: summary.into(),
+            tainted_at: now,
+        };
+        match self {
+            Self::Clean => {
+                *self = Self::Tainted {
+                    sources: vec![source],
+                    tainted_at: now,
+                };
+            }
+            Self::Tainted { sources, .. } => {
+                sources.push(source);
+                if sources.len() > MAX_TAINT_SOURCES {
+                    let excess = sources.len() - MAX_TAINT_SOURCES;
+                    sources.drain(0..excess);
+                }
+            }
+        }
     }
 }
 
@@ -151,5 +225,46 @@ mod tests {
             deny
         );
         assert!(deny.is_deny());
+    }
+
+    #[test]
+    fn taint_state_default_clean_and_serde_roundtrip() {
+        let state = TaintState::default();
+        assert_eq!(state, TaintState::Clean);
+        assert!(!state.is_tainted());
+        assert!(state.sources().is_empty());
+
+        let clean_json = serde_json::to_string(&state).unwrap();
+        assert_eq!(clean_json, r#"{"status":"clean"}"#);
+        assert_eq!(
+            serde_json::from_str::<TaintState>(&clean_json).unwrap(),
+            TaintState::Clean
+        );
+
+        let mut tainted = TaintState::Clean;
+        tainted.mark_tainted("web_fetch", "https://docs.rs/serde");
+        assert!(tainted.is_tainted());
+        assert_eq!(tainted.sources().len(), 1);
+        assert_eq!(tainted.sources()[0].tool, "web_fetch");
+        assert_eq!(tainted.sources()[0].summary, "https://docs.rs/serde");
+
+        let tainted_json = serde_json::to_string(&tainted).unwrap();
+        assert!(tainted_json.contains(r#""status":"tainted""#));
+        assert_eq!(
+            serde_json::from_str::<TaintState>(&tainted_json).unwrap(),
+            tainted
+        );
+    }
+
+    #[test]
+    fn taint_state_caps_sources_to_last_20() {
+        let mut state = TaintState::Clean;
+        for i in 0..25 {
+            state.mark_tainted("web_search", format!("query-{i}"));
+        }
+        assert!(state.is_tainted());
+        assert_eq!(state.sources().len(), MAX_TAINT_SOURCES);
+        assert_eq!(state.sources().first().unwrap().summary, "query-5");
+        assert_eq!(state.sources().last().unwrap().summary, "query-24");
     }
 }

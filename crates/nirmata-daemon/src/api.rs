@@ -19,7 +19,7 @@ use nirmata_core::bot::{
 };
 use nirmata_core::{
     BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, ModelConfig, PermissionProfile,
-    PermissionsConfig, TapeEvent, TapeLog, ToolsConfig,
+    PermissionsConfig, TaintState, TapeEvent, TapeLog, ToolsConfig,
 };
 use nirmata_model::ChatMessage;
 use serde::{Deserialize, Serialize};
@@ -76,6 +76,8 @@ pub struct BotSummary {
     pub daily_actions: u32,
     /// Configured daily action cap.
     pub daily_action_cap: u32,
+    /// Current session taint state.
+    pub taint_state: TaintState,
 }
 
 /// Request body for `POST /api/bots` to scaffold, validate, and hot-load a new bot.
@@ -190,6 +192,17 @@ pub struct BotSessionResponse {
     pub pending_approvals: Vec<PendingApproval>,
     /// Daily actions executed so far.
     pub daily_actions: u32,
+    /// Current session taint state (`clean` or `tainted` with bounded source history).
+    pub taint_state: TaintState,
+}
+
+/// Response returned by `POST /api/bots/{id}/taint/clear`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClearTaintResponse {
+    /// Confirms the taint clear operation succeeded.
+    pub ok: bool,
+    /// Resulting session taint state (`{ "status": "clean" }`).
+    pub taint_state: TaintState,
 }
 
 /// Optional JSON body for kill-switch endpoints.
@@ -313,6 +326,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bots/{id}/chat", post(chat_handler))
         .route("/api/bots/{id}/overnight", post(overnight_handler))
         .route("/api/bots/{id}/session", get(session_handler))
+        .route("/api/bots/{id}/taint/clear", post(clear_taint_handler))
         .route("/api/approvals/{token}/approve", post(approve_handler))
         .route("/api/approvals/{token}/deny", post(deny_handler))
         .route("/api/bots/{id}/kill", post(kill_bot_handler))
@@ -402,6 +416,7 @@ async fn list_bots_handler(
             skills: bot.skill_toggles.clone(),
             daily_actions: bot.daily_actions,
             daily_action_cap: bot.folder.config.budgets.daily_action_cap,
+            taint_state: bot.taint_state.clone(),
         });
     }
     summaries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -601,6 +616,7 @@ async fn create_bot_handler(
             skills: bot.skill_toggles.clone(),
             daily_actions: bot.daily_actions,
             daily_action_cap: bot.folder.config.budgets.daily_action_cap,
+            taint_state: bot.taint_state.clone(),
         }
     };
 
@@ -655,6 +671,18 @@ async fn session_handler(
         skills: bot.skill_toggles.clone(),
         pending_approvals,
         daily_actions: bot.daily_actions,
+        taint_state: bot.taint_state.clone(),
+    }))
+}
+
+async fn clear_taint_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ClearTaintResponse>, DaemonError> {
+    let taint_state = state.clear_bot_taint(&id)?;
+    Ok(Json(ClearTaintResponse {
+        ok: true,
+        taint_state,
     }))
 }
 
