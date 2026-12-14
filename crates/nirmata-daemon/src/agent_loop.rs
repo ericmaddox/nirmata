@@ -2137,14 +2137,7 @@ pub async fn execute_handoff(
             let resolved: Vec<PathBuf> = req
                 .allowed_paths
                 .iter()
-                .map(|p| {
-                    let pb = PathBuf::from(p);
-                    if pb.is_absolute() {
-                        pb
-                    } else {
-                        to_bot.workspace_root.join(pb)
-                    }
-                })
+                .map(|p| resolve_handoff_allowed_path(&to_bot.workspace_root, p))
                 .collect();
             Some(resolved)
         };
@@ -2439,6 +2432,32 @@ fn upsert_changed_file(list: &mut Vec<ChangedFile>, file: ChangedFile) {
     } else {
         list.push(file);
     }
+}
+
+/// Resolves a handoff `allowed_paths` entry against the target worker's `workspace_root`,
+/// avoiding double-joining `workspace/workspace` when a lead bot passes `"workspace"`,
+/// `"./workspace"`, or `"workspace/<subpath>"` (matching `bot.toml` conventions).
+fn resolve_handoff_allowed_path(workspace_root: &Path, raw: &str) -> PathBuf {
+    let pb = PathBuf::from(raw);
+    if pb.is_absolute() {
+        return pb;
+    }
+    let normalized = raw
+        .trim()
+        .trim_start_matches("./")
+        .trim_start_matches(".\\")
+        .trim_end_matches('/')
+        .trim_end_matches('\\');
+    if normalized.is_empty() || normalized == "." || normalized == "workspace" {
+        return workspace_root.to_path_buf();
+    }
+    if let Some(rest) = normalized
+        .strip_prefix("workspace/")
+        .or_else(|| normalized.strip_prefix("workspace\\"))
+    {
+        return workspace_root.join(rest);
+    }
+    workspace_root.join(pb)
 }
 
 #[cfg(test)]
@@ -2977,5 +2996,18 @@ allowed_paths = ["{ws_escaped}"]
             .search_promoted("Historical", Some(MemoryKind::Episodic), 5, None)
             .unwrap()
             .is_empty());
+    }
+
+    #[test]
+    fn resolve_handoff_allowed_path_avoids_double_workspace_join() {
+        let ws = PathBuf::from("/bots/forge/workspace");
+        assert_eq!(resolve_handoff_allowed_path(&ws, "workspace"), ws);
+        assert_eq!(resolve_handoff_allowed_path(&ws, "./workspace"), ws);
+        assert_eq!(resolve_handoff_allowed_path(&ws, "."), ws);
+        assert_eq!(
+            resolve_handoff_allowed_path(&ws, "workspace/src"),
+            ws.join("src")
+        );
+        assert_eq!(resolve_handoff_allowed_path(&ws, "src"), ws.join("src"));
     }
 }
