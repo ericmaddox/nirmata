@@ -290,9 +290,26 @@ You are **Coordinator**, the lead coordinator bot in Nirmata.
 3. Verify returned file digests and summaries before reporting completion.
 ";
 
+    let goal_skill_md = "\
+---
+name: goal-decomposition
+description: Break multi-step operator goals into verifiable work units, delegate to the right specialist, and require measured proof before closing.
+---
+
+# Goal Decomposition & Evidence Gate
+
+1. Split multi-step goals into small verifiable units with explicit scope.
+2. Route research to Scout, workspace code to Forge, and new agent/skill blueprints to Loom.
+3. Require concrete test/build output or citations before declaring completion.
+";
+
     fs::write(dir.join("bot.toml"), bot_toml)?;
     fs::write(dir.join("SOUL.md"), soul_md)?;
     fs::write(dir.join("skills").join("default.md"), skill_md)?;
+    fs::write(
+        dir.join("skills").join("goal-decomposition.md"),
+        goal_skill_md,
+    )?;
     Ok(())
 }
 
@@ -362,9 +379,26 @@ You are **Forge**, a disciplined local-first software engineering worker bot ope
 3. Never modify your own bot configuration or memory files directly.
 ";
 
+    let root_cause_skill_md = "\
+---
+name: root-cause-verification
+description: Fix root causes rather than symptoms, test behavior over internals, and prove changes work with concrete output before claiming done.
+---
+
+# Root-Cause & Verification Discipline
+
+1. Diagnose the root cause first; do not mask failures with silent fallbacks.
+2. Test observable behavior and failure modes rather than fragile internals.
+3. Prove every fix or feature works by running tests or checks before closing.
+";
+
     fs::write(dir.join("bot.toml"), bot_toml)?;
     fs::write(dir.join("SOUL.md"), soul_md)?;
     fs::write(dir.join("skills").join("default.md"), skill_md)?;
+    fs::write(
+        dir.join("skills").join("root-cause-verification.md"),
+        root_cause_skill_md,
+    )?;
     Ok(())
 }
 

@@ -417,8 +417,8 @@ async fn run_scoped_bot_turn(
         message: user_msg,
     });
 
-    drive_agent_loop(
-        state,
+    let res = drive_agent_loop(
+        state.clone(),
         bot_id,
         Vec::new(),
         Vec::new(),
@@ -427,7 +427,9 @@ async fn run_scoped_bot_turn(
         overnight_mode,
         is_delegated,
     )
-    .await
+    .await;
+    state.persist_bot_session(bot_id);
+    res
 }
 
 /// Approves or denies a pending approval token, executes the exact bound proposal if approved,
@@ -545,6 +547,7 @@ pub async fn resolve_approval(
         )?;
 
         if let Some(halted) = halt_opt {
+            state.persist_bot_session(&bot_id);
             return Ok(halted);
         }
     } else {
@@ -606,8 +609,8 @@ pub async fn resolve_approval(
     }
 
     // Resume the agent loop with any remaining tool calls from the paused turn.
-    drive_agent_loop(
-        state,
+    let res = drive_agent_loop(
+        state.clone(),
         &bot_id,
         record.remaining_tool_calls,
         collected_changed_files,
@@ -616,7 +619,9 @@ pub async fn resolve_approval(
         false,
         record.is_delegated,
     )
-    .await
+    .await;
+    state.persist_bot_session(&bot_id);
+    res
 }
 
 /// Core step loop shared between [`run_scoped_bot_turn`] and [`resolve_approval`].

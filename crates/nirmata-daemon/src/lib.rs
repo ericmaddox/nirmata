@@ -7,6 +7,7 @@ pub mod error;
 pub mod overnight;
 pub mod replay;
 pub mod scheduler;
+pub mod session_store;
 pub mod snapshots;
 pub mod state;
 
@@ -38,6 +39,10 @@ pub use replay::{
 };
 pub use scheduler::{
     BotSchedule, ScheduleRunOutcome, ScheduleRunReport, Scheduler, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+};
+pub use session_store::{
+    delete_session, load_session, save_session_atomic, session_file_path, PersistedBotSession,
+    SESSION_FILENAME, SESSION_SCHEMA_VERSION,
 };
 pub use snapshots::{
     RollbackResult, SnapshotFileEntry, WorkspaceSnapshotManifest, WorkspaceSnapshotStore,

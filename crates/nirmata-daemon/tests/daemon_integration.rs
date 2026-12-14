@@ -3091,3 +3091,131 @@ url = "{mcp_url}"
     mcp_handle.abort();
     server_handle.abort();
 }
+
+/// Persistent Chat Sessions: messages, tool cards, and taint state survive a full
+/// `DaemonState` restart (`memory/session.json`), and `POST /api/bots/{id}/reset`
+/// deletes the persisted session cleanly.
+#[tokio::test]
+async fn chat_session_persists_across_daemon_restart_and_clears_on_reset() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("notes.txt"), "persisted workspace note\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "persist-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    // 1. First daemon instance executes a turn with a tool call and taints the session.
+    let mock_client_1 = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("tc-read", "file_read", r#"{"path":"notes.txt"}"#),
+        ScriptedResponse::text("I read notes.txt for you."),
+    ]));
+    let state_1 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client_1,
+    ));
+    state_1.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr_1, handle_1) = serve(Arc::clone(&state_1), "127.0.0.1:0").await.unwrap();
+    let base_1 = format!("http://{addr_1}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base_1}/api/bots/persist-bot/chat"))
+        .json(&json!({ "message": "Read notes.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    // Simulate external taint being active before restart.
+    {
+        let bot_arc = state_1.get_bot("persist-bot").unwrap();
+        let mut bot = bot_arc.lock().unwrap();
+        bot.taint_state
+            .mark_tainted("web_fetch", "https://docs.rs/serde");
+        bot.persist_session(&[]).unwrap();
+    }
+
+    assert!(bot_dir.join("memory").join("session.json").exists());
+    handle_1.abort();
+    drop(state_1);
+
+    // 2. Brand-new daemon instance loads the same bot folder and must restore session state.
+    let state_2 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    state_2.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr_2, handle_2) = serve(Arc::clone(&state_2), "127.0.0.1:0").await.unwrap();
+    let base_2 = format!("http://{addr_2}");
+
+    let restored: BotSessionResponse = http
+        .get(format!("{base_2}/api/bots/persist-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        restored
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some("Read notes.txt")),
+        "expected persisted user message after restart"
+    );
+    assert!(
+        restored
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some("I read notes.txt for you.")),
+        "expected persisted assistant reply after restart"
+    );
+    assert_eq!(restored.tool_cards.len(), 1);
+    assert_eq!(restored.tool_cards[0].tool_name, "file_read");
+    assert!(
+        restored.taint_state.is_tainted(),
+        "taint_state must remain tainted across restart (fail-closed)"
+    );
+
+    // 3. Reset deletes session.json so a third restart starts cleanly empty.
+    let reset_resp = http
+        .post(format!("{base_2}/api/bots/persist-bot/reset"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reset_resp.status(), reqwest::StatusCode::OK);
+    assert!(!bot_dir.join("memory").join("session.json").exists());
+
+    handle_2.abort();
+    drop(state_2);
+
+    let state_3 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    state_3.load_bot_folder(&bot_dir, ws).unwrap();
+    let bot_arc = state_3.get_bot("persist-bot").unwrap();
+    let bot = bot_arc.lock().unwrap();
+    assert!(bot.messages.is_empty());
+    assert!(bot.tool_cards.is_empty());
+    assert!(!bot.taint_state.is_tainted());
+}

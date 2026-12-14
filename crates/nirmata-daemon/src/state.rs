@@ -412,9 +412,35 @@ impl BotRuntime {
             egress_proxy: None,
             taint_state: TaintState::Clean,
         };
+        if let Ok(Some(persisted)) = crate::session_store::load_session(&runtime.folder.memory_dir)
+        {
+            runtime.messages = persisted.messages;
+            runtime.tool_cards = persisted.tool_cards;
+            runtime.workbench = persisted.workbench;
+            runtime.workbench.max_context_tokens = max_ctx;
+            runtime.loaded_skills = persisted.loaded_skills;
+            runtime.taint_state = persisted.taint_state;
+            runtime.daily_actions = persisted.daily_actions;
+        }
         runtime.workbench.prompt_layers =
             crate::agent_loop::compute_prompt_layer_stats(&runtime, &[]);
         Ok(runtime)
+    }
+
+    /// Atomically persists the active session state to `<memory_dir>/session.json`.
+    pub fn persist_session(&self, secrets: &[&str]) -> Result<(), DaemonError> {
+        let snapshot = crate::session_store::PersistedBotSession {
+            schema_version: crate::session_store::SESSION_SCHEMA_VERSION,
+            saved_at: chrono::Utc::now(),
+            was_waiting_approval: self.status == BotStatus::WaitingApproval,
+            messages: self.messages.clone(),
+            tool_cards: self.tool_cards.clone(),
+            workbench: self.workbench.clone(),
+            loaded_skills: self.loaded_skills.clone(),
+            taint_state: self.taint_state.clone(),
+            daily_actions: self.daily_actions,
+        };
+        crate::session_store::save_session_atomic(&self.folder.memory_dir, &snapshot, secrets)
     }
 
     /// Returns the deterministic set of currently enabled skill names for this bot.
@@ -1125,6 +1151,7 @@ impl DaemonState {
             bot._kill_rx = bot.kill_handle.subscribe();
             bot.taint_state = TaintState::Clean;
             bot.status = BotStatus::Idle;
+            crate::session_store::delete_session(&bot.folder.memory_dir)?;
 
             bot.log_tape(
                 TapeEventType::SessionStarted,
@@ -1174,6 +1201,7 @@ impl DaemonState {
             let was_tainted = bot.taint_state.is_tainted();
             let previous_sources_count = bot.taint_state.sources().len();
             bot.taint_state = TaintState::Clean;
+            let _ = bot.persist_session(&secret_refs);
             bot.log_tape(
                 TapeEventType::SessionTaintCleared,
                 json!({
@@ -1242,7 +1270,28 @@ impl DaemonState {
             bot.loaded_skills.remove(skill);
         }
         bot.workbench.prompt_layers = crate::agent_loop::compute_prompt_layer_stats(&bot, &[]);
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        let _ = bot.persist_session(&secret_refs);
         Ok(next)
+    }
+
+    /// Atomically persists a bot's active session state to disk (`memory/session.json`).
+    pub fn persist_bot_session(&self, bot_id: &str) {
+        let Ok(bot_arc) = self.get_bot(bot_id) else {
+            return;
+        };
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        if let Ok(bot) = bot_arc.lock() {
+            if let Err(err) = bot.persist_session(&secret_refs) {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    error = %err,
+                    "failed to persist bot session to disk"
+                );
+            }
+        };
     }
 
     /// Returns a snapshot of all pending approvals (optionally filtered to a single bot).
