@@ -40,6 +40,9 @@ pub struct ToolSpec {
     pub tags: Vec<String>,
 }
 
+/// Callback invoked only after policy returns `Allow`, immediately before `tool.execute`.
+pub type PreExecuteHook = Arc<dyn Fn(&str, RiskClass) -> Result<(), String> + Send + Sync>;
+
 /// Execution context passed to every tool invocation.
 #[derive(Clone)]
 pub struct ToolContext {
@@ -63,6 +66,9 @@ pub struct ToolContext {
     pub session_tainted: bool,
     /// Optional set of currently enabled skill names (enforced by `load_skill`).
     pub enabled_skills: Option<BTreeSet<String>>,
+    /// Optional hook invoked ONLY after policy returns `Allow`, immediately before `tool.execute`.
+    /// Used by the daemon to capture pre-write workspace snapshots right before execution.
+    pub pre_execute_hook: Option<PreExecuteHook>,
     /// Kill-switch receiver that terminates active sandboxed processes when `true`.
     pub kill_rx: watch::Receiver<bool>,
 }
@@ -106,6 +112,7 @@ impl ToolContext {
             vm_isolation: VmIsolationStatus::HostBareMetal,
             session_tainted: false,
             enabled_skills: None,
+            pre_execute_hook: None,
             kill_rx,
         }
     }
@@ -142,6 +149,16 @@ impl ToolContext {
     #[must_use]
     pub fn with_enabled_skills(mut self, skills: BTreeSet<String>) -> Self {
         self.enabled_skills = Some(skills);
+        self
+    }
+
+    /// Attaches a hook invoked ONLY after policy returns `Allow`, immediately before `tool.execute`.
+    #[must_use]
+    pub fn with_pre_execute_hook<F>(mut self, hook: F) -> Self
+    where
+        F: Fn(&str, RiskClass) -> Result<(), String> + Send + Sync + 'static,
+    {
+        self.pre_execute_hook = Some(Arc::new(hook));
         self
     }
 
@@ -551,6 +568,13 @@ impl ToolRegistry {
         }
 
         let tool = tool_opt.ok_or_else(|| ToolError::ToolNotFound(proposal.tool_name.clone()))?;
+
+        if let Some(hook) = &ctx.pre_execute_hook {
+            let spec = tool.spec();
+            hook(&spec.name, spec.risk_class).map_err(|msg| {
+                ToolError::ExecutionFailed(format!("pre-execute hook failed: {msg}"))
+            })?;
+        }
 
         let mut output = tool.execute(ctx, &prepared).await?;
 

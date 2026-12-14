@@ -514,9 +514,18 @@ pub async fn resolve_approval(
 
         let approved_risk =
             effective_proposal_risk(&state, &record.approval.tool_name, &record.approval.proposal);
-        if matches!(approved_risk, RiskClass::Write | RiskClass::Destructive) {
-            state.create_bot_snapshot(&bot_id, &record.approval.tool_name)?;
-        }
+        let ctx = if matches!(approved_risk, RiskClass::Write | RiskClass::Destructive) {
+            let state_clone = state.clone();
+            let bot_id_clone = bot_id.clone();
+            ctx.with_pre_execute_hook(move |tool_name, _risk| {
+                state_clone
+                    .create_bot_snapshot(&bot_id_clone, tool_name)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            ctx
+        };
 
         let exec_res = if record.approval.tool_name.trim().eq_ignore_ascii_case("handoff") {
             execute_handoff_tool_proposal(
@@ -1229,12 +1238,21 @@ async fn process_tool_calls(
             }));
         }
 
-        // 3. Auto-snapshot the workspace before any Write or Destructive tool execution,
-        // then execute through ToolRegistry (which runs fail-closed PolicyEngine::evaluate),
-        // or intercept `handoff` for in-loop 1-hop Lead-to-Worker delegation.
-        if matches!(risk_class, RiskClass::Write | RiskClass::Destructive) {
-            state.create_bot_snapshot(bot_id, &tool_name)?;
-        }
+        // 3. Attach pre-execute workspace snapshot hook (fires ONLY after PolicyEngine::evaluate
+        // returns Allow, immediately before tool execution — never for Denied or WaitingApproval),
+        // then execute through ToolRegistry or intercept `handoff` for 1-hop Lead-to-Worker delegation.
+        let ctx = if matches!(risk_class, RiskClass::Write | RiskClass::Destructive) {
+            let state_clone = state.clone();
+            let bot_id_clone = bot_id.to_string();
+            ctx.with_pre_execute_hook(move |t_name, _risk| {
+                state_clone
+                    .create_bot_snapshot(&bot_id_clone, t_name)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            })
+        } else {
+            ctx
+        };
 
         let outcome_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
             execute_handoff_tool_proposal(

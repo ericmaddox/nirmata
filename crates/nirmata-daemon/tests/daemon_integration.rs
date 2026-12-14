@@ -3219,3 +3219,187 @@ async fn chat_session_persists_across_daemon_restart_and_clears_on_reset() {
     assert!(bot.tool_cards.is_empty());
     assert!(!bot.taint_state.is_tainted());
 }
+
+/// Verifies that pre-write snapshots fire ONLY immediately before actual execution
+/// (after policy Allow / human approval): denied or waiting-approval writes create 0 snapshots,
+/// and an approved write creates exactly 1 snapshot capturing the exact pre-execution state.
+#[tokio::test]
+async fn denied_write_creates_zero_snapshots_and_approved_write_creates_one() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("seed.txt"), "seed\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "snap-timing-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_write"],
+        &[],
+    );
+
+    // Trailing comma forces JSON repair -> policy returns Ask (WaitingApproval).
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-deny-write",
+            "file_write",
+            r#"{"path":"denied.txt","content":"should-not-write",}"#,
+        ),
+        ScriptedResponse::text("Understood, skipped denied write."),
+        ScriptedResponse::tool_call(
+            "tc-approve-write",
+            "file_write",
+            r#"{"path":"approved.txt","content":"approved-body",}"#,
+        ),
+        ScriptedResponse::text("Wrote approved.txt."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Trigger a write proposal that pauses for human approval.
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/snap-timing-bot/chat"))
+        .json(&json!({ "message": "Try writing denied.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let deny_token = match turn1 {
+        TurnResult::WaitingApproval { token_id, .. } => token_id,
+        other => panic!("expected WaitingApproval, got {other:?}"),
+    };
+
+    // Waiting for approval must NOT have created any snapshot yet.
+    let snaps_waiting: ListSnapshotsResponse = http
+        .get(format!("{base}/api/bots/snap-timing-bot/snapshots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snaps_waiting.snapshots.len(),
+        0,
+        "waiting-approval write must create 0 snapshots"
+    );
+
+    // 2. Deny the write proposal -> still 0 snapshots and file never created.
+    let denied_turn: TurnResult = http
+        .post(format!("{base}/api/approvals/{deny_token}/deny"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(denied_turn, TurnResult::Completed { .. }));
+    assert!(!ws.join("denied.txt").exists());
+
+    let snaps_after_deny: ListSnapshotsResponse = http
+        .get(format!("{base}/api/bots/snap-timing-bot/snapshots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snaps_after_deny.snapshots.len(),
+        0,
+        "denied write must create 0 snapshots"
+    );
+
+    // 3. Trigger a second write proposal, mutate workspace while waiting, then approve.
+    let turn2: TurnResult = http
+        .post(format!("{base}/api/bots/snap-timing-bot/chat"))
+        .json(&json!({ "message": "Write approved.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let approve_token = match turn2 {
+        TurnResult::WaitingApproval { token_id, .. } => token_id,
+        other => panic!("expected WaitingApproval, got {other:?}"),
+    };
+    assert_eq!(
+        http.get(format!("{base}/api/bots/snap-timing-bot/snapshots"))
+            .send()
+            .await
+            .unwrap()
+            .json::<ListSnapshotsResponse>()
+            .await
+            .unwrap()
+            .snapshots
+            .len(),
+        0
+    );
+
+    // Simulate an external edit while waiting for approval; the post-approval snapshot must capture it.
+    fs::write(ws.join("seed.txt"), "seed-updated-before-approval\n").unwrap();
+
+    let approved_turn: TurnResult = http
+        .post(format!("{base}/api/approvals/{approve_token}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(approved_turn, TurnResult::Completed { .. }));
+    assert_eq!(fs::read_to_string(ws.join("approved.txt")).unwrap(), "approved-body");
+
+    let snaps_after_approve: ListSnapshotsResponse = http
+        .get(format!("{base}/api/bots/snap-timing-bot/snapshots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        snaps_after_approve.snapshots.len(),
+        1,
+        "approved write must create exactly 1 snapshot immediately before execution"
+    );
+    assert_eq!(snaps_after_approve.snapshots[0].file_count, 1);
+
+    // Rolling back restores the exact pre-execution state (including the pre-approval edit to seed.txt)
+    // and removes approved.txt.
+    let snap_id = &snaps_after_approve.snapshots[0].id;
+    let rb: RollbackSnapshotResponse = http
+        .post(format!(
+            "{base}/api/bots/snap-timing-bot/snapshots/{snap_id}/rollback"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rb.ok);
+    assert_eq!(rb.removed_files, 1);
+    assert!(!ws.join("approved.txt").exists());
+    assert_eq!(
+        fs::read_to_string(ws.join("seed.txt")).unwrap(),
+        "seed-updated-before-approval\n"
+    );
+
+    server_handle.abort();
+}
