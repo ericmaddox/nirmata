@@ -645,17 +645,43 @@ pub async fn serve(
     serve_with_listener(state, listener)
 }
 
-/// Spawns the Axum daemon server on an existing [`TcpListener`], returning the bound
-/// [`SocketAddr`] and server task handle.
+/// Spawns the Axum daemon server and background scheduler ticker on an existing
+/// [`TcpListener`], returning the bound [`SocketAddr`] and server task handle.
 pub fn serve_with_listener(
     state: Arc<DaemonState>,
     listener: TcpListener,
 ) -> Result<(SocketAddr, JoinHandle<()>), DaemonError> {
     let addr = listener.local_addr()?;
+    let scheduler_state = Arc::clone(&state);
     let router = build_router(state);
     let handle = tokio::spawn(async move {
-        if let Err(err) = axum::serve(listener, router).await {
-            tracing::error!(error = %err, "nirmata daemon HTTP server terminated with error");
+        let scheduler_loop = async move {
+            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Skip the immediate t=0 tick so startup stays clean before ticking every 1s.
+            ticker.tick().await;
+            loop {
+                ticker.tick().await;
+                if scheduler_state.is_global_killed() {
+                    continue;
+                }
+                if let Err(err) = scheduler_state
+                    .scheduler
+                    .tick_due(Arc::clone(&scheduler_state), chrono::Utc::now())
+                    .await
+                {
+                    tracing::warn!(error = %err, "background scheduler tick failed");
+                }
+            }
+        };
+
+        tokio::select! {
+            res = axum::serve(listener, router) => {
+                if let Err(err) = res {
+                    tracing::error!(error = %err, "nirmata daemon HTTP server terminated with error");
+                }
+            }
+            () = scheduler_loop => {}
         }
     });
     Ok((addr, handle))

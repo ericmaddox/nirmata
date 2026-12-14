@@ -3668,3 +3668,98 @@ async fn content_extracted_readonly_auto_allows_when_clean_escalates_when_tainte
 
     server_handle.abort();
 }
+
+/// Regression test: `serve()` must actively tick `state.scheduler.tick_due` in the background
+/// so enabled schedules created via `POST /api/schedules` actually fire unattended without
+/// manual `tick_due` calls.
+#[tokio::test]
+async fn background_scheduler_loop_fires_due_schedule_unattended() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("status.txt"), "ok").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "sched-bg-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::text("Scheduled unattended check completed."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Create an enabled schedule via HTTP (never calling `tick_due` manually).
+    let created = http
+        .post(format!("{base}/api/schedules"))
+        .json(&json!({
+            "id": "bg-unattended-check",
+            "bot_id": "sched-bg-bot",
+            "prompt": "Run unattended status check.",
+            "interval_secs": 3600,
+            "enabled": true
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::OK);
+
+    // Poll up to 4 seconds for the background 1s scheduler loop to fire the due schedule.
+    let mut fired = false;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let list: Vec<serde_json::Value> = http
+            .get(format!("{base}/api/schedules?bot_id=sched-bg-bot"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if list
+            .iter()
+            .any(|s| s["id"] == "bg-unattended-check" && !s["last_run_utc"].is_null())
+        {
+            fired = true;
+            break;
+        }
+    }
+    assert!(
+        fired,
+        "expected background scheduler loop in serve() to fire due schedule unattended"
+    );
+
+    // Verify the scheduled turn actually ran and appended its assistant reply to the bot session.
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/sched-bg-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(session.messages.iter().any(|m| {
+        m.content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Scheduled unattended check completed.")
+    }));
+
+    server_handle.abort();
+}
