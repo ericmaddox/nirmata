@@ -1814,6 +1814,7 @@ mod tests {
             },
             tools: ToolsConfig {
                 enabled: vec!["browser_control".to_string()],
+                progressive_skills: true,
             },
             permissions: PermissionsConfig {
                 profile: PermissionProfile::PowerUser,

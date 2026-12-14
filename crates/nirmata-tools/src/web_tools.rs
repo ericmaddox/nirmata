@@ -1078,6 +1078,7 @@ mod tests {
             },
             tools: ToolsConfig {
                 enabled: vec!["web_search".to_string()],
+                progressive_skills: true,
             },
             permissions: PermissionsConfig {
                 profile: PermissionProfile::PowerUser,

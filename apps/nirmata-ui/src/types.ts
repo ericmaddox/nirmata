@@ -184,6 +184,11 @@ export interface WorkbenchState {
   reasoning_tokens: number;
   max_context_tokens: number;
   tokens_per_sec: number;
+  prefix_tokens?: number;
+  dynamic_tokens?: number;
+  skills_available?: number;
+  skills_loaded?: string[];
+  progressive_skills?: boolean;
 }
 
 export interface BotSessionResponse {

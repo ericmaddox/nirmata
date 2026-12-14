@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileDiff,
   Globe,
+  Layers,
   RefreshCw,
   ScrollText,
   ShieldAlert,
@@ -149,6 +150,8 @@ export function RightWorkbench({
   const reasoningTokens = workbench?.reasoning_tokens ?? 0;
   const maxContext = workbench?.max_context_tokens ?? 0;
   const tokPerSec = workbench?.tokens_per_sec ?? 0;
+  const prefixTokens = workbench?.prefix_tokens ?? 0;
+  const dynamicTokens = workbench?.dynamic_tokens ?? 0;
 
   const totalTokens = promptTokens + completionTokens + reasoningTokens;
   const pctTotal =
@@ -244,6 +247,29 @@ export function RightWorkbench({
             <span>Reasoning</span>
             <span className="legend-val mono">
               {formatNumber(reasoningTokens)}
+            </span>
+          </span>
+        </div>
+
+        <div className="token-cache-row tabular">
+          <span
+            className="token-cache-item"
+            title="Estimated stable prefix tokens eligible for KV prefix caching"
+          >
+            <Layers size={11} strokeWidth={1.6} aria-hidden="true" />
+            <span>Prefix (cached):</span>
+            <span className="legend-val mono">
+              ~{formatNumber(prefixTokens)} tok
+            </span>
+          </span>
+          <span className="token-cache-sep" aria-hidden="true" />
+          <span
+            className="token-cache-item"
+            title="Estimated per-turn dynamic context tokens"
+          >
+            <span>Dynamic:</span>
+            <span className="legend-val mono">
+              ~{formatNumber(dynamicTokens)} tok
             </span>
           </span>
         </div>

@@ -674,6 +674,7 @@ export function App() {
         <LeftRoster
           bots={bots}
           selectedBotId={selectedBotId}
+          workbench={activeSession?.workbench ?? null}
           createDrawerOpen={createDrawerOpen}
           onSelectBot={setSelectedBotId}
           onToggleCreateDrawer={() => setCreateDrawerOpen((prev) => !prev)}

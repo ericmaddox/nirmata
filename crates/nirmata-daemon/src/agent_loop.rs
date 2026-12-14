@@ -22,7 +22,7 @@ use uuid::Uuid;
 use crate::error::DaemonError;
 use crate::state::{
     BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval,
-    PendingApprovalRecord, ToolCard,
+    PendingApprovalRecord, PromptLayerStats, ToolCard,
 };
 
 /// Maximum number of characters included in a [`FileDiff`] preview.
@@ -62,6 +62,189 @@ pub enum TurnResult {
     },
 }
 
+/// Deterministic 4-layer prompt decomposition designed to maximize KV-cache prefix reuse.
+///
+/// - **Layer 0 (Static Prefix):** Core harness rules + `SOUL.md`
+/// - **Layer 1 (Static Prefix):** Available tools + compact Skill Index (or inlined skills when
+///   `tools.progressive_skills == false`)
+/// - **Layer 2 (Semi-static):** Promoted memory block + Lead available workers roster
+/// - **Layer 3 (Dynamic):** Live conversation turns (`bot.messages`) & JIT `load_skill` / tool outputs
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LayeredSystemPrompt {
+    /// Layer 0 (Static Prefix): Core harness rules + `SOUL.md`.
+    pub layer0_static_identity: String,
+    /// Layer 1 (Static Prefix): Available tools + compact Skill Index (or inlined skill bodies).
+    pub layer1_static_capabilities: String,
+    /// Layer 2 (Semi-static): Promoted memory block + Lead available workers roster.
+    pub layer2_semi_static: String,
+}
+
+impl LayeredSystemPrompt {
+    /// Returns the byte-stable static prefix (`Layer 0 + Layer 1`) for KV-cache prefix hits.
+    #[must_use]
+    pub fn static_prefix(&self) -> String {
+        join_non_empty(&[&self.layer0_static_identity, &self.layer1_static_capabilities])
+    }
+
+    /// Returns the complete system prompt (`Layer 0 + Layer 1 + Layer 2`).
+    #[must_use]
+    pub fn full_system_prompt(&self) -> String {
+        join_non_empty(&[
+            &self.layer0_static_identity,
+            &self.layer1_static_capabilities,
+            &self.layer2_semi_static,
+        ])
+    }
+}
+
+fn join_non_empty(parts: &[&str]) -> String {
+    parts
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// Deterministic `chars / 4` (ceiling) token estimator used for prompt-layer telemetry.
+#[must_use]
+pub(crate) fn estimate_tokens(text: &str) -> usize {
+    text.chars().count().div_ceil(4)
+}
+
+/// Builds the 4-layer deterministic system prompt components (Layers 0, 1, and 2;
+/// Layer 3 is the live `bot.messages` history).
+///
+/// **Security invariant:** `Untrusted` memory entries are NEVER injected into the
+/// authoritative system prompt.
+#[must_use]
+pub fn build_layered_system_prompt(
+    bot: &BotRuntime,
+    available_workers: &[(String, String)],
+) -> LayeredSystemPrompt {
+    // Layer 0 (Static Prefix): Core harness rules + SOUL.md.
+    let mut layer0_parts = vec![
+        "# Workspace Rules\n\nUse relative paths (for example `README.md`, `test.txt`, or `.`) for files inside your workspace. Only call tools when the user's request actually requires reading, editing, searching, or running something; answer greetings and general conversation directly in plain text without calling tools."
+            .to_string(),
+    ];
+    if !bot.folder.soul.trim().is_empty() {
+        layer0_parts.push(bot.folder.soul.trim().to_string());
+    }
+    let layer0_static_identity = layer0_parts.join("\n\n");
+
+    // Layer 1 (Static Prefix): Available tools + Skill Index (or full skills when opt-out).
+    let mut layer1_parts = Vec::new();
+
+    let mut sorted_tools = effective_enabled_tools(bot, None);
+    sorted_tools.sort();
+    sorted_tools.dedup();
+    if !sorted_tools.is_empty() {
+        let tool_lines: Vec<String> = sorted_tools.iter().map(|t| format!("- {t}")).collect();
+        layer1_parts.push(format!("# Available Tools\n\n{}", tool_lines.join("\n")));
+    }
+
+    let enabled_skills: Vec<&nirmata_core::SkillFile> = bot
+        .folder
+        .skills
+        .iter()
+        .filter(|skill| {
+            let enabled = bot
+                .skill_toggles
+                .get(&skill.name)
+                .copied()
+                .unwrap_or(skill.enabled);
+            enabled && !skill.content.trim().is_empty()
+        })
+        .collect();
+
+    if !enabled_skills.is_empty() {
+        if bot.folder.config.tools.progressive_skills {
+            let index_lines: Vec<String> = enabled_skills
+                .iter()
+                .map(|skill| format!("- {}: {}", skill.name, skill.summary()))
+                .collect();
+            layer1_parts.push(format!(
+                "# Available Skills\n\nThe following skills are available on demand. Call the `load_skill` tool with `{{\"name\": \"<skill_name>\"}}` whenever a task requires a skill's full instructions:\n\n{}",
+                index_lines.join("\n")
+            ));
+        } else {
+            let full_skills: Vec<String> = enabled_skills
+                .iter()
+                .map(|skill| format!("## Skill: {}\n{}", skill.name, skill.content.trim()))
+                .collect();
+            layer1_parts.push(format!("# Enabled Skills\n\n{}", full_skills.join("\n\n")));
+        }
+    }
+    let layer1_static_capabilities = layer1_parts.join("\n\n");
+
+    // Layer 2 (Semi-static): Promoted memory block + Lead available workers roster.
+    let mut layer2_parts = Vec::new();
+
+    let promoted = bot.memory.promoted_entries();
+    if !promoted.is_empty() {
+        let mem_lines: Vec<String> = promoted
+            .iter()
+            .map(|entry| format!("- {}", entry.content.trim()))
+            .collect();
+        layer2_parts.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
+    }
+
+    if bot.folder.config.bot.role == BotRole::Lead && !available_workers.is_empty() {
+        let worker_lines: Vec<String> = available_workers
+            .iter()
+            .map(|(id, desc)| format!("- {id}: {desc}"))
+            .collect();
+        layer2_parts.push(format!(
+            "# Available Workers\n\n{}\n\nUse the `handoff` tool with `to_bot` and `assignment` to delegate tasks to a worker and review their evidenced result.",
+            worker_lines.join("\n")
+        ));
+    }
+    let layer2_semi_static = layer2_parts.join("\n\n");
+
+    LayeredSystemPrompt {
+        layer0_static_identity,
+        layer1_static_capabilities,
+        layer2_semi_static,
+    }
+}
+
+/// Computes deterministic [`PromptLayerStats`] for `bot` using `chars / 4` token estimation
+/// for the static prefix (Layer 0 + Layer 1) vs. dynamic layers (Layer 2 + Layer 3).
+#[must_use]
+pub(crate) fn compute_prompt_layer_stats(
+    bot: &BotRuntime,
+    available_workers: &[(String, String)],
+) -> PromptLayerStats {
+    let layered = build_layered_system_prompt(bot, available_workers);
+    let prefix_tokens = estimate_tokens(&layered.static_prefix());
+
+    let mut dynamic_chars = layered.layer2_semi_static.chars().count();
+    for msg in &bot.messages {
+        if let Some(ref content) = msg.content {
+            dynamic_chars = dynamic_chars.saturating_add(content.chars().count());
+        }
+        if let Some(ref calls) = msg.tool_calls {
+            for call in calls {
+                dynamic_chars = dynamic_chars
+                    .saturating_add(call.function.name.chars().count())
+                    .saturating_add(call.function.arguments.chars().count());
+            }
+        }
+    }
+    let dynamic_tokens = dynamic_chars.div_ceil(4);
+
+    let skills_available = bot.enabled_skill_names().len();
+    let skills_loaded: Vec<String> = bot.loaded_skills.iter().cloned().collect();
+
+    PromptLayerStats {
+        prefix_tokens,
+        dynamic_tokens,
+        skills_available,
+        skills_loaded,
+        progressive_skills: bot.folder.config.tools.progressive_skills,
+    }
+}
+
 /// Builds the system prompt for a bot from `SOUL.md`, enabled `skills/*.md`, and
 /// `Promoted` entries from its [`nirmata_core::PrivateMemoryStore`].
 ///
@@ -79,53 +262,7 @@ pub(crate) fn build_system_prompt_with_workers(
     bot: &BotRuntime,
     available_workers: &[(String, String)],
 ) -> String {
-    let mut sections = Vec::new();
-
-    if !bot.folder.soul.trim().is_empty() {
-        sections.push(bot.folder.soul.trim().to_string());
-    }
-
-    let mut active_skills = Vec::new();
-    for skill in &bot.folder.skills {
-        let enabled = bot
-            .skill_toggles
-            .get(&skill.name)
-            .copied()
-            .unwrap_or(skill.enabled);
-        if enabled && !skill.content.trim().is_empty() {
-            active_skills.push(format!("## Skill: {}\n{}", skill.name, skill.content.trim()));
-        }
-    }
-    if !active_skills.is_empty() {
-        sections.push(format!("# Enabled Skills\n\n{}", active_skills.join("\n\n")));
-    }
-
-    let promoted = bot.memory.promoted_entries();
-    if !promoted.is_empty() {
-        let mem_lines: Vec<String> = promoted
-            .iter()
-            .map(|entry| format!("- {}", entry.content.trim()))
-            .collect();
-        sections.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
-    }
-
-    if bot.folder.config.bot.role == BotRole::Lead && !available_workers.is_empty() {
-        let worker_lines: Vec<String> = available_workers
-            .iter()
-            .map(|(id, desc)| format!("- {id}: {desc}"))
-            .collect();
-        sections.push(format!(
-            "# Available Workers\n\n{}\n\nUse the `handoff` tool with `to_bot` and `assignment` to delegate tasks to a worker and review their evidenced result.",
-            worker_lines.join("\n")
-        ));
-    }
-
-    sections.push(
-        "# Workspace Rules\n\nUse relative paths (for example `README.md`, `test.txt`, or `.`) for files inside your workspace. Only call tools when the user's request actually requires reading, editing, searching, or running something; answer greetings and general conversation directly in plain text without calling tools."
-            .to_string(),
-    );
-
-    sections.join("\n\n")
+    build_layered_system_prompt(bot, available_workers).full_system_prompt()
 }
 
 /// Collects a sorted `(bot_id, one_line_description)` list of all loaded [`BotRole::Worker`]
@@ -580,10 +717,8 @@ async fn drive_agent_loop(
             let mut tool_calls = msg.tool_calls.clone().unwrap_or_default();
             if tool_calls.is_empty() {
                 if let Some(ref content) = msg.content {
-                    let allowed_names: Vec<String> = tool_scope_override
-                        .as_ref()
-                        .unwrap_or(&bot.folder.config.tools.enabled)
-                        .clone();
+                    let allowed_names =
+                        effective_enabled_tools(&bot, tool_scope_override.as_deref());
                     if let Some(extracted) = extract_content_tool_call(content, &allowed_names) {
                         tool_calls.push(extracted);
                         msg.tool_calls = Some(tool_calls.clone());
@@ -591,6 +726,7 @@ async fn drive_agent_loop(
                 }
             }
             bot.messages.push(msg.clone());
+            bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
 
             if tool_calls.is_empty() && !overnight_mode {
                 bot.status = BotStatus::Idle;
@@ -1448,8 +1584,20 @@ fn record_executed_output(
             bot.workbench.browser_screenshot_b64 = Some(b64.clone());
         }
 
+        if output.success && tool_name.trim().eq_ignore_ascii_case("load_skill") {
+            if let Some(skill_name) = args
+                .get("name")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                bot.loaded_skills.insert(skill_name.to_string());
+            }
+        }
+
         bot.upsert_tool_card(card.clone());
         bot.messages.push(tool_msg.clone());
+        bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &[]);
 
         // 4. LoopBreaker: reset on success; on failure #2 emit PremiseCheckTriggered.
         if output.success {
@@ -2039,6 +2187,14 @@ fn effective_enabled_tools(bot: &BotRuntime, scope_override: Option<&[String]>) 
             });
         }
     }
+    if bot.folder.config.tools.progressive_skills
+        && !bot.enabled_skill_names().is_empty()
+        && !enabled
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case("load_skill"))
+    {
+        enabled.push("load_skill".to_string());
+    }
     enabled
 }
 
@@ -2116,6 +2272,11 @@ allowed_paths = ["{ws_escaped}"]
         let ws = tmp.path().join("ws");
         fs::create_dir_all(&ws).unwrap();
         let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+        fs::write(
+            bot_dir.join("skills").join("rust.md"),
+            "---\nname: rust\ndescription: Rust engineering standards\n---\n\n# Rust Skill\nAlways run clippy.\nDetailed multi-line checklist only loaded on demand.",
+        )
+        .unwrap();
 
         let folder = BotFolder::load(&bot_dir).unwrap();
         let mut rt = BotRuntime::from_folder(folder, ws).unwrap();
@@ -2133,16 +2294,76 @@ allowed_paths = ["{ws_escaped}"]
             )
             .unwrap();
 
+        // Default progressive_skills = true: Layer 1 includes compact skill index and load_skill hint,
+        // without dumping the full skill body upfront.
         let prompt = build_system_prompt(&rt);
         assert!(prompt.contains("You are a Rust worker."));
-        assert!(prompt.contains("Always run clippy."));
+        assert!(prompt.contains("- rust: Rust engineering standards"));
+        assert!(prompt.contains("load_skill"));
+        assert!(!prompt.contains("Detailed multi-line checklist only loaded on demand."));
         assert!(prompt.contains("Promoted user rule"));
         assert!(!prompt.contains("Untrusted tool injection"));
 
         // Disabling the skill removes it from the system prompt.
         rt.skill_toggles.insert("rust".to_string(), false);
         let prompt_disabled = build_system_prompt(&rt);
-        assert!(!prompt_disabled.contains("Always run clippy."));
+        assert!(!prompt_disabled.contains("- rust: Rust engineering standards"));
+
+        // Non-progressive mode (progressive_skills = false) inlines full skill bodies as before.
+        rt.skill_toggles.insert("rust".to_string(), true);
+        rt.folder.config.tools.progressive_skills = false;
+        let prompt_inline = build_system_prompt(&rt);
+        assert!(prompt_inline.contains("# Enabled Skills"));
+        assert!(prompt_inline.contains("Always run clippy."));
+        assert!(prompt_inline.contains("Detailed multi-line checklist only loaded on demand."));
+    }
+
+    #[test]
+    fn static_prefix_layer0_and_layer1_are_byte_identical_across_turns() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read", "file_edit"]);
+        fs::write(
+            bot_dir.join("skills").join("rust.md"),
+            "---\ndescription: Rust engineering standards\n---\n\nFull body text.",
+        )
+        .unwrap();
+
+        let folder = BotFolder::load(&bot_dir).unwrap();
+        let mut rt = BotRuntime::from_folder(folder, ws).unwrap();
+
+        let turn1 = build_layered_system_prompt(&rt, &[]);
+        let prefix1 = turn1.static_prefix();
+        let stats1 = compute_prompt_layer_stats(&rt, &[]);
+        assert!(stats1.prefix_tokens > 0);
+        assert_eq!(stats1.skills_available, 1);
+        assert!(stats1.skills_loaded.is_empty());
+        assert!(stats1.progressive_skills);
+
+        // Simulate Turn 2: add user/assistant messages, a JIT load_skill output, and promoted memory.
+        rt.messages.push(ChatMessage::user("Audit my crate"));
+        rt.messages.push(ChatMessage::tool_result(
+            "tc-1",
+            "load_skill",
+            r#"{"name":"rust","description":"Rust engineering standards","content":"Full body text."}"#,
+        ));
+        rt.loaded_skills.insert("rust".to_string());
+        rt.memory
+            .add("New promoted fact", MemoryProvenance::UserDirect, vec![])
+            .unwrap();
+
+        let turn2 = build_layered_system_prompt(&rt, &[]);
+        let prefix2 = turn2.static_prefix();
+        let stats2 = compute_prompt_layer_stats(&rt, &[]);
+
+        // Layer 0 + Layer 1 static prefix MUST be byte-identical across turns for KV-cache hits.
+        assert_eq!(prefix1, prefix2);
+        assert_eq!(stats1.prefix_tokens, stats2.prefix_tokens);
+        assert!(stats2.dynamic_tokens > stats1.dynamic_tokens);
+        assert_eq!(stats2.skills_loaded, vec!["rust".to_string()]);
+        // Full system prompt starts with the exact static prefix.
+        assert!(turn2.full_system_prompt().starts_with(&prefix2));
     }
 
     #[tokio::test]

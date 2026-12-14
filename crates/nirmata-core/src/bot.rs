@@ -18,6 +18,12 @@ pub const DEFAULT_MAX_REFILLS: u32 = 2;
 pub const DEFAULT_DAILY_ACTION_CAP: u32 = 200;
 /// Default maximum consecutive failures before halting.
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+/// Maximum length (in Unicode scalar values) of a single-line skill description summary.
+pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 160;
+
+const fn default_true() -> bool {
+    true
+}
 
 const fn default_max_context_tokens() -> usize {
     DEFAULT_MAX_CONTEXT_TOKENS
@@ -84,11 +90,24 @@ pub struct ModelConfig {
 }
 
 /// `[tools]` section of `bot.toml`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolsConfig {
     /// Explicit allowlist of enabled tool names.
     #[serde(default)]
     pub enabled: Vec<String>,
+    /// Whether skills are disclosed progressively via a compact index + `load_skill` tool.
+    /// Defaults to `true` for backward compatibility and KV-cache prefix optimization.
+    #[serde(default = "default_true")]
+    pub progressive_skills: bool,
+}
+
+impl Default for ToolsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: Vec::new(),
+            progressive_skills: true,
+        }
+    }
 }
 
 /// `[permissions]` section of `bot.toml`.
@@ -327,6 +346,138 @@ fn validate_allowlist_host(entry: &str) -> Result<(), CoreError> {
     Ok(())
 }
 
+/// Validates a skill name strictly (fail-closed).
+///
+/// Only non-empty ASCII alphanumeric, `-`, and `_` characters are permitted (1..=128 chars).
+/// Rejects path traversal (`..`), path separators (`/` and `\`), null bytes, whitespace,
+/// dots, and empty strings.
+#[must_use]
+pub fn validate_skill_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 128
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Parsed metadata and Markdown body for a `skills/*.md` document.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SkillMetadata {
+    /// Canonical skill name (filename stem).
+    pub name: String,
+    /// Concise single-line description (<= 160 chars) for progressive skill disclosure.
+    pub description: String,
+    /// Markdown body of the skill with optional YAML frontmatter stripped.
+    pub body: String,
+}
+
+/// Truncates a single-line summary string cleanly to at most `max_chars` Unicode scalar values.
+fn truncate_summary(input: &str, max_chars: usize) -> String {
+    let normalized: String = input.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut chars = normalized.chars();
+    let head: String = chars.by_ref().take(max_chars).collect();
+    if chars.next().is_some() {
+        let mut out: String = head
+            .chars()
+            .take(max_chars.saturating_sub(3))
+            .collect();
+        out.push_str("...");
+        out
+    } else {
+        head
+    }
+}
+
+/// Strips matching single or double quotes from a YAML scalar value.
+fn unquote_yaml_scalar(value: &str) -> &str {
+    let trimmed = value.trim();
+    if trimmed.len() >= 2 {
+        let bytes = trimmed.as_bytes();
+        if (bytes[0] == b'"' && bytes[trimmed.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[trimmed.len() - 1] == b'\'')
+        {
+            return &trimmed[1..trimmed.len() - 1];
+        }
+    }
+    trimmed
+}
+
+/// Parses optional YAML frontmatter (`---\nname: ...\ndescription: ...\n---`) at the top of a
+/// `skills/*.md` file and returns `(description, body)`.
+///
+/// If no frontmatter `description` is present, falls back cleanly to the first non-empty,
+/// non-heading (`#`) line (or heading text stripped of `#` if only headings exist), truncated
+/// to `<= 160` characters.
+#[must_use]
+pub fn parse_skill_frontmatter(name: &str, raw: &str) -> (String, String) {
+    let normalized = raw.trim_start_matches('\u{feff}').replace("\r\n", "\n");
+    let mut frontmatter_desc: Option<String> = None;
+    let body_str: &str;
+
+    if let Some(after_open) = normalized.strip_prefix("---\n") {
+        let mut closing_offset: Option<(usize, usize)> = None;
+        let mut offset = 0usize;
+        for line in after_open.split_inclusive('\n') {
+            let trimmed = line.trim();
+            if trimmed == "---" {
+                closing_offset = Some((offset, offset + line.len()));
+                break;
+            }
+            offset += line.len();
+        }
+        if closing_offset.is_none() && after_open[offset..].trim() == "---" {
+            closing_offset = Some((offset, after_open.len()));
+        }
+
+        if let Some((fm_end, body_start)) = closing_offset {
+            let fm_block = &after_open[..fm_end];
+            for line in fm_block.lines() {
+                let line = line.trim();
+                if line.is_empty() || line.starts_with('#') {
+                    continue;
+                }
+                if let Some((key, val)) = line.split_once(':') {
+                    if key.trim().eq_ignore_ascii_case("description") {
+                        let cleaned = unquote_yaml_scalar(val).trim();
+                        if !cleaned.is_empty() {
+                            frontmatter_desc = Some(cleaned.to_string());
+                        }
+                    }
+                }
+            }
+            body_str = after_open[body_start..].trim();
+        } else {
+            body_str = normalized.trim();
+        }
+    } else {
+        body_str = normalized.trim();
+    }
+
+    let description = if let Some(desc) = frontmatter_desc {
+        truncate_summary(&desc, MAX_SKILL_DESCRIPTION_CHARS)
+    } else {
+        let first_body_line = body_str
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'));
+
+        let fallback = if let Some(line) = first_body_line {
+            line
+        } else {
+            body_str
+                .lines()
+                .map(str::trim)
+                .find(|line| !line.is_empty())
+                .map(|line| line.trim_start_matches('#').trim())
+                .filter(|line| !line.is_empty())
+                .unwrap_or(name)
+        };
+        truncate_summary(fallback, MAX_SKILL_DESCRIPTION_CHARS)
+    };
+
+    (description, body_str.to_string())
+}
+
 /// A Markdown skill file loaded from a bot's `skills/` directory.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SkillFile {
@@ -338,6 +489,26 @@ pub struct SkillFile {
     pub content: String,
     /// Whether this skill is currently enabled.
     pub enabled: bool,
+}
+
+impl SkillFile {
+    /// Parses optional YAML frontmatter and returns [`SkillMetadata`] (name, <=160-char
+    /// single-line description, and Markdown body).
+    #[must_use]
+    pub fn metadata(&self) -> SkillMetadata {
+        let (description, body) = parse_skill_frontmatter(&self.name, &self.content);
+        SkillMetadata {
+            name: self.name.clone(),
+            description,
+            body,
+        }
+    }
+
+    /// Returns a concise single-line summary description (<= 160 chars) for this skill.
+    #[must_use]
+    pub fn summary(&self) -> String {
+        parse_skill_frontmatter(&self.name, &self.content).0
+    }
 }
 
 /// Loaded on-disk representation of a Nirmata bot folder.
@@ -668,5 +839,100 @@ network_allowlist = ["docs.rs"]
         fs::write(dir.path().join("bot.toml"), sample_worker_toml()).unwrap();
         let err = BotFolder::load(dir.path()).unwrap_err();
         assert!(matches!(err, CoreError::NotFound(_)));
+    }
+
+    #[test]
+    fn progressive_skills_defaults_to_true_and_supports_opt_out() {
+        let cfg = BotConfig::from_toml_str(sample_worker_toml()).unwrap();
+        assert!(cfg.tools.progressive_skills);
+        assert!(ToolsConfig::default().progressive_skills);
+
+        let opt_out = r#"
+[bot]
+id = "legacy-1"
+name = "Legacy Bot"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5:14b"
+
+[tools]
+enabled = ["read_file"]
+progressive_skills = false
+
+[permissions]
+profile = "read_only"
+"#;
+        let cfg_opt_out = BotConfig::from_toml_str(opt_out).unwrap();
+        assert!(!cfg_opt_out.tools.progressive_skills);
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_extracts_description_and_body() {
+        let raw = "---\nname: rust-audit\ndescription: \"Audit Rust crates for unsafe code and clippy warnings.\"\n---\n\n# Rust Audit\nRun `cargo clippy -- -D warnings`.\n";
+        let (desc, body) = parse_skill_frontmatter("rust-audit", raw);
+        assert_eq!(
+            desc,
+            "Audit Rust crates for unsafe code and clippy warnings."
+        );
+        assert_eq!(body, "# Rust Audit\nRun `cargo clippy -- -D warnings`.");
+    }
+
+    #[test]
+    fn parse_skill_frontmatter_falls_back_cleanly_and_truncates() {
+        // Fallback to first non-empty, non-heading line.
+        let no_fm = "# Rust Skill\n\nAlways run clippy with -D warnings before committing.\nSecond line.";
+        let (desc, body) = parse_skill_frontmatter("rust", no_fm);
+        assert_eq!(
+            desc,
+            "Always run clippy with -D warnings before committing."
+        );
+        assert_eq!(body, no_fm);
+
+        // Heading-only fallback strips leading `#`.
+        let heading_only = "## Security Checklist\n";
+        let (desc_h, _) = parse_skill_frontmatter("sec", heading_only);
+        assert_eq!(desc_h, "Security Checklist");
+
+        // Long line is truncated to <= 160 chars with ellipsis.
+        let long_line = "a".repeat(220);
+        let (desc_long, _) = parse_skill_frontmatter("long", &long_line);
+        assert_eq!(desc_long.chars().count(), MAX_SKILL_DESCRIPTION_CHARS);
+        assert!(desc_long.ends_with("..."));
+
+        // Empty content falls back to skill name.
+        let (desc_empty, body_empty) = parse_skill_frontmatter("fallback-name", "   \n  ");
+        assert_eq!(desc_empty, "fallback-name");
+        assert!(body_empty.is_empty());
+    }
+
+    #[test]
+    fn validate_skill_name_enforces_strict_charset_and_rejects_traversal() {
+        for valid in ["rust", "code-review", "audit_v2", "A1_b-2", "0"] {
+            assert!(
+                validate_skill_name(valid),
+                "expected '{valid}' to be valid"
+            );
+        }
+        for invalid in [
+            "",
+            "..",
+            ".",
+            "../bot.toml",
+            "..\\bot.toml",
+            "foo/bar",
+            "foo\\bar",
+            "skill\0name",
+            "rust.md",
+            "has space",
+            "skill:1",
+        ] {
+            assert!(
+                !validate_skill_name(invalid),
+                "expected '{invalid}' to be rejected"
+            );
+        }
     }
 }

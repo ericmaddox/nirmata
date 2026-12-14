@@ -554,6 +554,7 @@ async fn create_bot_handler(
                 .map(|t| t.trim().to_string())
                 .filter(|t| !t.is_empty())
                 .collect(),
+            progressive_skills: true,
         },
         permissions: PermissionsConfig {
             profile: req.profile,

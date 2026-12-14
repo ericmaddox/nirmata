@@ -1,9 +1,10 @@
 import { Loader2, OctagonX, Plus, RotateCcw, ShieldAlert } from "lucide-react";
-import type { BotSummary } from "../types";
+import type { BotSummary, WorkbenchState } from "../types";
 
 interface LeftRosterProps {
   bots: BotSummary[];
   selectedBotId: string | null;
+  workbench: WorkbenchState | null;
   createDrawerOpen: boolean;
   onSelectBot: (botId: string) => void;
   onToggleCreateDrawer: () => void;
@@ -34,6 +35,7 @@ function formatStatusLabel(status: BotSummary["status"]): string {
 export function LeftRoster({
   bots,
   selectedBotId,
+  workbench,
   createDrawerOpen,
   onSelectBot,
   onToggleCreateDrawer,
@@ -48,6 +50,13 @@ export function LeftRoster({
   const skillEntries = selectedBot
     ? Object.entries(selectedBot.skills).sort(([a], [b]) => a.localeCompare(b))
     : [];
+  const isProgressiveSkills = Boolean(workbench?.progressive_skills);
+  const skillsLoaded = workbench?.skills_loaded ?? [];
+  const skillsLoadedSet = new Set(skillsLoaded);
+  const hasDisclosureStats =
+    selectedBot !== null &&
+    (isProgressiveSkills || workbench?.skills_available !== undefined);
+  const skillsAvailable = workbench?.skills_available ?? skillEntries.length;
 
   return (
     <aside className="col-left">
@@ -191,8 +200,27 @@ export function LeftRoster({
 
       <div className="sidebar-section skills-section">
         <div className="section-header">
-          <span className="section-label">Skills</span>
-          <span className="section-count tabular">{skillEntries.length}</span>
+          <div className="section-header-title">
+            <span className="section-label">Skills</span>
+            {selectedBot && isProgressiveSkills && (
+              <span
+                className="skills-progressive-badge"
+                title="Progressive disclosure active — full skill instructions load on demand via load_skill"
+              >
+                Progressive
+              </span>
+            )}
+          </div>
+          {hasDisclosureStats ? (
+            <span
+              className="section-count tabular"
+              title={`${skillsLoaded.length} of ${skillsAvailable} available skills loaded into context`}
+            >
+              {skillsLoaded.length} / {skillsAvailable} loaded
+            </span>
+          ) : (
+            <span className="section-count tabular">{skillEntries.length}</span>
+          )}
         </div>
 
         <div className="skills-list">
@@ -206,13 +234,24 @@ export function LeftRoster({
             skillEntries.map(([skillName, enabled]) => {
               const toggleKey = `${selectedBot.id}:${skillName}`;
               const busy = togglingSkillKey === toggleKey;
+              const isLoaded = skillsLoadedSet.has(skillName);
               return (
                 <label
                   key={skillName}
                   className={`skill-row ${busy ? "skill-row-busy" : ""}`}
                 >
-                  <span className="skill-name mono" title={skillName}>
-                    {skillName}
+                  <span className="skill-name-group">
+                    <span className="skill-name mono" title={skillName}>
+                      {skillName}
+                    </span>
+                    {isLoaded && (
+                      <span
+                        className="skill-loaded-pill"
+                        title="Loaded into session context via load_skill"
+                      >
+                        Loaded
+                      </span>
+                    )}
                   </span>
                   <button
                     type="button"

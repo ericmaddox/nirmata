@@ -1099,6 +1099,7 @@ mod tests {
             },
             tools: ToolsConfig {
                 enabled: vec!["file_read".to_string(), "shell".to_string()],
+                progressive_skills: true,
             },
             permissions: PermissionsConfig {
                 profile: PermissionProfile::WorkspaceWriter,

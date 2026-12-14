@@ -361,6 +361,7 @@ fn make_worker_config(allowed_paths: Vec<PathBuf>, enabled_tools: Vec<String>) -
         },
         tools: ToolsConfig {
             enabled: enabled_tools,
+            progressive_skills: true,
         },
         permissions: PermissionsConfig {
             profile: PermissionProfile::WorkspaceWriter,

@@ -167,11 +167,16 @@ impl PolicyEngine {
         }
 
         // 2. Enforce explicit tool allowlist (`bot_config.tools.enabled`).
-        let tool_enabled = bot_config
-            .tools
-            .enabled
-            .iter()
-            .any(|t| t.trim().eq_ignore_ascii_case(&tool_norm));
+        // `load_skill` is a safe built-in ReadOnly tool allowed for both Worker and Lead bots
+        // without requiring explicit opt-in in `bot.toml` (fail-closed skill name & enablement
+        // checks are enforced by `LoadSkillTool`).
+        let is_builtin_readonly = tool_norm == "load_skill";
+        let tool_enabled = is_builtin_readonly
+            || bot_config
+                .tools
+                .enabled
+                .iter()
+                .any(|t| t.trim().eq_ignore_ascii_case(&tool_norm));
         if !tool_enabled {
             return Ok(PolicyDecision::Deny {
                 reason: format!(
@@ -432,8 +437,8 @@ fn classify_tool_proposal(
 ) -> Result<(RiskClass, bool, String), PolicyError> {
     match tool_norm {
         "read_file" | "file_read" | "list_dir" | "search_files" | "grep" | "rg" | "glob" | "stat"
-        | "handoff" | "dispatch_handoff" | "memory_read" | "tool_search" | "git_status"
-        | "git_diff" | "git_log" => Ok((
+        | "handoff" | "dispatch_handoff" | "memory_read" | "tool_search" | "load_skill"
+        | "git_status" | "git_diff" | "git_log" => Ok((
             RiskClass::ReadOnly,
             false,
             format!("read-only tool '{tool_norm}'"),
@@ -793,6 +798,7 @@ mod tests {
             },
             tools: ToolsConfig {
                 enabled: enabled_tools.into_iter().map(String::from).collect(),
+                progressive_skills: true,
             },
             permissions: PermissionsConfig {
                 profile,
@@ -1802,5 +1808,49 @@ mod tests {
         assert!(engine
             .evaluate_with_context(&cfg, &bot_dir, &disallowed_fetch, tainted_ctx, None)
             .is_deny());
+    }
+
+    #[test]
+    fn load_skill_allowed_for_worker_and_lead_as_builtin_readonly() {
+        let dir = TempDir::new().unwrap();
+        let bot_dir = dir.path().join("bot");
+        fs::create_dir_all(&bot_dir).unwrap();
+        let engine = PolicyEngine::new();
+
+        let proposal = ToolProposal {
+            tool_name: "load_skill".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"name": "rust"}),
+            is_repaired: false,
+        };
+
+        // Worker with ReadOnly profile and empty tools.enabled is still allowed `load_skill`.
+        let worker_cfg = make_bot_config(
+            "worker-ro",
+            BotRole::Worker,
+            PermissionProfile::ReadOnly,
+            vec![],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            engine.evaluate(&worker_cfg, &bot_dir, &proposal, false, None),
+            PolicyDecision::Allow
+        );
+
+        // Lead coordinator with no shell/write permissions is also allowed `load_skill`.
+        let lead_cfg = make_bot_config(
+            "lead-1",
+            BotRole::Lead,
+            PermissionProfile::LeadCoordinator,
+            vec!["handoff"],
+            vec![],
+            vec![],
+        );
+        assert_eq!(
+            engine.evaluate(&lead_cfg, &bot_dir, &proposal, false, None),
+            PolicyDecision::Allow
+        );
     }
 }

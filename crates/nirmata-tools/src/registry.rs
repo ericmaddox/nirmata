@@ -1,6 +1,6 @@
 //! Tool registry, execution context, lazy tool search, and policy-gated dispatch.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -21,6 +21,7 @@ use crate::error::ToolError;
 use crate::exec_tools::{ArgvExecTool, PythonTool, ShellTool};
 use crate::fs_tools::{FileEditTool, FileReadTool, FileWriteTool, SearchFilesTool};
 use crate::handoff_tool::HandoffTool;
+use crate::skill_tool::LoadSkillTool;
 use crate::web_tools::{WebFetchTool, WebSearchTool};
 
 /// Declarative metadata and JSON Schema for a registered tool.
@@ -59,6 +60,8 @@ pub struct ToolContext {
     pub vm_isolation: VmIsolationStatus,
     /// Whether the current bot session has been tainted by untrusted external data.
     pub session_tainted: bool,
+    /// Optional set of currently enabled skill names (enforced by `load_skill`).
+    pub enabled_skills: Option<BTreeSet<String>>,
     /// Kill-switch receiver that terminates active sandboxed processes when `true`.
     pub kill_rx: watch::Receiver<bool>,
 }
@@ -75,6 +78,7 @@ impl std::fmt::Debug for ToolContext {
             .field("egress_proxy_port", &self.egress_proxy_port)
             .field("vm_isolation", &self.vm_isolation)
             .field("session_tainted", &self.session_tainted)
+            .field("enabled_skills", &self.enabled_skills)
             .finish()
     }
 }
@@ -100,6 +104,7 @@ impl ToolContext {
             egress_proxy_port: None,
             vm_isolation: VmIsolationStatus::HostBareMetal,
             session_tainted: false,
+            enabled_skills: None,
             kill_rx,
         }
     }
@@ -129,6 +134,13 @@ impl ToolContext {
     #[must_use]
     pub fn with_session_tainted(mut self, tainted: bool) -> Self {
         self.session_tainted = tainted;
+        self
+    }
+
+    /// Configures the set of enabled skill names permitted for `load_skill`.
+    #[must_use]
+    pub fn with_enabled_skills(mut self, skills: BTreeSet<String>) -> Self {
+        self.enabled_skills = Some(skills);
         self
     }
 
@@ -378,6 +390,7 @@ impl ToolRegistry {
         registry.register(Arc::new(BrowserTool::with_cdp_auto()));
         registry.register(Arc::new(ComputerControlTool::with_unavailable_driver()));
         registry.register(Arc::new(HandoffTool));
+        registry.register(Arc::new(LoadSkillTool));
         registry
     }
 

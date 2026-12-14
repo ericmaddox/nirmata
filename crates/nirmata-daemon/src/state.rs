@@ -1,6 +1,6 @@
 //! Thread-safe daemon runtime state, bot sessions, workbench state, approvals, and event bus.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
@@ -111,6 +111,26 @@ pub struct FileDiff {
     pub preview: String,
 }
 
+/// Deterministic prefix-cache and progressive-skill telemetry for a bot session.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PromptLayerStats {
+    /// Estimated token count (`chars / 4`) of the byte-stable static prefix (Layer 0 + Layer 1).
+    #[serde(default)]
+    pub prefix_tokens: usize,
+    /// Estimated token count (`chars / 4`) of semi-static + dynamic context (Layer 2 + Layer 3).
+    #[serde(default)]
+    pub dynamic_tokens: usize,
+    /// Number of currently enabled skills available to this bot.
+    #[serde(default)]
+    pub skills_available: usize,
+    /// Sorted list of skill names loaded on demand via `load_skill` during this session.
+    #[serde(default)]
+    pub skills_loaded: Vec<String>,
+    /// Whether progressive skill disclosure is enabled for this bot.
+    #[serde(default)]
+    pub progressive_skills: bool,
+}
+
 /// Live workbench telemetry and artifact state for a bot session.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct WorkbenchState {
@@ -130,6 +150,9 @@ pub struct WorkbenchState {
     pub max_context_tokens: usize,
     /// Most recent observed generation throughput in tokens/sec.
     pub tokens_per_sec: f64,
+    /// Deterministic prompt layer & progressive skill disclosure telemetry.
+    #[serde(flatten)]
+    pub prompt_layers: PromptLayerStats,
 }
 
 impl WorkbenchState {
@@ -145,6 +168,7 @@ impl WorkbenchState {
             reasoning_tokens: 0,
             max_context_tokens,
             tokens_per_sec: 0.0,
+            prompt_layers: PromptLayerStats::default(),
         }
     }
 
@@ -255,6 +279,8 @@ pub struct BotRuntime {
     pub workbench: WorkbenchState,
     /// Runtime enable/disable toggles keyed by skill name.
     pub skill_toggles: HashMap<String, bool>,
+    /// Set of skill names loaded on demand via `load_skill` in the current session.
+    pub loaded_skills: BTreeSet<String>,
     /// Number of tool actions executed today against `budgets.daily_action_cap`.
     pub daily_actions: u32,
     /// Primary workspace root used to anchor relative tool paths.
@@ -335,7 +361,7 @@ impl BotRuntime {
             None
         };
 
-        Ok(Self {
+        let mut runtime = Self {
             folder,
             status: BotStatus::Idle,
             memory,
@@ -348,13 +374,33 @@ impl BotRuntime {
             tool_cards: Vec::new(),
             workbench,
             skill_toggles,
+            loaded_skills: BTreeSet::new(),
             daily_actions: 0,
             workspace_root,
             egress_client,
             egress_proxy_port: None,
             egress_proxy: None,
             taint_state: TaintState::Clean,
-        })
+        };
+        runtime.workbench.prompt_layers =
+            crate::agent_loop::compute_prompt_layer_stats(&runtime, &[]);
+        Ok(runtime)
+    }
+
+    /// Returns the deterministic set of currently enabled skill names for this bot.
+    #[must_use]
+    pub fn enabled_skill_names(&self) -> BTreeSet<String> {
+        self.folder
+            .skills
+            .iter()
+            .filter(|s| {
+                self.skill_toggles
+                    .get(&s.name)
+                    .copied()
+                    .unwrap_or(s.enabled)
+            })
+            .map(|s| s.name.clone())
+            .collect()
     }
 
     /// Appends a redacted event to this bot's hash-chained audit tape.
@@ -608,7 +654,8 @@ impl DaemonState {
             Arc::clone(&self.sandbox),
             bot.kill_handle.subscribe(),
         )
-        .with_session_tainted(bot.taint_state.is_tainted());
+        .with_session_tainted(bot.taint_state.is_tainted())
+        .with_enabled_skills(bot.enabled_skill_names());
         if let Some(ref egress) = self.egress {
             ctx = ctx.with_egress(Arc::clone(egress));
         } else if let Some(ref egress) = bot.egress_client {
@@ -798,7 +845,10 @@ impl DaemonState {
 
             bot.messages.clear();
             bot.tool_cards.clear();
+            bot.loaded_skills.clear();
             bot.workbench = WorkbenchState::new(max_ctx);
+            bot.workbench.prompt_layers =
+                crate::agent_loop::compute_prompt_layer_stats(&bot, &[]);
             bot.context_budget = ContextBudget::new(max_ctx);
             bot.loop_breaker = LoopBreaker::from_budgets(&bot.folder.config.budgets);
             bot.kill_handle = KillHandle::new();
@@ -918,6 +968,10 @@ impl DaemonState {
         if let Some(sf) = bot.folder.skills.iter_mut().find(|s| s.name == skill) {
             sf.enabled = next;
         }
+        if !next {
+            bot.loaded_skills.remove(skill);
+        }
+        bot.workbench.prompt_layers = crate::agent_loop::compute_prompt_layer_stats(&bot, &[]);
         Ok(next)
     }
 

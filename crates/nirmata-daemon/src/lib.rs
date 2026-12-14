@@ -14,8 +14,8 @@ pub use advisory_gate::{
     SecondaryModelScore, DEFAULT_ALIGNMENT_THRESHOLD,
 };
 pub use agent_loop::{
-    build_system_prompt, execute_handoff, export_bot_folder, resolve_approval, run_bot_turn,
-    TurnResult,
+    build_layered_system_prompt, build_system_prompt, execute_handoff, export_bot_folder,
+    resolve_approval, run_bot_turn, LayeredSystemPrompt, TurnResult,
 };
 pub use api::{
     build_router, serve, serve_with_listener, BotKillResponse, BotResetResponse,
@@ -31,6 +31,6 @@ pub use scheduler::{
     BotSchedule, ScheduleRunOutcome, ScheduleRunReport, Scheduler, DEFAULT_MAX_CONSECUTIVE_FAILURES,
 };
 pub use state::{
-    BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval, ToolCard,
-    WorkbenchState,
+    BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval, PromptLayerStats,
+    ToolCard, WorkbenchState,
 };

@@ -2006,3 +2006,143 @@ async fn session_taint_marks_escalates_and_clears_via_api() {
     mock_http_handle.abort();
     server_handle.abort();
 }
+
+/// Integration test: Progressive skill disclosure (`load_skill` tool) + 4-layer prefix-cached
+/// prompt stats exposed on `GET /api/bots/{id}/session` (`workbench.skills_loaded`, `prefix_tokens`, etc.).
+#[tokio::test]
+async fn progressive_skill_disclosure_load_skill_updates_session_workbench() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "skill-bot",
+        "worker",
+        "read_only",
+        &ws,
+        &["file_read"],
+        &[
+            (
+                "rust-audit",
+                "---\nname: rust-audit\ndescription: Audit Rust crates for unsafe code\n---\n\n# Rust Audit\nSECRET_CHECKLIST_ITEM: Run cargo clippy -- -D warnings.\n",
+            ),
+            (
+                "disabled-guide",
+                "---\ndescription: Disabled skill guide\n---\n\nShould never load when disabled.",
+            ),
+        ],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("c-skill", "load_skill", r#"{"name":"rust-audit"}"#),
+        ScriptedResponse::text("Loaded rust-audit instructions and ready to audit."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Disable `disabled-guide` via live toggle API.
+    let toggle: ToggleSkillResponse = http
+        .post(format!("{base}/api/bots/skill-bot/skills/disabled-guide/toggle"))
+        .json(&json!({ "enabled": false }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(!toggle.enabled);
+
+    // Run chat turn where model invokes `load_skill` for `rust-audit`.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/skill-bot/chat"))
+        .json(&json!({ "message": "Audit this Rust crate" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    // Verify raw JSON response from GET /api/bots/skill-bot/session has flattened workbench fields.
+    let raw_session: serde_json::Value = http
+        .get(format!("{base}/api/bots/skill-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(raw_session["workbench"]["skills_loaded"], json!(["rust-audit"]));
+    assert_eq!(raw_session["workbench"]["skills_available"], json!(1));
+    assert_eq!(raw_session["workbench"]["progressive_skills"], json!(true));
+    assert!(
+        raw_session["workbench"]["prefix_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+    assert!(
+        raw_session["workbench"]["dynamic_tokens"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // Verify typed deserialization and that the tool card received full skill content.
+    let session: BotSessionResponse = serde_json::from_value(raw_session).unwrap();
+    assert_eq!(
+        session.workbench.prompt_layers.skills_loaded,
+        vec!["rust-audit".to_string()]
+    );
+    assert!(session.workbench.prompt_layers.prefix_tokens > 0);
+    assert_eq!(session.workbench.prompt_layers.skills_available, 1);
+    assert!(session.workbench.prompt_layers.progressive_skills);
+    let skill_card = session
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "load_skill")
+        .expect("expected load_skill tool card");
+    assert_eq!(skill_card.status, "completed");
+    assert!(skill_card
+        .output
+        .as_deref()
+        .unwrap_or("")
+        .contains("SECRET_CHECKLIST_ITEM"));
+
+    // Reset clears loaded skills while preserving prefix_tokens and skills_available.
+    let reset: BotResetResponse = http
+        .post(format!("{base}/api/bots/skill-bot/reset"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reset.status, BotStatus::Idle);
+
+    let after_reset: BotSessionResponse = http
+        .get(format!("{base}/api/bots/skill-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(after_reset.workbench.prompt_layers.skills_loaded.is_empty());
+    assert!(after_reset.workbench.prompt_layers.prefix_tokens > 0);
+    assert_eq!(after_reset.workbench.prompt_layers.skills_available, 1);
+
+    server_handle.abort();
+}

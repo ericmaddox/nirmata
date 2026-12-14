@@ -9,6 +9,7 @@ pub mod exec_tools;
 pub mod fs_tools;
 pub mod handoff_tool;
 pub mod registry;
+pub mod skill_tool;
 pub mod web_tools;
 
 pub use browser_tool::{
@@ -27,4 +28,5 @@ pub use registry::{
     compute_bytes_sha256, compute_file_sha256, Tool, ToolContext, ToolExecutionOutcome,
     ToolOutput, ToolRegistry, ToolSpec,
 };
+pub use skill_tool::LoadSkillTool;
 pub use web_tools::{sanitize_html_to_text, wrap_untrusted_web, WebFetchTool, WebSearchTool};

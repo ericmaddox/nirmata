@@ -48,6 +48,7 @@ fn make_bot_config(
         },
         tools: ToolsConfig {
             enabled: enabled_tools.iter().map(|s| (*s).to_string()).collect(),
+            progressive_skills: true,
         },
         permissions: PermissionsConfig {
             profile,

@@ -285,6 +285,7 @@ mod tests {
                     "file_edit".to_string(),
                     "shell".to_string(),
                 ],
+                progressive_skills: true,
             },
             permissions: PermissionsConfig {
                 profile: PermissionProfile::WorkspaceWriter,
