@@ -66,7 +66,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 | `crates/nirmata-egress` | Loopback HTTP/`CONNECT` proxy, named-host allowlist, zero-TOCTOU DNS pinning, rate limiter, outbound DLP scanner, metadata IP blocking, OS Keychain `SecretVault`. |
 | `crates/nirmata-model` | Hybrid local (Ollama) + cloud (OpenAI/Anthropic/Gemini) model client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
 | `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
-| `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
+| `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, persistent chat sessions (`session.json`), kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
 | `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 25-fixture Phase-0 evaluation harness. |
 | `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape), Create Agent/Schedules/Models/MCP drawers, taint badges, and global kill switch. |
 | `bots/` | Starter bot folders (all with governed outbound public web): `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist), and `bots/loom` (agent and skill blueprint architect). |
@@ -146,7 +146,7 @@ bots/forge/
   bot.toml           # Model routing, tools, permissions, network allowlist, budgets, MCP servers
   SOUL.md            # Persona and operating instructions
   skills/            # Markdown skill files (progressively disclosed via load_skill)
-  memory/            # Local SQLite FTS5 memory store (memory.db; untrusted until promoted)
+  memory/            # SQLite FTS5 memory (memory.db), hash-chained tape (tape.jsonl), persistent chat (session.json)
   snapshots/         # Content-addressed SHA-256 workspace snapshots (auto-captured before writes)
   evals/             # Harvested replay JSONL cases exported from the Audit Tape
   workspace/         # Default confined working directory
