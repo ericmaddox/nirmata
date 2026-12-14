@@ -365,23 +365,12 @@ impl PolicyEngine {
     }
 }
 
-/// Sensitive path patterns that escalate read/search operations when a session is tainted.
-const SENSITIVE_PATH_PATTERNS: &[&str] = &[
-    ".env",
-    "secret",
-    "credential",
-    "token",
-    "key",
-    "bot.toml",
-    "soul.md",
-    ".pem",
-    ".p12",
-    ".ssh",
-];
-
 /// Returns `true` when an otherwise-allowed tool call must escalate to `Ask` because the
 /// session is tainted by untrusted external data ("Lethal Trifecta" defense).
-fn requires_taint_escalation(tool_norm: &str, risk: RiskClass, proposal: &ToolProposal) -> bool {
+///
+/// Escalates all external, write, destructive, and read/search/skill operations: reading
+/// local files after ingesting untrusted external data is how exfiltration starts.
+fn requires_taint_escalation(tool_norm: &str, risk: RiskClass, _proposal: &ToolProposal) -> bool {
     if matches!(
         risk,
         RiskClass::External | RiskClass::Write | RiskClass::Destructive
@@ -389,28 +378,10 @@ fn requires_taint_escalation(tool_norm: &str, risk: RiskClass, proposal: &ToolPr
         return true;
     }
 
-    if matches!(tool_norm, "file_read" | "read_file" | "search_files") {
-        let mut candidates: Vec<String> = proposal
-            .resolved_paths
-            .iter()
-            .map(|p| p.to_string_lossy().to_ascii_lowercase())
-            .collect();
-        if let Some(raw_path) = proposal
-            .raw_args
-            .as_object()
-            .and_then(|obj| obj.get("path"))
-            .and_then(|v| v.as_str())
-        {
-            candidates.push(raw_path.to_ascii_lowercase());
-        }
-        return candidates.iter().any(|candidate| {
-            SENSITIVE_PATH_PATTERNS
-                .iter()
-                .any(|pat| candidate.contains(pat))
-        });
-    }
-
-    false
+    matches!(
+        tool_norm,
+        "file_read" | "read_file" | "search_files" | "load_skill"
+    )
 }
 
 /// Returns `true` if the tool is a filesystem-mutating tool that requires explicit target paths.
@@ -1801,8 +1772,9 @@ mod tests {
                 if reason.contains("session tainted by untrusted external data")
         ));
 
-        // 4. Non-sensitive read stays Allow when tainted; sensitive read escalates to Ask.
-        let safe_read = ToolProposal {
+        // 4. Lethal-trifecta defense: ANY read (even ordinary workspace files) and `load_skill`
+        // escalate to Ask when the session is tainted, while remaining Allow when clean.
+        let workspace_read = ToolProposal {
             tool_name: "read_file".to_string(),
             argv: None,
             resolved_paths: vec![workspace.join("main.rs")],
@@ -1810,9 +1782,31 @@ mod tests {
             is_repaired: false,
         };
         assert_eq!(
-            engine.evaluate_with_context(&cfg, &bot_dir, &safe_read, tainted_ctx, None),
+            engine.evaluate_with_context(&cfg, &bot_dir, &workspace_read, clean_ctx, None),
             PolicyDecision::Allow
         );
+        assert!(matches!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &workspace_read, tainted_ctx, None),
+            PolicyDecision::Ask { ref reason, .. }
+                if reason.contains("session tainted by untrusted external data")
+        ));
+
+        let skill_read = ToolProposal {
+            tool_name: "load_skill".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"name": "rust-engineering"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &skill_read, clean_ctx, None),
+            PolicyDecision::Allow
+        );
+        assert!(matches!(
+            engine.evaluate_with_context(&cfg, &bot_dir, &skill_read, tainted_ctx, None),
+            PolicyDecision::Ask { ref reason, .. }
+                if reason.contains("session tainted by untrusted external data")
+        ));
 
         for sensitive_file in [".env", "id_rsa.pem"] {
             let sensitive_read = ToolProposal {

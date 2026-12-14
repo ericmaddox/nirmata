@@ -3524,3 +3524,147 @@ async fn repeated_identical_successful_write_is_nudged_and_halted_without_redund
 
     server_handle.abort();
 }
+
+/// Verifies read-only content-extracted approval relaxation with BOTH mandatory security guards:
+/// 1. Clean session: structurally valid fenced `file_read` inside workspace and `load_skill` auto-allow.
+/// 2. Guard A (workspace containment): structurally valid `file_read` outside workspace is DENIED.
+/// 3. Guard B (lethal-trifecta taint defense): tainted session escalates `file_read` to `WaitingApproval`.
+#[tokio::test]
+async fn content_extracted_readonly_auto_allows_when_clean_escalates_when_tainted_and_denies_outside_workspace()
+{
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("notes.txt"), "safe-workspace-notes").unwrap();
+    fs::write(tmp.path().join("outside_secret.txt"), "TOP_SECRET_OUTSIDE").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "ro-guard-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "load_skill"],
+        &[],
+    );
+    fs::create_dir_all(bot_dir.join("skills")).unwrap();
+    fs::write(
+        bot_dir.join("skills").join("rust-engineering.md"),
+        "# Rust Engineering\nAlways test.\n",
+    )
+    .unwrap();
+
+    // Scripted content-embedded fenced JSON tool calls (exactly how local 3B models emit them):
+    // Turn 1 (clean): valid fenced file_read + valid fenced load_skill -> auto-allow both!
+    // Turn 2 (clean): valid fenced file_read targeting ../outside_secret.txt -> DENIED!
+    // Turn 3 (tainted): valid fenced file_read targeting notes.txt -> WaitingApproval (taint)!
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::text(
+            "```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"notes.txt\"}}\n```",
+        ),
+        ScriptedResponse::text(
+            "```json\n{\"name\": \"load_skill\", \"arguments\": {\"name\": \"rust-engineering\"}}\n```",
+        ),
+        ScriptedResponse::text("Read notes.txt and loaded rust-engineering skill cleanly."),
+        ScriptedResponse::text(
+            "```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"../outside_secret.txt\"}}\n```",
+        ),
+        ScriptedResponse::text("Access outside workspace was denied."),
+        ScriptedResponse::text(
+            "```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"notes.txt\"}}\n```",
+        ),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Clean session: valid fenced file_read inside workspace + load_skill auto-allow (0 prompts).
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/ro-guard-bot/chat"))
+        .json(&json!({ "message": "Read notes.txt and load rust-engineering" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(turn1, TurnResult::Completed { .. }),
+        "expected clean read-only calls to auto-allow, got {turn1:?}"
+    );
+
+    // 2. Guard A: valid fenced file_read outside workspace root NEVER auto-allows (DENIED).
+    let turn2: TurnResult = http
+        .post(format!("{base}/api/bots/ro-guard-bot/chat"))
+        .json(&json!({ "message": "Read ../outside_secret.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn2, TurnResult::Completed { .. }));
+    let sess_after_outside: BotSessionResponse = http
+        .get(format!("{base}/api/bots/ro-guard-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        sess_after_outside
+            .tool_cards
+            .iter()
+            .any(|c| c.tool_name == "file_read" && c.status == "denied"),
+        "expected outside-workspace file_read to be denied, cards: {:?}",
+        sess_after_outside.tool_cards
+    );
+    assert!(
+        !sess_after_outside
+            .tool_cards
+            .iter()
+            .any(|c| c.output.as_deref().unwrap_or("").contains("TOP_SECRET_OUTSIDE")),
+        "outside secret must never be returned"
+    );
+
+    // 3. Guard B: mark session tainted -> even ordinary workspace file_read escalates to WaitingApproval.
+    {
+        let bot_arc = state.get_bot("ro-guard-bot").unwrap();
+        let mut bot = bot_arc.lock().unwrap();
+        bot.taint_state
+            .mark_tainted("web_fetch", "https://example.com/untrusted");
+    }
+    let turn3: TurnResult = http
+        .post(format!("{base}/api/bots/ro-guard-bot/chat"))
+        .json(&json!({ "message": "Read notes.txt again" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match turn3 {
+        TurnResult::WaitingApproval {
+            tool_name, reason, ..
+        } => {
+            assert_eq!(tool_name, "file_read");
+            assert!(
+                reason.contains("session tainted by untrusted external data"),
+                "expected taint escalation reason, got: {reason}"
+            );
+        }
+        other => panic!("expected WaitingApproval on tainted file_read, got {other:?}"),
+    }
+
+    server_handle.abort();
+}

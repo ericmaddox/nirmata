@@ -85,8 +85,16 @@ pub fn validate_tool_exists(name: &str, registered_tools: &[String]) -> Result<(
     Ok(())
 }
 
-/// Prefix used on synthetic [`crate::types::ToolCall`] IDs extracted from `message.content`.
+/// Prefix used on synthetic [`crate::types::ToolCall`] IDs extracted from `message.content`
+/// that required structural JSON repair, bare-object recovery, or target a non-read-only tool.
+/// Always sets `is_repaired = true` so human re-approval is mandatory.
 pub const CONTENT_REPAIRED_CALL_PREFIX: &str = "content-repaired-";
+
+/// Prefix used on synthetic [`crate::types::ToolCall`] IDs extracted from `message.content`
+/// when the JSON is already structurally valid (only optional whitespace / markdown fence)
+/// and targets a safe read-only tool (`file_read` or `load_skill`).
+/// Policy still enforces allowed-path containment and tainted-session escalation.
+pub const CONTENT_EXTRACTED_CALL_PREFIX: &str = "content-extracted-";
 
 /// Attempts to extract a content-embedded JSON tool call when a local model emits
 /// `{"name": "<tool>", "arguments": {...}}` in `message.content` instead of populating
@@ -98,6 +106,15 @@ pub fn extract_content_tool_call(
     content: &str,
     registered_tools: &[String],
 ) -> Option<crate::types::ToolCall> {
+    // Check if the content (with ONLY optional whitespace and a pure markdown fence —
+    // zero leading/trailing prose and zero JSON syntax mutations) is structurally valid JSON.
+    let trimmed = content.trim();
+    let pure_json_or_fence =
+        trimmed.starts_with('{') || (trimmed.starts_with("```") && trimmed.ends_with("```"));
+    let unfenced = strip_markdown_fence(trimmed);
+    let json_structurally_valid =
+        pure_json_or_fence && serde_json::from_str::<Value>(&unfenced).is_ok();
+
     let (val, _) = repair_tool_call_json(content).ok()?;
     let obj = val.as_object()?;
 
@@ -106,21 +123,30 @@ pub fn extract_content_tool_call(
             return None;
         }
 
-        let args_val = match obj.get("arguments") {
-            Some(Value::Object(map)) => Value::Object(map.clone()),
+        let (args_val, args_already_object) = match obj.get("arguments") {
+            Some(Value::Object(map)) => (Value::Object(map.clone()), true),
             Some(Value::String(raw_args)) => {
                 let (parsed, _) = repair_tool_call_json(raw_args).ok()?;
                 if !parsed.is_object() {
                     return None;
                 }
-                parsed
+                (parsed, false)
             }
             _ => return None,
         };
 
         let serialized_args = serde_json::to_string(&args_val).ok()?;
+        let id_prefix = if json_structurally_valid
+            && args_already_object
+            && matches!(name, "file_read" | "load_skill")
+        {
+            CONTENT_EXTRACTED_CALL_PREFIX
+        } else {
+            CONTENT_REPAIRED_CALL_PREFIX
+        };
+
         return Some(crate::types::ToolCall {
-            id: format!("{CONTENT_REPAIRED_CALL_PREFIX}{name}"),
+            id: format!("{id_prefix}{name}"),
             call_type: "function".to_string(),
             function: crate::types::FunctionCall {
                 name: name.to_string(),
@@ -525,18 +551,34 @@ mod tests {
 
     #[test]
     fn extracts_content_embedded_tool_call_for_registered_tool_only() {
-        let registered = vec!["file_read".to_string(), "file_edit".to_string()];
+        let registered = vec![
+            "file_read".to_string(),
+            "load_skill".to_string(),
+            "file_edit".to_string(),
+        ];
 
+        // Structurally valid read-only `file_read` / `load_skill` uses CONTENT_EXTRACTED_CALL_PREFIX.
         let raw = r#"{"name": "file_read", "arguments": {"path": "README.md"}}"#;
         let tc = extract_content_tool_call(raw, &registered).expect("should extract");
-        assert!(tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+        assert!(tc.id.starts_with(CONTENT_EXTRACTED_CALL_PREFIX));
         assert_eq!(tc.function.name, "file_read");
         assert_eq!(tc.function.arguments, r#"{"path":"README.md"}"#);
 
-        // Fenced markdown JSON also extracts cleanly.
-        let fenced = "Sure!\n```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"README.md\"}}\n```";
-        let tc2 = extract_content_tool_call(fenced, &registered).expect("should extract fenced");
+        let valid_fenced_skill = "```json\n{\"name\": \"load_skill\", \"arguments\": {\"name\": \"rust-engineering\"}}\n```";
+        let tc_skill = extract_content_tool_call(valid_fenced_skill, &registered)
+            .expect("should extract valid fenced load_skill");
+        assert!(tc_skill.id.starts_with(CONTENT_EXTRACTED_CALL_PREFIX));
+
+        // Leading prose or syntax repair still flags CONTENT_REPAIRED_CALL_PREFIX even for file_read.
+        let prose_fenced = "Sure!\n```json\n{\"name\": \"file_read\", \"arguments\": {\"path\": \"README.md\"}}\n```";
+        let tc2 = extract_content_tool_call(prose_fenced, &registered).expect("should extract fenced");
+        assert!(tc2.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
         assert_eq!(tc2.function.name, "file_read");
+
+        // Write tools ALWAYS flag CONTENT_REPAIRED_CALL_PREFIX even when JSON is structurally valid.
+        let valid_edit = r#"{"name": "file_edit", "arguments": {"path": "a.rs", "old_text": "a", "new_text": "b"}}"#;
+        let tc_edit = extract_content_tool_call(valid_edit, &registered).expect("should extract edit");
+        assert!(tc_edit.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
 
         // Unregistered tool name is NOT extracted (fail-closed).
         let unknown = r#"{"name": "shell", "arguments": {"command": "rm -rf /"}}"#;

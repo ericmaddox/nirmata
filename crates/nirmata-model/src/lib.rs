@@ -26,7 +26,7 @@ pub use provider::{
 };
 pub use repair::{
     extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
-    CONTENT_REPAIRED_CALL_PREFIX,
+    CONTENT_EXTRACTED_CALL_PREFIX, CONTENT_REPAIRED_CALL_PREFIX,
 };
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, FunctionCall, FunctionDefinition, ModelMetadata, Role,
