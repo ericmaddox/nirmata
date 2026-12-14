@@ -1,10 +1,13 @@
 //! Interval/cron metadata scheduler with automatic consecutive-failure circuit breaker.
 
 use std::collections::HashMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use uuid::Uuid;
 
 use crate::agent_loop::{run_bot_turn, TurnResult};
 use crate::error::DaemonError;
@@ -12,6 +15,17 @@ use crate::state::DaemonState;
 
 /// Default maximum consecutive failures before a schedule is automatically paused.
 pub const DEFAULT_MAX_CONSECUTIVE_FAILURES: u32 = 3;
+
+/// Current on-disk schema version for `schedules.json`.
+pub const SCHEDULES_SCHEMA_VERSION: u32 = 1;
+
+/// On-disk persistence wrapper for registered schedules.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PersistedSchedules {
+    schema_version: u32,
+    saved_at: DateTime<Utc>,
+    schedules: Vec<BotSchedule>,
+}
 
 /// Per-bot recurring schedule definition and failure-tracking state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -123,22 +137,89 @@ pub struct ScheduleRunReport {
     pub outcome: ScheduleRunOutcome,
 }
 
-/// Thread-safe manager for per-bot recurring schedules.
+/// Thread-safe manager for per-bot recurring schedules with optional atomic disk persistence.
 #[derive(Debug, Default)]
 pub struct Scheduler {
     schedules: RwLock<HashMap<String, BotSchedule>>,
+    persist_path: RwLock<Option<PathBuf>>,
 }
 
 impl Scheduler {
-    /// Creates an empty [`Scheduler`].
+    /// Creates an empty [`Scheduler`] (in-memory until [`Self::set_persist_path`] is called).
     #[must_use]
     pub fn new() -> Self {
         Self {
             schedules: RwLock::new(HashMap::new()),
+            persist_path: RwLock::new(None),
         }
     }
 
-    /// Validates and registers (or updates) a [`BotSchedule`].
+    /// Configures atomic on-disk persistence at `path` and loads any existing valid schedules
+    /// from `path` (if present). Corrupt/unreadable files log a warning and recover cleanly
+    /// without panicking.
+    pub fn set_persist_path(&self, path: PathBuf) -> Result<usize, DaemonError> {
+        {
+            let mut pguard = self
+                .persist_path
+                .write()
+                .map_err(|_| DaemonError::Internal("scheduler persist_path lock poisoned".to_string()))?;
+            *pguard = Some(path.clone());
+        }
+
+        if !path.is_file() {
+            return Ok(0);
+        }
+
+        let raw = match fs::read_to_string(&path) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "failed to read persisted schedules; starting empty");
+                return Ok(0);
+            }
+        };
+
+        let persisted: PersistedSchedules = match serde_json::from_str(&raw) {
+            Ok(p) => p,
+            Err(err) => {
+                tracing::warn!(path = %path.display(), error = %err, "failed to parse persisted schedules; starting empty");
+                return Ok(0);
+            }
+        };
+
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        let mut loaded = 0usize;
+        for sched in persisted.schedules {
+            if let Err(err) = sched.validate() {
+                tracing::warn!(
+                    schedule_id = %sched.id,
+                    error = %err,
+                    "skipping invalid persisted schedule"
+                );
+                continue;
+            }
+            guard.insert(sched.id.clone(), sched);
+            loaded += 1;
+        }
+        Ok(loaded)
+    }
+
+    /// Atomically persists the current schedule map to disk if a persistence path is configured.
+    fn persist_snapshot(&self, schedules: &HashMap<String, BotSchedule>) -> Result<(), DaemonError> {
+        let path_opt = self
+            .persist_path
+            .read()
+            .map_err(|_| DaemonError::Internal("scheduler persist_path lock poisoned".to_string()))?
+            .clone();
+        let Some(path) = path_opt else {
+            return Ok(());
+        };
+        write_schedules_atomic(&path, schedules)
+    }
+
+    /// Validates and registers (or updates) a [`BotSchedule`], persisting to disk if configured.
     pub fn add_schedule(&self, schedule: BotSchedule) -> Result<BotSchedule, DaemonError> {
         schedule.validate()?;
         let mut guard = self
@@ -146,6 +227,7 @@ impl Scheduler {
             .write()
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
         guard.insert(schedule.id.clone(), schedule.clone());
+        self.persist_snapshot(&guard)?;
         Ok(schedule)
     }
 
@@ -175,7 +257,11 @@ impl Scheduler {
             .schedules
             .write()
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
-        Ok(guard.remove(schedule_id).is_some())
+        let existed = guard.remove(schedule_id).is_some();
+        if existed {
+            self.persist_snapshot(&guard)?;
+        }
+        Ok(existed)
     }
 
     /// Toggles (or explicitly sets) the `enabled` flag on a schedule, returning the updated [`BotSchedule`].
@@ -188,11 +274,15 @@ impl Scheduler {
             .schedules
             .write()
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
-        let sched = guard
-            .get_mut(id)
-            .ok_or_else(|| DaemonError::ScheduleNotFound(id.to_string()))?;
-        sched.enabled = enabled.unwrap_or(!sched.enabled);
-        Ok(sched.clone())
+        let updated = {
+            let sched = guard
+                .get_mut(id)
+                .ok_or_else(|| DaemonError::ScheduleNotFound(id.to_string()))?;
+            sched.enabled = enabled.unwrap_or(!sched.enabled);
+            sched.clone()
+        };
+        self.persist_snapshot(&guard)?;
+        Ok(updated)
     }
 
     /// Deletes a schedule by ID, returning [`DaemonError::ScheduleNotFound`] if it does not exist.
@@ -204,6 +294,7 @@ impl Scheduler {
         if guard.remove(id).is_none() {
             return Err(DaemonError::ScheduleNotFound(id.to_string()));
         }
+        self.persist_snapshot(&guard)?;
         Ok(())
     }
 
@@ -213,12 +304,16 @@ impl Scheduler {
             .schedules
             .write()
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
-        let sched = guard
-            .get_mut(schedule_id)
-            .ok_or_else(|| DaemonError::ScheduleNotFound(schedule_id.to_string()))?;
-        sched.auto_paused = false;
-        sched.consecutive_failures = 0;
-        Ok(sched.clone())
+        let updated = {
+            let sched = guard
+                .get_mut(schedule_id)
+                .ok_or_else(|| DaemonError::ScheduleNotFound(schedule_id.to_string()))?;
+            sched.auto_paused = false;
+            sched.consecutive_failures = 0;
+            sched.clone()
+        };
+        self.persist_snapshot(&guard)?;
+        Ok(updated)
     }
 
     /// Executes a single schedule immediately via [`run_bot_turn`], enforcing `enabled` and
@@ -261,39 +356,52 @@ impl Scheduler {
                 .schedules
                 .write()
                 .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
-            let entry = guard.get_mut(schedule_id).ok_or_else(|| {
-                DaemonError::InvalidRequest(format!("schedule '{schedule_id}' not found"))
-            })?;
-            entry.last_run_utc = Some(now);
+            let outcome = {
+                let entry = guard.get_mut(schedule_id).ok_or_else(|| {
+                    DaemonError::InvalidRequest(format!("schedule '{schedule_id}' not found"))
+                })?;
+                entry.last_run_utc = Some(now);
 
-            match turn_res {
-                Ok(turn @ (TurnResult::Completed { .. } | TurnResult::WaitingApproval { .. })) => {
-                    entry.consecutive_failures = 0;
-                    ScheduleRunOutcome::Succeeded { turn }
+                match turn_res {
+                    Ok(
+                        turn @ (TurnResult::Completed { .. }
+                        | TurnResult::WaitingApproval { .. }),
+                    ) => {
+                        entry.consecutive_failures = 0;
+                        ScheduleRunOutcome::Succeeded { turn }
+                    }
+                    Ok(TurnResult::Halted { reason, .. }) => {
+                        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                        if entry.consecutive_failures >= entry.max_consecutive_failures {
+                            entry.auto_paused = true;
+                        }
+                        ScheduleRunOutcome::Failed {
+                            reason,
+                            consecutive_failures: entry.consecutive_failures,
+                            auto_paused: entry.auto_paused,
+                        }
+                    }
+                    Err(err) => {
+                        entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
+                        if entry.consecutive_failures >= entry.max_consecutive_failures {
+                            entry.auto_paused = true;
+                        }
+                        ScheduleRunOutcome::Failed {
+                            reason: err.to_string(),
+                            consecutive_failures: entry.consecutive_failures,
+                            auto_paused: entry.auto_paused,
+                        }
+                    }
                 }
-                Ok(TurnResult::Halted { reason, .. }) => {
-                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                    if entry.consecutive_failures >= entry.max_consecutive_failures {
-                        entry.auto_paused = true;
-                    }
-                    ScheduleRunOutcome::Failed {
-                        reason,
-                        consecutive_failures: entry.consecutive_failures,
-                        auto_paused: entry.auto_paused,
-                    }
-                }
-                Err(err) => {
-                    entry.consecutive_failures = entry.consecutive_failures.saturating_add(1);
-                    if entry.consecutive_failures >= entry.max_consecutive_failures {
-                        entry.auto_paused = true;
-                    }
-                    ScheduleRunOutcome::Failed {
-                        reason: err.to_string(),
-                        consecutive_failures: entry.consecutive_failures,
-                        auto_paused: entry.auto_paused,
-                    }
-                }
+            };
+            if let Err(err) = self.persist_snapshot(&guard) {
+                tracing::warn!(
+                    schedule_id = %schedule_id,
+                    error = %err,
+                    "failed to persist updated schedule state after run"
+                );
             }
+            outcome
         };
 
         Ok(ScheduleRunReport {
@@ -331,6 +439,53 @@ impl Scheduler {
         }
         Ok(reports)
     }
+}
+
+/// Atomically writes `schedules` to `path` via a sibling temp file + rename.
+fn write_schedules_atomic(
+    path: &Path,
+    schedules: &HashMap<String, BotSchedule>,
+) -> Result<(), DaemonError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let mut sorted: Vec<BotSchedule> = schedules.values().cloned().collect();
+    sorted.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let payload = PersistedSchedules {
+        schema_version: SCHEDULES_SCHEMA_VERSION,
+        saved_at: Utc::now(),
+        schedules: sorted,
+    };
+    let bytes = serde_json::to_vec_pretty(&payload)?;
+
+    let tmp_name = format!(
+        ".{}.tmp.{}",
+        path.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("schedules.json"),
+        Uuid::new_v4()
+    );
+    let tmp_path = path
+        .parent()
+        .map_or_else(|| PathBuf::from(&tmp_name), |p| p.join(&tmp_name));
+
+    fs::write(&tmp_path, bytes)?;
+    if let Err(err) = fs::rename(&tmp_path, path) {
+        #[cfg(windows)]
+        {
+            if path.exists() {
+                let _ = fs::remove_file(path);
+                if fs::rename(&tmp_path, path).is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        let _ = fs::remove_file(&tmp_path);
+        return Err(DaemonError::Io(err));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

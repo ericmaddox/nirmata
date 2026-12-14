@@ -811,10 +811,15 @@ impl DaemonState {
         ))
     }
 
-    /// Configures the root directory used when scaffolding and hot-loading new bots via `POST /api/bots`.
+    /// Configures the root directory used when scaffolding and hot-loading new bots via `POST /api/bots`,
+    /// and attaches persistent schedule storage at `<bots_dir>/schedules.json` (loading any existing schedules).
     pub fn set_bots_dir(&self, dir: PathBuf) {
+        let schedules_path = dir.join("schedules.json");
         if let Ok(mut guard) = self.bots_dir.write() {
             *guard = Some(dir);
+        }
+        if let Err(err) = self.scheduler.set_persist_path(schedules_path) {
+            tracing::warn!(error = %err, "failed to initialize persistent schedule store");
         }
     }
 

@@ -3763,3 +3763,161 @@ async fn background_scheduler_loop_fires_due_schedule_unattended() {
 
     server_handle.abort();
 }
+
+/// Regression test: schedules persist atomically to `<bots_dir>/schedules.json`, reload
+/// automatically when a fresh `DaemonState` starts on the same `bots_dir`, and still fire
+/// unattended on the restarted daemon's background scheduler loop.
+#[tokio::test]
+async fn schedule_persists_across_daemon_restart_and_fires_unattended() {
+    let tmp = TempDir::new().unwrap();
+    let bots_dir = tmp.path().join("bots");
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&bots_dir).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("status.txt"), "ok").unwrap();
+
+    let bot_dir = create_bot_dir(
+        &bots_dir,
+        "sched-persist-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    // 1. Daemon 1: create a disabled schedule (so it doesn't run yet) then enable it right before
+    //    restarting — or create it directly on Daemon 1 with persistence enabled.
+    let state_1 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        Arc::new(MockModelClient::new([])),
+    ));
+    state_1.set_bots_dir(bots_dir.clone());
+    state_1.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr_1, handle_1) = serve(Arc::clone(&state_1), "127.0.0.1:0").await.unwrap();
+    let base_1 = format!("http://{addr_1}");
+    let http = reqwest::Client::new();
+
+    // Create schedule initially disabled so Daemon 1 doesn't consume it before restart,
+    // then verify schedules.json exists on disk.
+    let created = http
+        .post(format!("{base_1}/api/schedules"))
+        .json(&json!({
+            "id": "survives-restart",
+            "bot_id": "sched-persist-bot",
+            "prompt": "Run post-restart unattended check.",
+            "interval_secs": 60,
+            "enabled": false
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(created.status(), reqwest::StatusCode::OK);
+    assert!(bots_dir.join("schedules.json").is_file());
+
+    // Stop Daemon 1 completely.
+    handle_1.abort();
+    drop(state_1);
+
+    // 2. Daemon 2: fresh DaemonState on the same bots_dir must reload the persisted schedule.
+    let state_2 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        Arc::new(MockModelClient::new([ScriptedResponse::text(
+            "Post-restart unattended schedule executed.",
+        )])),
+    ));
+    state_2.set_bots_dir(bots_dir.clone());
+    state_2.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr_2, handle_2) = serve(Arc::clone(&state_2), "127.0.0.1:0").await.unwrap();
+    let base_2 = format!("http://{addr_2}");
+
+    let reloaded: Vec<serde_json::Value> = http
+        .get(format!("{base_2}/api/schedules?bot_id=sched-persist-bot"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(reloaded.len(), 1);
+    assert_eq!(reloaded[0]["id"], "survives-restart");
+    assert_eq!(reloaded[0]["enabled"], false);
+
+    // Enable the reloaded schedule on Daemon 2 and verify the background ticker fires it unattended.
+    let toggled = http
+        .post(format!("{base_2}/api/schedules/survives-restart/toggle"))
+        .json(&json!({ "enabled": true }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(toggled.status(), reqwest::StatusCode::OK);
+
+    let mut fired = false;
+    for _ in 0..20 {
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let list: Vec<serde_json::Value> = http
+            .get(format!("{base_2}/api/schedules?bot_id=sched-persist-bot"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        if list
+            .iter()
+            .any(|s| s["id"] == "survives-restart" && !s["last_run_utc"].is_null())
+        {
+            fired = true;
+            break;
+        }
+    }
+    assert!(
+        fired,
+        "expected persisted schedule to fire unattended after daemon restart"
+    );
+
+    let session: BotSessionResponse = http
+        .get(format!("{base_2}/api/bots/sched-persist-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(session.messages.iter().any(|m| {
+        m.content
+            .as_deref()
+            .unwrap_or("")
+            .contains("Post-restart unattended schedule executed.")
+    }));
+
+    // Verify `last_run_utc` was persisted back to schedules.json, and deletion persists across Daemon 3.
+    let persisted_raw = fs::read_to_string(bots_dir.join("schedules.json")).unwrap();
+    assert!(persisted_raw.contains("survives-restart"));
+    assert!(!persisted_raw.contains("\"last_run_utc\": null"));
+
+    let del = http
+        .delete(format!("{base_2}/api/schedules/survives-restart"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(del.status(), reqwest::StatusCode::OK);
+
+    handle_2.abort();
+    drop(state_2);
+
+    let state_3 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        Arc::new(MockModelClient::new([])),
+    ));
+    state_3.set_bots_dir(bots_dir);
+    assert!(state_3.scheduler.list_schedules().unwrap().is_empty());
+}
