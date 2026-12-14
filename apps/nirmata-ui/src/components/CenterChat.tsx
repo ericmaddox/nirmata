@@ -15,6 +15,7 @@ import {
   X,
 } from "lucide-react";
 import type {
+  BotMcpResponse,
   BotSchedule,
   BotSessionResponse,
   BotSummary,
@@ -23,6 +24,7 @@ import type {
   DeleteScheduleResponse,
   HandoffRequest,
   MorningReport,
+  PinMcpToolResponse,
   ProviderKeyResponse,
   ProviderKind,
   ProvidersStatusResponse,
@@ -33,6 +35,7 @@ import type {
 import { copyToClipboard, formatDisplayPath, generateUuid } from "../utils";
 import { ApprovalCard } from "./ApprovalCard";
 import { CreateAgentDrawer } from "./CreateAgentDrawer";
+import { McpDrawer } from "./McpDrawer";
 import { ModelRoutingDrawer } from "./ModelRoutingDrawer";
 import { SchedulesDrawer } from "./SchedulesDrawer";
 import { ToolCardView } from "./ToolCardView";
@@ -43,6 +46,7 @@ interface CenterChatProps {
   session: BotSessionResponse | null;
   createDrawerOpen: boolean;
   modelDrawerOpen: boolean;
+  mcpDrawerOpen: boolean;
   composerDraft: { text: string; seq: number } | null;
   sending: boolean;
   resolvingToken: string | null;
@@ -55,6 +59,7 @@ interface CenterChatProps {
   errorMessage: string | null;
   onCloseCreateDrawer: () => void;
   onCloseModelDrawer: () => void;
+  onCloseMcpDrawer: () => void;
   onCreateBot: (req: CreateBotRequest) => Promise<BotSummary>;
   onDraftWithLoom: () => void;
   onGetProvidersStatus: () => Promise<ProvidersStatusResponse>;
@@ -67,6 +72,13 @@ interface CenterChatProps {
     botId: string,
     payload: UpdateBotModelRequest,
   ) => Promise<UpdateBotModelResponse>;
+  onGetBotMcp: (botId: string, discover?: boolean) => Promise<BotMcpResponse>;
+  onPinBotMcpTool: (
+    botId: string,
+    server: string,
+    toolName: string,
+    schemaHash: string,
+  ) => Promise<PinMcpToolResponse>;
   onListSchedules: (botId: string) => Promise<BotSchedule[]>;
   onCreateSchedule: (req: CreateScheduleRequest) => Promise<BotSchedule>;
   onToggleSchedule: (id: string, enabled?: boolean) => Promise<BotSchedule>;
@@ -270,6 +282,7 @@ export function CenterChat({
   session,
   createDrawerOpen,
   modelDrawerOpen,
+  mcpDrawerOpen,
   composerDraft,
   sending,
   resolvingToken,
@@ -282,12 +295,15 @@ export function CenterChat({
   errorMessage,
   onCloseCreateDrawer,
   onCloseModelDrawer,
+  onCloseMcpDrawer,
   onCreateBot,
   onDraftWithLoom,
   onGetProvidersStatus,
   onSetProviderKey,
   onDeleteProviderKey,
   onUpdateBotModel,
+  onGetBotMcp,
+  onPinBotMcpTool,
   onListSchedules,
   onCreateSchedule,
   onToggleSchedule,
@@ -345,10 +361,10 @@ export function CenterChat({
   }, [bot?.id]);
 
   useEffect(() => {
-    if (createDrawerOpen || modelDrawerOpen) {
+    if (createDrawerOpen || modelDrawerOpen || mcpDrawerOpen) {
       setActiveDrawer("none");
     }
-  }, [createDrawerOpen, modelDrawerOpen]);
+  }, [createDrawerOpen, modelDrawerOpen, mcpDrawerOpen]);
 
   useEffect(() => {
     if (composerDraft) {
@@ -550,6 +566,7 @@ export function CenterChat({
                 onClick={() => {
                   if (createDrawerOpen) onCloseCreateDrawer();
                   if (modelDrawerOpen) onCloseModelDrawer();
+                  if (mcpDrawerOpen) onCloseMcpDrawer();
                   setActiveDrawer((prev) =>
                     prev === "schedules" ? "none" : "schedules",
                   );
@@ -568,6 +585,7 @@ export function CenterChat({
                 onClick={() => {
                   if (createDrawerOpen) onCloseCreateDrawer();
                   if (modelDrawerOpen) onCloseModelDrawer();
+                  if (mcpDrawerOpen) onCloseMcpDrawer();
                   setActiveDrawer((prev) =>
                     prev === "overnight" ? "none" : "overnight",
                   );
@@ -621,6 +639,15 @@ export function CenterChat({
           onDeleteProviderKey={onDeleteProviderKey}
           onUpdateBotModel={onUpdateBotModel}
           onClose={onCloseModelDrawer}
+        />
+      )}
+
+      {mcpDrawerOpen && (
+        <McpDrawer
+          activeBot={bot}
+          onGetBotMcp={onGetBotMcp}
+          onPinBotMcpTool={onPinBotMcpTool}
+          onClose={onCloseMcpDrawer}
         />
       )}
 

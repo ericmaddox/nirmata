@@ -1,5 +1,6 @@
 //! Bot configuration, skill loading, and bot folder representation.
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -236,6 +237,123 @@ impl Default for BudgetsConfig {
     }
 }
 
+/// Transport mechanism used to communicate with a Model Context Protocol (MCP) server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpTransport {
+    /// Local child process communicating via newline-delimited JSON-RPC over stdin/stdout.
+    Stdio,
+    /// HTTP(S) JSON-RPC endpoint accessed strictly through `nirmata-egress`.
+    Http,
+}
+
+/// Configuration for a single MCP server entry (`[[mcp_servers]]`) in `bot.toml`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct McpServerConfig {
+    /// Unique server name (1..=64 ASCII alphanumeric, `-`, `_`).
+    pub name: String,
+    /// Transport mechanism (`stdio` or `http`).
+    pub transport: McpTransport,
+    /// Executable command path/name (required when `transport == McpTransport::Stdio`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    /// Optional arguments passed to the `stdio` command.
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// HTTP(S) endpoint URL (required when `transport == McpTransport::Http`; must start with `http://` or `https://`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    /// Explicit tool allowlist (empty = allow any pinned tool; non-empty = restrict to listed tools).
+    #[serde(default)]
+    pub allowed_tools: Vec<String>,
+    /// Map of `tool_name -> 64-char lowercase hex SHA-256` pinned tool schema hashes.
+    #[serde(default)]
+    pub pinned_tool_hashes: BTreeMap<String, String>,
+}
+
+/// Validates an MCP server name strictly (fail-closed).
+///
+/// Only non-empty ASCII alphanumeric, `-`, and `_` characters are permitted (1..=64 chars).
+/// Rejects empty strings, whitespace, path separators, traversal (`..`), and special characters.
+#[must_use]
+pub fn validate_mcp_server_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+/// Returns `true` if `hash` is a valid 64-character lowercase hexadecimal SHA-256 digest.
+#[must_use]
+pub fn is_valid_sha256_hex(hash: &str) -> bool {
+    hash.len() == 64
+        && hash
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl McpServerConfig {
+    /// Validates all fail-closed invariants on this MCP server configuration.
+    pub fn validate(&self) -> Result<(), CoreError> {
+        if !validate_mcp_server_name(&self.name) {
+            return Err(CoreError::InvalidConfig(format!(
+                "mcp_servers entry name '{}' is invalid (must be 1..=64 ASCII alphanumeric, '-', or '_')",
+                self.name
+            )));
+        }
+
+        match self.transport {
+            McpTransport::Stdio => {
+                let cmd = self.command.as_deref().map(str::trim).unwrap_or("");
+                if cmd.is_empty() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp_servers '{}' with stdio transport requires a non-empty 'command'",
+                        self.name
+                    )));
+                }
+            }
+            McpTransport::Http => {
+                let url = self.url.as_deref().map(str::trim).unwrap_or("");
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp_servers '{}' with http transport requires 'url' starting with http:// or https://",
+                        self.name
+                    )));
+                }
+                let after_scheme = url
+                    .strip_prefix("https://")
+                    .or_else(|| url.strip_prefix("http://"))
+                    .unwrap_or("");
+                let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+                if authority.is_empty() {
+                    return Err(CoreError::InvalidConfig(format!(
+                        "mcp_servers '{}' url '{}' must include a host",
+                        self.name, url
+                    )));
+                }
+            }
+        }
+
+        for (tool_name, hash) in &self.pinned_tool_hashes {
+            if tool_name.trim().is_empty() {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp_servers '{}' pinned_tool_hashes contains an empty tool name",
+                    self.name
+                )));
+            }
+            if !is_valid_sha256_hex(hash) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "mcp_servers '{}' pinned hash for tool '{}' must be a 64-char lowercase hex SHA-256",
+                    self.name, tool_name
+                )));
+            }
+        }
+
+        Ok(())
+    }
+}
+
 /// Complete parsed representation of `bot.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotConfig {
@@ -251,6 +369,9 @@ pub struct BotConfig {
     /// Execution and failure budgets.
     #[serde(default)]
     pub budgets: BudgetsConfig,
+    /// Configured MCP servers and their pinned tool schema hashes.
+    #[serde(default)]
+    pub mcp_servers: Vec<McpServerConfig>,
 }
 
 impl BotConfig {
@@ -313,6 +434,17 @@ impl BotConfig {
 
         for entry in &self.permissions.network_allowlist {
             validate_allowlist_host(entry)?;
+        }
+
+        let mut seen_mcp_servers = BTreeSet::new();
+        for server in &self.mcp_servers {
+            server.validate()?;
+            if !seen_mcp_servers.insert(server.name.as_str()) {
+                return Err(CoreError::InvalidConfig(format!(
+                    "duplicate mcp_servers entry name '{}'",
+                    server.name
+                )));
+            }
         }
 
         if self.bot.role == BotRole::Lead {
@@ -1108,5 +1240,113 @@ profile = "read_only"
         assert!(matches!(bad.validate(), Err(CoreError::InvalidConfig(_))));
         bad.model.budget.daily_usd_cap = Some(f64::NAN);
         assert!(matches!(bad.validate(), Err(CoreError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn mcp_servers_config_parses_validates_and_rejects_invalid_entries() {
+        let valid_hash = "a".repeat(64);
+        let toml_str = format!(
+            r#"
+[bot]
+id = "mcp-bot"
+name = "MCP Bot"
+role = "worker"
+
+[model]
+endpoint = "http://127.0.0.1:11434/v1"
+model = "llama3:8b"
+
+[permissions]
+profile = "workspace_writer"
+
+[[mcp_servers]]
+name = "docs_http"
+transport = "http"
+url = "https://mcp.example.com/rpc"
+allowed_tools = ["search_docs"]
+
+[mcp_servers.pinned_tool_hashes]
+search_docs = "{valid_hash}"
+
+[[mcp_servers]]
+name = "local-stdio"
+transport = "stdio"
+command = "mcp-server"
+args = ["--stdio"]
+"#
+        );
+
+        let cfg = BotConfig::from_toml_str(&toml_str).unwrap();
+        assert_eq!(cfg.mcp_servers.len(), 2);
+        assert_eq!(cfg.mcp_servers[0].name, "docs_http");
+        assert_eq!(cfg.mcp_servers[0].transport, McpTransport::Http);
+        assert_eq!(
+            cfg.mcp_servers[0].url.as_deref(),
+            Some("https://mcp.example.com/rpc")
+        );
+        assert_eq!(
+            cfg.mcp_servers[0]
+                .pinned_tool_hashes
+                .get("search_docs")
+                .map(String::as_str),
+            Some(valid_hash.as_str())
+        );
+        assert_eq!(cfg.mcp_servers[1].name, "local-stdio");
+        assert_eq!(cfg.mcp_servers[1].transport, McpTransport::Stdio);
+        assert_eq!(cfg.mcp_servers[1].command.as_deref(), Some("mcp-server"));
+
+        // Duplicate server name fails closed.
+        let mut dup = cfg.clone();
+        dup.mcp_servers[1].name = "docs_http".to_string();
+        assert!(matches!(dup.validate(), Err(CoreError::InvalidConfig(_))));
+
+        // Invalid server names (empty, spaces, traversal, >64 chars) fail closed.
+        let too_long = "a".repeat(65);
+        for bad_name in ["", "bad name", "../escape", "foo/bar", "a.b", &too_long] {
+            let mut c = cfg.clone();
+            c.mcp_servers[0].name = bad_name.to_string();
+            assert!(
+                matches!(c.validate(), Err(CoreError::InvalidConfig(_))),
+                "expected invalid server name '{bad_name}' to fail"
+            );
+        }
+
+        // Http without http:// or https:// fails closed.
+        let mut bad_url = cfg.clone();
+        bad_url.mcp_servers[0].url = Some("ftp://mcp.example.com".to_string());
+        assert!(matches!(
+            bad_url.validate(),
+            Err(CoreError::InvalidConfig(_))
+        ));
+        bad_url.mcp_servers[0].url = None;
+        assert!(matches!(
+            bad_url.validate(),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        // Stdio without command fails closed.
+        let mut bad_cmd = cfg.clone();
+        bad_cmd.mcp_servers[1].command = None;
+        assert!(matches!(
+            bad_cmd.validate(),
+            Err(CoreError::InvalidConfig(_))
+        ));
+
+        // Invalid pinned hash (not 64 lowercase hex) fails closed.
+        let mut bad_hash = cfg.clone();
+        bad_hash.mcp_servers[0]
+            .pinned_tool_hashes
+            .insert("search_docs".to_string(), "A".repeat(64));
+        assert!(matches!(
+            bad_hash.validate(),
+            Err(CoreError::InvalidConfig(_))
+        ));
+        bad_hash.mcp_servers[0]
+            .pinned_tool_hashes
+            .insert("search_docs".to_string(), "deadbeef".to_string());
+        assert!(matches!(
+            bad_hash.validate(),
+            Err(CoreError::InvalidConfig(_))
+        ));
     }
 }

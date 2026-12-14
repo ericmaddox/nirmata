@@ -19,15 +19,16 @@ pub use agent_loop::{
     resolve_approval, run_bot_turn, LayeredSystemPrompt, TurnResult,
 };
 pub use api::{
-    build_router, serve, serve_with_listener, BotKillResponse, BotMemoryResponse, BotResetResponse,
-    BotSessionResponse, BotSummary, BotTapeResponse, ChatTurnRequest, ClearTaintResponse,
-    CreateBotRequest, CreateScheduleRequest, CreateSnapshotResponse, DeleteMemoryResponse,
-    DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse, HealthResponse, KillRequest,
-    ListMemoryQuery, ListSchedulesQuery, ListSnapshotsResponse, MemorySearchResponse,
-    OvernightRunRequest, PromoteMemoryResponse, ProviderKeyResponse, ProviderStatusEntry,
-    ProvidersStatusResponse, ReplayRequest, RollbackSnapshotResponse, SearchMemoryQuery,
-    SetProviderKeyRequest, ToggleScheduleRequest, ToggleSkillRequest, ToggleSkillResponse,
-    UpdateBotModelRequest, UpdateBotModelResponse,
+    build_router, serve, serve_with_listener, BotKillResponse, BotMcpResponse, BotMemoryResponse,
+    BotResetResponse, BotSessionResponse, BotSummary, BotTapeResponse, ChatTurnRequest,
+    ClearTaintResponse, CreateBotRequest, CreateScheduleRequest, CreateSnapshotResponse,
+    DeleteMemoryResponse, DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse,
+    HealthResponse, KillRequest, ListMemoryQuery, ListSchedulesQuery, ListSnapshotsResponse,
+    McpDiscoveredTool, McpListQuery, McpServerStatus, MemorySearchResponse, OvernightRunRequest,
+    PinMcpToolRequest, PinMcpToolResponse, PromoteMemoryResponse, ProviderKeyResponse,
+    ProviderStatusEntry, ProvidersStatusResponse, ReplayRequest, RollbackSnapshotResponse,
+    SearchMemoryQuery, SetProviderKeyRequest, ToggleScheduleRequest, ToggleSkillRequest,
+    ToggleSkillResponse, UpdateBotModelRequest, UpdateBotModelResponse,
 };
 pub use error::DaemonError;
 pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};

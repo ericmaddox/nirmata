@@ -458,7 +458,7 @@ fn classify_tool_proposal(
         )),
 
         "http_request" | "http_get" | "http_post" | "fetch" | "web_fetch" | "curl"
-        | "network" | "web_search" | "browser_control" => Ok((
+        | "network" | "web_search" | "browser_control" | "mcp_call" => Ok((
             RiskClass::External,
             false,
             format!("external network tool '{tool_norm}'"),
@@ -512,6 +512,40 @@ fn evaluate_external_action(
 ) -> BaseOutcome {
     let allow_public_web = bot_config.permissions.allow_public_web;
     let allowlist = &bot_config.permissions.network_allowlist;
+
+    if tool_norm == "mcp_call" {
+        if bot_config.mcp_servers.is_empty() {
+            return BaseOutcome::Deny(format!(
+                "mcp_call denied: no MCP servers configured for bot '{}'",
+                bot_config.bot.id
+            ));
+        }
+        let target_server = proposal
+            .raw_args
+            .as_object()
+            .and_then(|obj| obj.get("server"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let Some(server_name) = target_server else {
+            return BaseOutcome::Deny(
+                "mcp_call denied: missing required 'server' argument (fail-closed)".to_string(),
+            );
+        };
+        let is_configured = bot_config
+            .mcp_servers
+            .iter()
+            .any(|s| s.name == server_name);
+        if !is_configured {
+            return BaseOutcome::Deny(format!(
+                "mcp_call denied: MCP server '{server_name}' is not configured for bot '{}'",
+                bot_config.bot.id
+            ));
+        }
+        return BaseOutcome::Ask(format!(
+            "MCP tool call on server '{server_name}' requires human approval"
+        ));
+    }
 
     if tool_norm == "web_search" {
         let search_provider_allowed = is_host_allowed("html.duckduckgo.com", allowlist)
@@ -808,6 +842,7 @@ mod tests {
                 allow_public_web: false,
             },
             budgets: BudgetsConfig::default(),
+            mcp_servers: Vec::new(),
         }
     }
 
@@ -1853,5 +1888,77 @@ mod tests {
             engine.evaluate(&lead_cfg, &bot_dir, &proposal, false, None),
             PolicyDecision::Allow
         );
+    }
+
+    #[test]
+    fn mcp_call_policy_denies_unconfigured_and_asks_for_configured_server() {
+        let dir = TempDir::new().unwrap();
+        let bot_dir = dir.path().join("bot");
+        fs::create_dir_all(&bot_dir).unwrap();
+        let engine = PolicyEngine::new();
+
+        let mut cfg = make_bot_config(
+            "worker-mcp",
+            BotRole::Worker,
+            PermissionProfile::WorkspaceWriter,
+            vec!["mcp_call"],
+            vec![],
+            vec![],
+        );
+
+        let proposal = ToolProposal {
+            tool_name: "mcp_call".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"server": "docs", "tool": "search", "arguments": {}}),
+            is_repaired: false,
+        };
+
+        // 1. Empty mcp_servers -> Deny
+        assert!(engine
+            .evaluate(&cfg, &bot_dir, &proposal, true, None)
+            .is_deny());
+
+        // 2. Different server configured -> Deny
+        cfg.mcp_servers.push(nirmata_core::McpServerConfig {
+            name: "other".to_string(),
+            transport: nirmata_core::McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some("https://mcp.example.com/rpc".to_string()),
+            allowed_tools: Vec::new(),
+            pinned_tool_hashes: std::collections::BTreeMap::new(),
+        });
+        assert!(engine
+            .evaluate(&cfg, &bot_dir, &proposal, true, None)
+            .is_deny());
+
+        // 3. Target server configured -> Tier-2 Ask, then Allow with single-use token
+        cfg.mcp_servers.push(nirmata_core::McpServerConfig {
+            name: "docs".to_string(),
+            transport: nirmata_core::McpTransport::Http,
+            command: None,
+            args: Vec::new(),
+            url: Some("https://docs.example.com/rpc".to_string()),
+            allowed_tools: Vec::new(),
+            pinned_tool_hashes: std::collections::BTreeMap::new(),
+        });
+        let decision = engine.evaluate(&cfg, &bot_dir, &proposal, true, None);
+        let token = match decision {
+            PolicyDecision::Ask { approval_token, .. } => approval_token,
+            other => panic!("expected PolicyDecision::Ask, got {other:?}"),
+        };
+        engine.approvals().approve(&token).unwrap();
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &proposal, true, Some(&token)),
+            PolicyDecision::Allow
+        );
+
+        // 4. ReadOnly profile denies mcp_call even when configured
+        let mut ro_cfg = cfg.clone();
+        ro_cfg.permissions.profile = PermissionProfile::ReadOnly;
+        assert!(engine
+            .evaluate(&ro_cfg, &bot_dir, &proposal, true, None)
+            .is_deny());
     }
 }

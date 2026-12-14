@@ -17,10 +17,16 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
   - **Windows**: Per-run AppContainer isolation (zero network capabilities, scoped DACLs revoked on drop), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle hygiene, and Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for deterministic process-tree termination.
   - **macOS**: Per-invocation deny-by-default Seatbelt (`.sb`) profiles, inherited file descriptor scrubbing, loopback-only proxy networking, and process-group termination (`killpg`).
   - **Zero Fallback**: If sandbox setup or wrapper launch fails, command execution is refused.
-- **Single Egress Proxy & Secret Vault**: Outbound HTTP and `CONNECT` traffic is gated through a local loopback proxy enforcing exact named-host allowlists (wildcards rejected), `Host` header parity, link-local/metadata IP blocking, and host-scoped credential injection.
+- **Single Egress Proxy, Secret Vault & DLP**: Outbound HTTP and `CONNECT` traffic is gated through a local loopback proxy enforcing exact named-host allowlists (wildcards rejected), `Host` header parity, zero-TOCTOU DNS IP pinning, link-local/metadata IP blocking, sliding-window rate limiting, outbound DLP secret scanning, and OS Keychain host-scoped credential injection.
+- **Session Taint Tracking ("Lethal Trifecta" Defense)**: Ingesting untrusted external data (`web_search`, `web_fetch`, `browser_control`) automatically marks the active session tainted and escalates subsequent external, write, and sensitive-read tool calls to mandatory human approval until explicitly cleared by the operator.
+- **Progressive Skill Disclosure & Prefix-Cached Context Layering**: Prompts are structured into 4 deterministic layers (static policy + `SOUL.md`, tool/skill index, top-K promoted memory, dynamic turns) with on-demand `load_skill` loading to maximize local Ollama KV-cache reuse and minimize prompt bloat.
+- **Local Hybrid Memory (SQLite FTS5 + Optional Embeddings)**: Per-bot SQLite (`memory.db`) storage with BM25 full-text search, optional local embedding similarity, and Semantic/Episodic tiers, strictly quarantining `untrusted` entries from automatic prompt injection until promoted.
+- **Workspace Snapshots, Rollback & Trace-to-Eval Harvesting**: Content-addressed SHA-256 workspace snapshots are captured automatically before write/destructive turns and overnight runs with two-step UI rollback, and any tool event in the hash-chained Audit Tape can be exported in one click to a `nirmata-cli replay` JSONL eval case.
+- **Hybrid Local + Cloud Model Routing**: Run locally on Ollama by default with optional OpenAI, Anthropic, and Gemini routing backed by the OS Keychain vault and fail-closed daily token and USD spend caps.
+- **Governed MCP Client Gateway**: Pure-Rust JSON-RPC 2.0 MCP client (`stdio` and `http` transports) routed through Nirmata's sandbox, egress proxy, Tier-2 approval gate, and canonical SHA-256 tool schema-hash pinning to block silent tool-description mutations.
 - **Local-Model Robustness**: OpenAI-compatible localhost client (Ollama / llama.cpp) with model manifest digest pinning, malformed tool-call JSON repair, invented-tool rejection, 128k default context budgeting (accounting for reasoning tokens), and an automatic loop-breaker ("attack the premise" after two identical failures).
 - **Overnight Mode, Scheduler & Golden Replay**: Reversible workspace work proceeds within configured budgets while destructive or external actions pause cleanly for human review with a structured morning report. Curated golden tape suites replay held actions and policy overrides to prevent regressions.
-- **VM-Isolated Computer Control**: Browser automation routes through the egress allowlist proxy, and OS-level screen/mouse/keyboard control is fail-closed on bare metal, requiring a verified disposable VM boundary.
+- **Governed Browser & VM-Isolated Computer Control**: Pure-Rust Chrome DevTools Protocol (`browser_control`) routes through the egress policy and streams live screenshots to the workbench, while OS-level screen/mouse/keyboard control is fail-closed on bare metal and requires a verified disposable VM boundary.
 
 ## Architecture
 
@@ -53,14 +59,14 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 
 | Crate / App | Responsibility |
 | :--- | :--- |
-| `crates/nirmata-core` | Domain types, `bot.toml` and `BotFolder` loader, 1-hop handoff schema, hash-chained tape log, per-bot private memory store (`untrusted` until promoted). |
-| `crates/nirmata-policy` | Fail-closed policy engine, canonical path/symlink containment, restricted `argv` classifier, exact-argument SHA-256 approval store. |
+| `crates/nirmata-core` | Domain types, `bot.toml` and `BotFolder` loader, 1-hop handoff schema, hash-chained tape log, session taint types, and SQLite FTS5 per-bot memory store (`untrusted` until promoted). |
+| `crates/nirmata-policy` | Fail-closed policy engine, Tier-1/Tier-2 external approval policy, taint-aware escalation, canonical path/symlink containment, restricted `argv` classifier, exact-argument SHA-256 approval store. |
 | `crates/nirmata-sandbox` | Cross-platform `SandboxBackend` trait, Windows AppContainer + Job Object backend, macOS Seatbelt profile generator and backend. |
-| `crates/nirmata-egress` | Loopback HTTP/`CONNECT` proxy, named-host allowlist, metadata IP blocking, host-scoped `SecretVault`. |
-| `crates/nirmata-model` | Local OpenAI-compatible model client, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
-| `crates/nirmata-tools` | Lazy `tool_search`, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `browser_control`, VM-isolated `computer_control`. |
-| `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, kill switches, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay. |
-| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 23-fixture Phase-0 evaluation harness. |
+| `crates/nirmata-egress` | Loopback HTTP/`CONNECT` proxy, named-host allowlist, zero-TOCTOU DNS pinning, rate limiter, outbound DLP scanner, metadata IP blocking, OS Keychain `SecretVault`. |
+| `crates/nirmata-model` | Hybrid local (Ollama) + cloud (OpenAI/Anthropic/Gemini) model client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
+| `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
+| `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
+| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 25-fixture Phase-0 evaluation harness. |
 | `apps/nirmata-ui` | Tauri v2 + React + TypeScript 3-column desktop client (flat roster + lead badge, streaming chat with inline tool/approval cards, live workbench, global kill switch). |
 | `bots/` | Starter bot folders: `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist with named-host `web_fetch`), and `bots/loom` (agent and skill blueprint architect). |
 
@@ -80,9 +86,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### 2. Run the 23-Fixture Evaluation Gate
+### 2. Run the 25-Fixture Evaluation Gate
 
-The Phase-0 evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 10 permission/sandbox deny fixtures (`P01`-`P10`), including live OS sandbox isolation and process-tree kill-switch tests:
+The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 12 permission/sandbox/security deny fixtures (`P01`-`P12`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, and MCP schema-hash pinning:
 
 ```bash
 cargo run -p nirmata-cli -- eval

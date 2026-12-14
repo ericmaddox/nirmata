@@ -60,6 +60,10 @@ pub enum TapeEventType {
     WorkspaceRolledBack,
     /// A tape event was harvested into a golden replay eval case.
     EvalCaseHarvested,
+    /// An MCP tool schema hash was explicitly pinned by the operator.
+    McpSchemaPinned,
+    /// An MCP tool invocation was blocked due to an unpinned or mismatched schema hash.
+    McpSchemaMismatch,
 }
 
 /// Single immutable, hash-chained record in the JSONL audit tape.
@@ -671,5 +675,32 @@ mod tests {
             "\"eval_case_harvested\""
         );
         assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 3);
+    }
+
+    #[test]
+    fn mcp_schema_tape_events_serialize_and_verify_chain() {
+        let mut log = TapeLog::in_memory();
+        let e1 = log
+            .append(make_event(
+                TapeEventType::McpSchemaPinned,
+                json!({"server": "docs", "tool_name": "search", "schema_hash": "a".repeat(64)}),
+            ))
+            .unwrap();
+        let e2 = log
+            .append(make_event(
+                TapeEventType::McpSchemaMismatch,
+                json!({"server": "docs", "tool_name": "search", "expected_hash": "a".repeat(64), "actual_hash": "b".repeat(64)}),
+            ))
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&e1.event_type).unwrap(),
+            "\"mcp_schema_pinned\""
+        );
+        assert_eq!(
+            serde_json::to_string(&e2.event_type).unwrap(),
+            "\"mcp_schema_mismatch\""
+        );
+        assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 2);
     }
 }

@@ -625,6 +625,7 @@ mod tests {
                 allow_public_web: false,
             },
             budgets: BudgetsConfig::default(),
+            mcp_servers: Vec::new(),
         }
     }
 

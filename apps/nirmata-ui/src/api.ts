@@ -1,5 +1,6 @@
 import type {
   BotKillResponse,
+  BotMcpResponse,
   BotMemoryResponse,
   BotResetResponse,
   BotSchedule,
@@ -23,6 +24,7 @@ import type {
   MemoryKind,
   MemorySearchResponse,
   MorningReport,
+  PinMcpToolResponse,
   PromoteMemoryResponse,
   ProviderKeyResponse,
   ProviderKind,
@@ -420,6 +422,33 @@ export class DaemonApiClient {
       {
         method: "PATCH",
         body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  getBotMcp(botId: string, discover?: boolean): Promise<BotMcpResponse> {
+    const query = discover ? "?discover=true" : "";
+    return requestJson<BotMcpResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/mcp${query}`,
+    );
+  }
+
+  pinBotMcpTool(
+    botId: string,
+    server: string,
+    toolName: string,
+    schemaHash: string,
+  ): Promise<PinMcpToolResponse> {
+    return requestJson<PinMcpToolResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/mcp/${encodeURIComponent(server)}/pin`,
+      {
+        method: "POST",
+        body: JSON.stringify({
+          tool_name: toolName,
+          schema_hash: schemaHash,
+        }),
       },
     );
   }

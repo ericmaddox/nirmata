@@ -1532,6 +1532,35 @@ fn handle_tool_execution_result(
             collected_changed_files,
         ),
         Err(tool_err) => {
+            if let nirmata_tools::ToolError::McpPin(ref pin_err) = tool_err {
+                if let Ok(mut bot) = bot_arc.lock() {
+                    let payload = match pin_err {
+                        nirmata_tools::McpPinError::HashMismatch {
+                            tool,
+                            expected_hash,
+                            actual_hash,
+                        } => json!({
+                            "server": args.get("server").and_then(|v| v.as_str()).unwrap_or(""),
+                            "tool_name": tool,
+                            "reason": "hash_mismatch",
+                            "expected_hash": expected_hash,
+                            "actual_hash": actual_hash,
+                        }),
+                        nirmata_tools::McpPinError::Unpinned { tool, actual_hash } => json!({
+                            "server": args.get("server").and_then(|v| v.as_str()).unwrap_or(""),
+                            "tool_name": tool,
+                            "reason": "unpinned",
+                            "actual_hash": actual_hash,
+                        }),
+                        nirmata_tools::McpPinError::ToolNotAllowed { tool } => json!({
+                            "server": args.get("server").and_then(|v| v.as_str()).unwrap_or(""),
+                            "tool_name": tool,
+                            "reason": "tool_not_allowed",
+                        }),
+                    };
+                    let _ = bot.log_tape(TapeEventType::McpSchemaMismatch, payload, &secret_refs);
+                }
+            }
             let err_text = tool_err.to_string();
             let output = ToolOutput {
                 success: false,

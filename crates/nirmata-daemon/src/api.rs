@@ -1,6 +1,6 @@
 //! HTTP/JSON and WebSocket API for the headless Nirmata daemon.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -18,11 +18,13 @@ use nirmata_core::bot::{
     DEFAULT_MAX_REFILLS, DEFAULT_MAX_STEPS_PER_RUN,
 };
 use nirmata_core::{
-    BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, MemoryEntry, MemoryKind,
-    MemorySearchHit, ModelBudgetConfig, ModelConfig, PermissionProfile, PermissionsConfig,
-    ProviderKind, TaintState, TapeEvent, TapeEventType, TapeLog, ToolsConfig, TrustLevel,
+    BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, McpTransport, MemoryEntry,
+    MemoryKind, MemorySearchHit, ModelBudgetConfig, ModelConfig, PermissionProfile,
+    PermissionsConfig, ProviderKind, TaintState, TapeEvent, TapeEventType, TapeLog, ToolsConfig,
+    TrustLevel,
 };
 use nirmata_model::ChatMessage;
+use nirmata_tools::{inspect_mcp_tool_pin, McpClient};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio::net::TcpListener;
@@ -493,6 +495,79 @@ pub struct ReplayRequest {
     pub bot_folder_root: Option<PathBuf>,
 }
 
+/// Optional query parameters for `GET /api/bots/{id}/mcp`.
+#[derive(Debug, Default, Deserialize)]
+pub struct McpListQuery {
+    /// When `true`, connects to each configured MCP server and runs `initialize` + `tools/list`.
+    #[serde(default)]
+    pub discover: bool,
+}
+
+/// Single discovered MCP tool entry with schema-hash pin verification status.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpDiscoveredTool {
+    /// Tool name advertised by the MCP server.
+    pub name: String,
+    /// Tool description advertised by the MCP server.
+    pub description: String,
+    /// Canonical lowercase SHA-256 hex digest of `{ name, description, inputSchema }`.
+    pub schema_hash: String,
+    /// Pin status: `"pinned"`, `"unpinned"`, or `"mismatch"`.
+    pub pin_status: String,
+    /// Previously pinned SHA-256 hash when `pin_status == "mismatch"`, otherwise `null`.
+    pub expected_hash: Option<String>,
+}
+
+/// Configured MCP server status entry returned by `GET /api/bots/{id}/mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerStatus {
+    /// Configured MCP server name.
+    pub name: String,
+    /// Transport mechanism (`"stdio"` or `"http"`).
+    pub transport: McpTransport,
+    /// HTTP(S) endpoint URL (when `transport == "http"`), otherwise `null`.
+    pub url: Option<String>,
+    /// Stdio command (when `transport == "stdio"`), otherwise `null`.
+    pub command: Option<String>,
+    /// Explicit tool allowlist (empty = allow any pinned tool).
+    pub allowed_tools: Vec<String>,
+    /// Map of `tool_name -> 64-char lowercase hex SHA-256` pinned hashes.
+    pub pinned_tool_hashes: BTreeMap<String, String>,
+    /// Live discovered tools when `?discover=true` was requested; empty otherwise.
+    pub discovered_tools: Vec<McpDiscoveredTool>,
+    /// Non-null diagnostic error if live discovery failed for this server.
+    pub discover_error: Option<String>,
+}
+
+/// Response returned by `GET /api/bots/{id}/mcp`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BotMcpResponse {
+    /// Configured MCP servers for the bot.
+    pub servers: Vec<McpServerStatus>,
+}
+
+/// Request body for `POST /api/bots/{id}/mcp/{server}/pin`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PinMcpToolRequest {
+    /// Name of the MCP tool to pin.
+    pub tool_name: String,
+    /// 64-character hex SHA-256 schema hash to pin.
+    pub schema_hash: String,
+}
+
+/// Response returned by `POST /api/bots/{id}/mcp/{server}/pin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PinMcpToolResponse {
+    /// Confirms the schema hash was validated, persisted to `bot.toml`, and logged to tape.
+    pub ok: bool,
+    /// Target MCP server name.
+    pub server: String,
+    /// Pinned tool name.
+    pub tool_name: String,
+    /// Canonical lowercase 64-char hex SHA-256 hash.
+    pub schema_hash: String,
+}
+
 /// Builds the Axum HTTP/WebSocket [`Router`] with permissive CORS for the local Tauri webview.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
@@ -544,6 +619,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/schedules/{id}/toggle", post(toggle_schedule_handler))
         .route("/api/schedules/{id}/reset", post(reset_schedule_handler))
         .route("/api/bots/{id}/model", patch(update_bot_model_handler))
+        .route("/api/bots/{id}/mcp", get(list_bot_mcp_handler))
+        .route(
+            "/api/bots/{id}/mcp/{server}/pin",
+            post(pin_bot_mcp_tool_handler),
+        )
         .route("/api/providers/status", get(providers_status_handler))
         .route(
             "/api/providers/{provider}/key",
@@ -778,6 +858,7 @@ async fn create_bot_handler(
             daily_action_cap: req.daily_action_cap.unwrap_or(DEFAULT_DAILY_ACTION_CAP),
             max_consecutive_failures: DEFAULT_MAX_CONSECUTIVE_FAILURES,
         },
+        mcp_servers: Vec::new(),
     };
     config.validate()?;
 
@@ -1366,6 +1447,89 @@ async fn update_bot_model_handler(
         provider,
         model,
         budget: saved_budget,
+    }))
+}
+
+async fn list_bot_mcp_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<McpListQuery>,
+) -> Result<Json<BotMcpResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let (configured_servers, effective_egress, kill_rx) = {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let egress = state.egress.clone().or_else(|| bot.egress_client.clone());
+        (
+            bot.folder.config.mcp_servers.clone(),
+            egress,
+            bot.kill_handle.subscribe(),
+        )
+    };
+
+    let mut servers = Vec::with_capacity(configured_servers.len());
+    for server in configured_servers {
+        let mut discovered_tools = Vec::new();
+        let mut discover_error = None;
+
+        if query.discover {
+            match McpClient::connect(&server, effective_egress.clone(), kill_rx.clone()) {
+                Ok(mut client) => match client.initialize().await {
+                    Ok(_) => match client.list_tools().await {
+                        Ok(tools) => {
+                            for def in tools {
+                                let (schema_hash, pin_status) = inspect_mcp_tool_pin(&server, &def);
+                                discovered_tools.push(McpDiscoveredTool {
+                                    name: def.name,
+                                    description: def.description,
+                                    schema_hash,
+                                    pin_status: pin_status.as_str().to_string(),
+                                    expected_hash: pin_status.expected_hash().map(String::from),
+                                });
+                            }
+                        }
+                        Err(err) => {
+                            discover_error = Some(err.to_string());
+                        }
+                    },
+                    Err(err) => {
+                        discover_error = Some(err.to_string());
+                    }
+                },
+                Err(err) => {
+                    discover_error = Some(err.to_string());
+                }
+            }
+        }
+
+        servers.push(McpServerStatus {
+            name: server.name,
+            transport: server.transport,
+            url: server.url,
+            command: server.command,
+            allowed_tools: server.allowed_tools,
+            pinned_tool_hashes: server.pinned_tool_hashes,
+            discovered_tools,
+            discover_error,
+        });
+    }
+
+    Ok(Json(BotMcpResponse { servers }))
+}
+
+async fn pin_bot_mcp_tool_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, server)): Path<(String, String)>,
+    Json(req): Json<PinMcpToolRequest>,
+) -> Result<Json<PinMcpToolResponse>, DaemonError> {
+    let (pinned_server, pinned_tool, pinned_hash) =
+        state.pin_mcp_tool(&id, &server, &req.tool_name, &req.schema_hash)?;
+    Ok(Json(PinMcpToolResponse {
+        ok: true,
+        server: pinned_server,
+        tool_name: pinned_tool,
+        schema_hash: pinned_hash,
     }))
 }
 

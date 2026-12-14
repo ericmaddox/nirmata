@@ -21,6 +21,7 @@ use crate::error::ToolError;
 use crate::exec_tools::{ArgvExecTool, PythonTool, ShellTool};
 use crate::fs_tools::{FileEditTool, FileReadTool, FileWriteTool, SearchFilesTool};
 use crate::handoff_tool::HandoffTool;
+use crate::mcp_client::McpCallTool;
 use crate::skill_tool::LoadSkillTool;
 use crate::web_tools::{WebFetchTool, WebSearchTool};
 
@@ -391,6 +392,7 @@ impl ToolRegistry {
         registry.register(Arc::new(ComputerControlTool::with_unavailable_driver()));
         registry.register(Arc::new(HandoffTool));
         registry.register(Arc::new(LoadSkillTool));
+        registry.register(Arc::new(McpCallTool));
         registry
     }
 

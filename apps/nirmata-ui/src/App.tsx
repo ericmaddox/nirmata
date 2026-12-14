@@ -10,6 +10,7 @@ import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
 import { TopBar } from "./components/TopBar";
 import type {
+  BotMcpResponse,
   BotMemoryResponse,
   BotSchedule,
   BotSessionResponse,
@@ -28,6 +29,7 @@ import type {
   MemoryKind,
   MemorySearchResponse,
   MorningReport,
+  PinMcpToolResponse,
   ProviderKeyResponse,
   ProviderKind,
   ProvidersStatusResponse,
@@ -89,6 +91,7 @@ export function App() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [modelDrawerOpen, setModelDrawerOpen] = useState(false);
+  const [mcpDrawerOpen, setMcpDrawerOpen] = useState(false);
   const [composerDraft, setComposerDraft] = useState<{
     text: string;
     seq: number;
@@ -827,6 +830,26 @@ export function App() {
     [api],
   );
 
+  const handleGetBotMcp = useCallback(
+    (botId: string, discover?: boolean): Promise<BotMcpResponse> =>
+      api.getBotMcp(botId, discover),
+    [api],
+  );
+
+  const handlePinBotMcpTool = useCallback(
+    async (
+      botId: string,
+      server: string,
+      toolName: string,
+      schemaHash: string,
+    ): Promise<PinMcpToolResponse> => {
+      const res = await api.pinBotMcpTool(botId, server, toolName, schemaHash);
+      await fetchTape(botId);
+      return res;
+    },
+    [api, fetchTape],
+  );
+
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
   const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
@@ -848,7 +871,21 @@ export function App() {
         onToggleModelDrawer={() => {
           setModelDrawerOpen((prev) => {
             const next = !prev;
-            if (next) setCreateDrawerOpen(false);
+            if (next) {
+              setCreateDrawerOpen(false);
+              setMcpDrawerOpen(false);
+            }
+            return next;
+          });
+        }}
+        mcpDrawerOpen={mcpDrawerOpen}
+        onToggleMcpDrawer={() => {
+          setMcpDrawerOpen((prev) => {
+            const next = !prev;
+            if (next) {
+              setCreateDrawerOpen(false);
+              setModelDrawerOpen(false);
+            }
             return next;
           });
         }}
@@ -868,7 +905,10 @@ export function App() {
           onToggleCreateDrawer={() => {
             setCreateDrawerOpen((prev) => {
               const next = !prev;
-              if (next) setModelDrawerOpen(false);
+              if (next) {
+                setModelDrawerOpen(false);
+                setMcpDrawerOpen(false);
+              }
               return next;
             });
           }}
@@ -886,6 +926,7 @@ export function App() {
           session={activeSession}
           createDrawerOpen={createDrawerOpen}
           modelDrawerOpen={modelDrawerOpen}
+          mcpDrawerOpen={mcpDrawerOpen}
           composerDraft={composerDraft}
           sending={sending}
           resolvingToken={resolvingToken}
@@ -898,12 +939,15 @@ export function App() {
           errorMessage={errorMessage}
           onCloseCreateDrawer={() => setCreateDrawerOpen(false)}
           onCloseModelDrawer={() => setModelDrawerOpen(false)}
+          onCloseMcpDrawer={() => setMcpDrawerOpen(false)}
           onCreateBot={handleCreateBot}
           onDraftWithLoom={handleDraftWithLoom}
           onGetProvidersStatus={handleGetProvidersStatus}
           onSetProviderKey={handleSetProviderKey}
           onDeleteProviderKey={handleDeleteProviderKey}
           onUpdateBotModel={handleUpdateBotModel}
+          onGetBotMcp={handleGetBotMcp}
+          onPinBotMcpTool={handlePinBotMcpTool}
           onListSchedules={handleListSchedules}
           onCreateSchedule={handleCreateSchedule}
           onToggleSchedule={handleToggleSchedule}

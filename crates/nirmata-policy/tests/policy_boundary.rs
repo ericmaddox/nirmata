@@ -58,6 +58,7 @@ fn make_bot_config(
             allow_public_web: false,
         },
         budgets: BudgetsConfig::default(),
+        mcp_servers: Vec::new(),
     }
 }
 

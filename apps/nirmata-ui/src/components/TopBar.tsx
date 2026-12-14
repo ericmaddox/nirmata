@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   OctagonX,
+  Plug,
   RotateCcw,
   ShieldAlert,
   ShieldCheck,
@@ -22,6 +23,8 @@ interface TopBarProps {
   tokensPerSec: number;
   modelDrawerOpen: boolean;
   onToggleModelDrawer: () => void;
+  mcpDrawerOpen: boolean;
+  onToggleMcpDrawer: () => void;
   killingAll: boolean;
   revivingAll: boolean;
   onKillAll: () => void;
@@ -125,6 +128,8 @@ export function TopBar({
   activeBot,
   modelDrawerOpen,
   onToggleModelDrawer,
+  mcpDrawerOpen,
+  onToggleMcpDrawer,
   killingAll,
   revivingAll,
   onKillAll,
@@ -241,6 +246,19 @@ export function TopBar({
         >
           <SlidersHorizontal size={13} strokeWidth={1.6} aria-hidden="true" />
           <span>Models</span>
+        </button>
+
+        <button
+          type="button"
+          className={`topbar-models-btn ${
+            mcpDrawerOpen ? "topbar-models-btn-active" : ""
+          }`}
+          onClick={onToggleMcpDrawer}
+          aria-pressed={mcpDrawerOpen}
+          title="Inspect governed MCP servers and pin SHA-256 tool schemas"
+        >
+          <Plug size={13} strokeWidth={1.6} aria-hidden="true" />
+          <span>MCP</span>
         </button>
 
         <span className="topbar-divider" aria-hidden="true" />

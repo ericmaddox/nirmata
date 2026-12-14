@@ -291,6 +291,8 @@ export type TapeEventType =
   | "workspace_snapshot_created"
   | "workspace_rolled_back"
   | "eval_case_harvested"
+  | "mcp_schema_pinned"
+  | "mcp_schema_mismatch"
   | string;
 
 export interface TapeEvent {
@@ -508,4 +510,38 @@ export interface HarvestedEvalResponse {
   eval_file: string;
   tool_name: string;
   expected_decision: string;
+}
+
+export type McpTransport = "stdio" | "http";
+
+export type McpPinStatus = "pinned" | "unpinned" | "mismatch";
+
+export interface McpDiscoveredTool {
+  name: string;
+  description: string;
+  schema_hash: string;
+  pin_status: McpPinStatus;
+  expected_hash: string | null;
+}
+
+export interface McpServerStatus {
+  name: string;
+  transport: McpTransport;
+  url: string | null;
+  command: string | null;
+  allowed_tools: string[];
+  pinned_tool_hashes: Record<string, string>;
+  discovered_tools: McpDiscoveredTool[];
+  discover_error: string | null;
+}
+
+export interface BotMcpResponse {
+  servers: McpServerStatus[];
+}
+
+export interface PinMcpToolResponse {
+  ok: boolean;
+  server: string;
+  tool_name: string;
+  schema_hash: string;
 }

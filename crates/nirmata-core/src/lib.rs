@@ -8,9 +8,10 @@ pub mod risk;
 pub mod tape;
 
 pub use bot::{
-    parse_skill_frontmatter, validate_skill_name, BotConfig, BotFolder, BotMetadata, BotRole,
-    BudgetsConfig, ModelBudgetConfig, ModelConfig, PermissionsConfig, ProviderKind, SkillFile,
-    SkillMetadata, ToolsConfig, MAX_SKILL_DESCRIPTION_CHARS,
+    is_valid_sha256_hex, parse_skill_frontmatter, validate_mcp_server_name, validate_skill_name,
+    BotConfig, BotFolder, BotMetadata, BotRole, BudgetsConfig, McpServerConfig, McpTransport,
+    ModelBudgetConfig, ModelConfig, PermissionsConfig, ProviderKind, SkillFile, SkillMetadata,
+    ToolsConfig, MAX_SKILL_DESCRIPTION_CHARS,
 };
 pub use error::CoreError;
 pub use handoff::{ChangedFile, HandoffRequest, HandoffResult, HandoffStatus};

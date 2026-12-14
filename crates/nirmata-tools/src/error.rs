@@ -43,4 +43,8 @@ pub enum ToolError {
     /// Tool execution failed with a descriptive error.
     #[error("tool execution failed: {0}")]
     ExecutionFailed(String),
+
+    /// MCP tool schema-hash pinning check failed (fail-closed).
+    #[error("MCP schema pin error: {0}")]
+    McpPin(#[from] crate::mcp_client::McpPinError),
 }

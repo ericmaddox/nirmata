@@ -711,6 +711,80 @@ impl DaemonState {
         Ok((provider, effective_model, updated_budget))
     }
 
+    /// Validates and pins an MCP tool's SHA-256 schema hash in memory and persists it to
+    /// `<bot_dir>/bot.toml`, recording [`TapeEventType::McpSchemaPinned`] on the audit tape.
+    pub fn pin_mcp_tool(
+        &self,
+        bot_id: &str,
+        server_name: &str,
+        tool_name: &str,
+        schema_hash: &str,
+    ) -> Result<(String, String, String), DaemonError> {
+        let trimmed_server = server_name.trim();
+        let trimmed_tool = tool_name.trim();
+        if trimmed_tool.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "tool_name must not be empty".to_string(),
+            ));
+        }
+        let normalized_hash = schema_hash.trim().to_ascii_lowercase();
+        if !nirmata_core::is_valid_sha256_hex(&normalized_hash) {
+            return Err(DaemonError::InvalidRequest(
+                "schema_hash must be a valid 64-character hex SHA-256 digest".to_string(),
+            ));
+        }
+
+        let bot_arc = self.get_bot(bot_id)?;
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+            let mut candidate = bot.folder.config.clone();
+            let Some(server) = candidate
+                .mcp_servers
+                .iter_mut()
+                .find(|s| s.name == trimmed_server)
+            else {
+                return Err(DaemonError::Core(nirmata_core::CoreError::NotFound(
+                    format!("MCP server '{trimmed_server}' not found in bot '{bot_id}'"),
+                )));
+            };
+
+            server
+                .pinned_tool_hashes
+                .insert(trimmed_tool.to_string(), normalized_hash.clone());
+            candidate.validate()?;
+
+            let toml_str = toml::to_string_pretty(&candidate).map_err(|e| {
+                DaemonError::Internal(format!("failed to serialize bot.toml: {e}"))
+            })?;
+            let config_path = bot.folder.root.join("bot.toml");
+            std::fs::write(&config_path, toml_str)?;
+
+            bot.folder.config = candidate;
+            bot.log_tape(
+                TapeEventType::McpSchemaPinned,
+                json!({
+                    "server": trimmed_server,
+                    "tool_name": trimmed_tool,
+                    "schema_hash": normalized_hash,
+                }),
+                &secret_refs,
+            )?;
+        }
+
+        self.emit(DaemonEvent::BotsUpdated);
+        Ok((
+            trimmed_server.to_string(),
+            trimmed_tool.to_string(),
+            normalized_hash,
+        ))
+    }
+
     /// Configures the root directory used when scaffolding and hot-loading new bots via `POST /api/bots`.
     pub fn set_bots_dir(&self, dir: PathBuf) {
         if let Ok(mut guard) = self.bots_dir.write() {
