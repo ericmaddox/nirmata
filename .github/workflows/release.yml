@@ -53,6 +53,6 @@ jobs:
           tagName: ${{ github.ref_name }}
           releaseName: "Nirmata ${{ github.ref_name }}"
           releaseBody: "Automated desktop release for Windows (.msi/.exe) and macOS (.dmg/.app)."
-          releaseDraft: true
+          releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
