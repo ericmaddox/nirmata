@@ -13,18 +13,22 @@ import type {
   BotMemoryResponse,
   BotSchedule,
   BotSessionResponse,
+  BotSnapshotsResponse,
   BotSummary,
   BotTapeResponse,
   ConnectionState,
   CreateBotRequest,
   CreateScheduleRequest,
+  CreateSnapshotResponse,
   DaemonEvent,
   DeleteScheduleResponse,
   HandoffRequest,
+  HarvestedEvalResponse,
   HealthResponse,
   MemoryKind,
   MemorySearchResponse,
   MorningReport,
+  RollbackSnapshotResponse,
 } from "./types";
 
 const STORAGE_URL_KEY = "nirmata.daemonUrl";
@@ -57,6 +61,11 @@ export function App() {
   );
   const [memoryLoading, setMemoryLoading] = useState(false);
   const [memoryError, setMemoryError] = useState<string | null>(null);
+  const [snapshots, setSnapshots] = useState<
+    Record<string, BotSnapshotsResponse>
+  >({});
+  const [snapshotsLoading, setSnapshotsLoading] = useState(false);
+  const [snapshotsError, setSnapshotsError] = useState<string | null>(null);
 
   const [sending, setSending] = useState(false);
   const [resolvingToken, setResolvingToken] = useState<string | null>(null);
@@ -137,6 +146,24 @@ export function App() {
     [api],
   );
 
+  const fetchSnapshots = useCallback(
+    async (botId: string) => {
+      setSnapshotsLoading(true);
+      setSnapshotsError(null);
+      try {
+        const res = await api.getBotSnapshots(botId);
+        setSnapshots((prev) => ({ ...prev, [botId]: res }));
+      } catch (err) {
+        setSnapshotsError(
+          `Failed to load snapshots for ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        setSnapshotsLoading(false);
+      }
+    },
+    [api],
+  );
+
   const refreshAll = useCallback(async () => {
     if (refreshInFlightRef.current) {
       return refreshInFlightRef.current;
@@ -162,6 +189,7 @@ export function App() {
             fetchSession(nextSelected),
             fetchTape(nextSelected),
             fetchMemory(nextSelected),
+            fetchSnapshots(nextSelected),
           ]);
         }
       } catch (err) {
@@ -176,7 +204,7 @@ export function App() {
 
     refreshInFlightRef.current = work;
     return work;
-  }, [api, daemonUrl, fetchSession, fetchTape, fetchMemory]);
+  }, [api, daemonUrl, fetchSession, fetchTape, fetchMemory, fetchSnapshots]);
 
   const handleDaemonEvent = useCallback(
     (event: DaemonEvent) => {
@@ -389,14 +417,15 @@ export function App() {
     };
   }, [daemonUrl, handleDaemonEvent, refreshAll]);
 
-  // Load session, audit tape & memory whenever user switches selected bot.
+  // Load session, audit tape, memory & snapshots whenever user switches selected bot.
   useEffect(() => {
     if (selectedBotId) {
       void fetchSession(selectedBotId);
       void fetchTape(selectedBotId);
       void fetchMemory(selectedBotId);
+      void fetchSnapshots(selectedBotId);
     }
-  }, [selectedBotId, fetchSession, fetchTape, fetchMemory]);
+  }, [selectedBotId, fetchSession, fetchTape, fetchMemory, fetchSnapshots]);
 
   const handleChangeDaemonUrl = (rawUrl: string) => {
     const normalized = normalizeBaseUrl(rawUrl);
@@ -454,6 +483,7 @@ export function App() {
         fetchSession(selectedBotId),
         fetchTape(selectedBotId),
         fetchMemory(selectedBotId),
+        fetchSnapshots(selectedBotId),
         api.listBots().then(setBots),
       ]);
     } catch (err) {
@@ -464,6 +494,7 @@ export function App() {
         fetchSession(selectedBotId),
         fetchTape(selectedBotId),
         fetchMemory(selectedBotId),
+        fetchSnapshots(selectedBotId),
       ]);
     } finally {
       setSending(false);
@@ -480,6 +511,7 @@ export function App() {
           fetchSession(selectedBotId),
           fetchTape(selectedBotId),
           fetchMemory(selectedBotId),
+          fetchSnapshots(selectedBotId),
         ]);
       }
       const updatedBots = await api.listBots();
@@ -617,6 +649,7 @@ export function App() {
         fetchSession(botId),
         fetchTape(botId),
         fetchMemory(botId),
+        fetchSnapshots(botId),
         api.listBots().then(setBots),
       ]);
     } catch (err) {
@@ -627,6 +660,7 @@ export function App() {
         fetchSession(botId),
         fetchTape(botId),
         fetchMemory(botId),
+        fetchSnapshots(botId),
       ]);
     } finally {
       setRunningOvernight(false);
@@ -723,10 +757,47 @@ export function App() {
     [api, fetchMemory, fetchTape],
   );
 
+  const handleCreateSnapshot = useCallback(
+    async (botId: string): Promise<CreateSnapshotResponse> => {
+      const res = await api.createBotSnapshot(botId);
+      await Promise.all([fetchSnapshots(botId), fetchTape(botId)]);
+      return res;
+    },
+    [api, fetchSnapshots, fetchTape],
+  );
+
+  const handleRollbackSnapshot = useCallback(
+    async (
+      botId: string,
+      snapshotId: string,
+    ): Promise<RollbackSnapshotResponse> => {
+      const res = await api.rollbackBotSnapshot(botId, snapshotId);
+      await Promise.all([
+        fetchSnapshots(botId),
+        fetchSession(botId),
+        fetchTape(botId),
+      ]);
+      return res;
+    },
+    [api, fetchSnapshots, fetchSession, fetchTape],
+  );
+
+  const handleExportTapeEval = useCallback(
+    async (botId: string, seq: number): Promise<HarvestedEvalResponse> => {
+      const res = await api.exportTapeEval(botId, seq);
+      await fetchTape(botId);
+      return res;
+    },
+    [api, fetchTape],
+  );
+
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
   const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
   const activeMemory = selectedBotId ? memories[selectedBotId] ?? null : null;
+  const activeSnapshots = selectedBotId
+    ? snapshots[selectedBotId] ?? null
+    : null;
 
   return (
     <div className="app-shell">
@@ -803,6 +874,9 @@ export function App() {
           memory={activeMemory}
           memoryLoading={memoryLoading}
           memoryError={memoryError}
+          snapshots={activeSnapshots}
+          snapshotsLoading={snapshotsLoading}
+          snapshotsError={snapshotsError}
           onRefreshTape={() => {
             if (selectedBotId) {
               void fetchTape(selectedBotId);
@@ -813,9 +887,17 @@ export function App() {
               void fetchMemory(selectedBotId);
             }
           }}
+          onRefreshSnapshots={() => {
+            if (selectedBotId) {
+              void fetchSnapshots(selectedBotId);
+            }
+          }}
           onSearchMemory={handleSearchMemory}
           onPromoteMemory={handlePromoteMemory}
           onDeleteMemory={handleDeleteMemory}
+          onCreateSnapshot={handleCreateSnapshot}
+          onRollbackSnapshot={handleRollbackSnapshot}
+          onExportTapeEval={handleExportTapeEval}
         />
       </div>
     </div>

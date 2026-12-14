@@ -34,8 +34,12 @@ use uuid::Uuid;
 use crate::agent_loop::{execute_handoff, resolve_approval, run_bot_turn, TurnResult};
 use crate::error::DaemonError;
 use crate::overnight::{MorningReport, OvernightSession};
-use crate::replay::{GoldenCase, GoldenTapeSuite, ReplayReport};
+use crate::replay::{
+    harvest_tape_entry_to_eval_with_context, GoldenCase, GoldenTapeSuite, HarvestedEvalResponse,
+    ReplayReport,
+};
 use crate::scheduler::{BotSchedule, DEFAULT_MAX_CONSECUTIVE_FAILURES as DEFAULT_SCHED_MAX_FAILURES};
+use crate::snapshots::WorkspaceSnapshotSummary;
 use crate::state::{BotStatus, DaemonEvent, DaemonState, PendingApproval, ToolCard, WorkbenchState};
 
 /// Default local OpenAI-compatible model endpoint used when scaffolding new bots via `POST /api/bots`.
@@ -319,6 +323,33 @@ pub struct BotTapeResponse {
     pub events: Vec<TapeEvent>,
 }
 
+/// Response returned by `GET /api/bots/{id}/snapshots`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ListSnapshotsResponse {
+    /// Retained workspace snapshots ordered newest-first.
+    pub snapshots: Vec<WorkspaceSnapshotSummary>,
+}
+
+/// Response returned by `POST /api/bots/{id}/snapshots`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateSnapshotResponse {
+    /// Summary of the newly created workspace snapshot.
+    pub snapshot: WorkspaceSnapshotSummary,
+}
+
+/// Response returned by `POST /api/bots/{id}/snapshots/{snapshot_id}/rollback`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RollbackSnapshotResponse {
+    /// Confirms the rollback succeeded.
+    pub ok: bool,
+    /// Identifier of the restored snapshot.
+    pub snapshot_id: String,
+    /// Number of files restored from the snapshot manifest.
+    pub restored_files: usize,
+    /// Number of post-snapshot files removed from the workspace.
+    pub removed_files: usize,
+}
+
 /// Request body for `POST /api/bots/{id}/overnight`.
 #[derive(Debug, Default, Deserialize)]
 pub struct OvernightRunRequest {
@@ -391,6 +422,18 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/kill-all", post(kill_all_handler))
         .route("/api/reset-all", post(reset_all_handler))
         .route("/api/bots/{id}/tape", get(tape_handler))
+        .route(
+            "/api/bots/{id}/tape/{seq}/export-eval",
+            post(export_eval_handler),
+        )
+        .route(
+            "/api/bots/{id}/snapshots",
+            get(list_snapshots_handler).post(create_snapshot_handler),
+        )
+        .route(
+            "/api/bots/{id}/snapshots/{snapshot_id}/rollback",
+            post(rollback_snapshot_handler),
+        )
         .route("/api/bots/{id}/memory", get(list_memory_handler))
         .route("/api/bots/{id}/memory/search", get(search_memory_handler))
         .route(
@@ -840,6 +883,96 @@ async fn tape_handler(
         verified_count,
         chain_valid: true,
         events,
+    }))
+}
+
+async fn export_eval_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, seq)): Path<(String, u64)>,
+) -> Result<Json<HarvestedEvalResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let sandbox_enforced = matches!(
+        state.sandbox.capability(),
+        nirmata_sandbox::SandboxCapability::Enforced { .. }
+    );
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    let (bot_dir, bot_config, workspace_root, target_event, all_events) = {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let events = bot.tape.events().to_vec();
+        let target = events
+            .iter()
+            .find(|e| e.seq == seq)
+            .cloned()
+            .ok_or(DaemonError::TapeEventNotFound(seq))?;
+        (
+            bot.folder.root.clone(),
+            bot.folder.config.clone(),
+            bot.workspace_root.clone(),
+            target,
+            events,
+        )
+    };
+
+    let harvested = harvest_tape_entry_to_eval_with_context(
+        &bot_dir,
+        &id,
+        &bot_config,
+        &workspace_root,
+        &target_event,
+        &all_events,
+        sandbox_enforced,
+    )?;
+
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.log_tape(
+            TapeEventType::EvalCaseHarvested,
+            json!({
+                "source_seq": seq,
+                "case_id": harvested.case_id,
+                "eval_file": harvested.eval_file,
+                "tool_name": harvested.tool_name,
+                "expected_decision": harvested.expected_decision,
+            }),
+            &secret_refs,
+        )?;
+    }
+
+    Ok(Json(harvested))
+}
+
+async fn list_snapshots_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<ListSnapshotsResponse>, DaemonError> {
+    let snapshots = state.list_bot_snapshots(&id)?;
+    Ok(Json(ListSnapshotsResponse { snapshots }))
+}
+
+async fn create_snapshot_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<CreateSnapshotResponse>, DaemonError> {
+    let snapshot = state.create_bot_snapshot(&id, "manual")?;
+    Ok(Json(CreateSnapshotResponse { snapshot }))
+}
+
+async fn rollback_snapshot_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, snapshot_id)): Path<(String, String)>,
+) -> Result<Json<RollbackSnapshotResponse>, DaemonError> {
+    let result = state.rollback_bot_snapshot(&id, &snapshot_id)?;
+    Ok(Json(RollbackSnapshotResponse {
+        ok: true,
+        snapshot_id: result.snapshot_id,
+        restored_files: result.restored_files,
+        removed_files: result.removed_files,
     }))
 }
 

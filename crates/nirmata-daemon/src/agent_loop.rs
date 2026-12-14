@@ -510,6 +510,12 @@ pub async fn resolve_approval(
             status: BotStatus::Working,
         });
 
+        let approved_risk =
+            effective_proposal_risk(&state, &record.approval.tool_name, &record.approval.proposal);
+        if matches!(approved_risk, RiskClass::Write | RiskClass::Destructive) {
+            state.create_bot_snapshot(&bot_id, &record.approval.tool_name)?;
+        }
+
         let exec_res = if record.approval.tool_name.trim().eq_ignore_ascii_case("handoff") {
             execute_handoff_tool_proposal(
                 &state,
@@ -1218,8 +1224,13 @@ async fn process_tool_calls(
             }));
         }
 
-        // 3. Execute through ToolRegistry (which runs fail-closed PolicyEngine::evaluate),
+        // 3. Auto-snapshot the workspace before any Write or Destructive tool execution,
+        // then execute through ToolRegistry (which runs fail-closed PolicyEngine::evaluate),
         // or intercept `handoff` for in-loop 1-hop Lead-to-Worker delegation.
+        if matches!(risk_class, RiskClass::Write | RiskClass::Destructive) {
+            state.create_bot_snapshot(bot_id, &tool_name)?;
+        }
+
         let outcome_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
             execute_handoff_tool_proposal(
                 state,

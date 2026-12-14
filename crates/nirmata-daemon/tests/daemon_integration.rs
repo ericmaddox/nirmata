@@ -12,10 +12,11 @@ use nirmata_core::{
 };
 use nirmata_daemon::{
     serve, BotKillResponse, BotMemoryResponse, BotResetResponse, BotSchedule, BotSessionResponse,
-    BotStatus, BotSummary, BotTapeResponse, ClearTaintResponse, DaemonEvent, DaemonState,
-    DeleteMemoryResponse, DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse,
-    GoldenCase, HealthResponse, MemorySearchResponse, MorningReport, PromoteMemoryResponse,
-    ReplayReport, ToggleSkillResponse, TurnResult,
+    BotStatus, BotSummary, BotTapeResponse, ClearTaintResponse, CreateSnapshotResponse,
+    DaemonEvent, DaemonState, DeleteMemoryResponse, DeleteScheduleResponse, GlobalKillResponse,
+    GlobalResetResponse, GoldenCase, HarvestedEvalResponse, HealthResponse, ListSnapshotsResponse,
+    MemorySearchResponse, MorningReport, PromoteMemoryResponse, ReplayReport,
+    RollbackSnapshotResponse, ToggleSkillResponse, TurnResult,
 };
 use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
 use nirmata_policy::{PolicyEngine, ToolProposal};
@@ -2332,6 +2333,300 @@ async fn memory_api_quarantines_untrusted_then_promotes_searches_and_deletes() {
         .events
         .iter()
         .any(|e| e.event_type == TapeEventType::MemoryDeleted));
+
+    server_handle.abort();
+}
+
+/// Phase 4 Test 1: Executing `file_write` automatically creates a workspace snapshot visible via
+/// `GET /api/bots/{id}/snapshots`; calling `POST /api/bots/{id}/snapshots/{snapshot_id}/rollback`
+/// restores the workspace byte-for-byte, removes post-snapshot files, and logs `WorkspaceRolledBack`.
+#[tokio::test]
+async fn file_write_auto_creates_snapshot_and_rollback_restores_workspace_and_logs_tape() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let notes_file = ws.join("notes.txt");
+    fs::write(&notes_file, "initial content\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "snap-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "file_write", "file_edit"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-write-1",
+            "file_write",
+            r#"{"path":"notes.txt","content":"overwritten content\n"}"#,
+        ),
+        ScriptedResponse::tool_call(
+            "tc-write-2",
+            "file_write",
+            r#"{"path":"new_file.txt","content":"post-snapshot file\n"}"#,
+        ),
+        ScriptedResponse::text("Wrote notes.txt and new_file.txt."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Run chat turn that executes two `file_write` calls.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/snap-bot/chat"))
+        .json(&json!({ "message": "Overwrite notes.txt and create new_file.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+    assert_eq!(
+        fs::read_to_string(&notes_file).unwrap(),
+        "overwritten content\n"
+    );
+    assert!(ws.join("new_file.txt").is_file());
+
+    // 2. Verify automatic snapshots exist via GET /api/bots/{id}/snapshots.
+    let listed: ListSnapshotsResponse = http
+        .get(format!("{base}/api/bots/snap-bot/snapshots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        listed.snapshots.len() >= 2,
+        "expected at least 2 auto-snapshots from 2 file_write calls, got {}",
+        listed.snapshots.len()
+    );
+    assert!(listed.snapshots.iter().all(|s| s.trigger == "file_write"));
+
+    // The oldest snapshot (last in newest-first list) was captured right before the first `file_write`.
+    let pre_write_snap_id = listed.snapshots.last().unwrap().id.clone();
+
+    // 3. Also test manual snapshot creation via POST /api/bots/{id}/snapshots.
+    let manual: CreateSnapshotResponse = http
+        .post(format!("{base}/api/bots/snap-bot/snapshots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(manual.snapshot.trigger, "manual");
+    assert_eq!(manual.snapshot.file_count, 2);
+
+    // 4. Roll back to the pre-`file_write` snapshot via POST /api/bots/{id}/snapshots/{id}/rollback.
+    let rollback: RollbackSnapshotResponse = http
+        .post(format!(
+            "{base}/api/bots/snap-bot/snapshots/{pre_write_snap_id}/rollback"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(rollback.ok);
+    assert_eq!(rollback.snapshot_id, pre_write_snap_id);
+    assert_eq!(rollback.restored_files, 1);
+    assert_eq!(rollback.removed_files, 1);
+
+    // 5. Verify workspace is restored byte-for-byte and post-snapshot file is gone.
+    assert_eq!(fs::read_to_string(&notes_file).unwrap(), "initial content\n");
+    assert!(!ws.join("new_file.txt").exists());
+
+    // 6. Verify hash-chained audit tape contains WorkspaceSnapshotCreated & WorkspaceRolledBack.
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/snap-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+    assert!(TapeLog::verify_events(&tape.events).is_ok());
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::WorkspaceSnapshotCreated));
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::WorkspaceRolledBack));
+
+    server_handle.abort();
+}
+
+/// Phase 4 Test 2: Calling `POST /api/bots/{id}/tape/{seq}/export-eval` on tool tape entries
+/// writes `<bot_dir>/evals/harvested.jsonl`, logs `EvalCaseHarvested`, and running
+/// `nirmata_daemon::replay::run_replay_suite(...)` against that file passes 100%.
+#[tokio::test]
+async fn export_eval_harvests_tool_tape_event_and_passes_replay_suite_100_percent() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("main.rs"), "fn main() {}\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "eval-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "file_write", "shell"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-write",
+            "file_write",
+            r#"{"path":"hello.txt","content":"hello eval\n"}"#,
+        ),
+        ScriptedResponse::tool_call("tc-rm", "shell", r#"{"command":"rm -rf build"}"#),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Execute turn: `file_write` succeeds, then destructive `shell` pauses for approval.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/eval-bot/chat"))
+        .json(&json!({ "message": "Write hello.txt and clean build" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::WaitingApproval { .. }));
+
+    // Fetch tape and locate tool events.
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/eval-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+
+    let write_executed_seq = tape
+        .events
+        .iter()
+        .find(|e| {
+            e.event_type == TapeEventType::ToolExecuted
+                && e.payload.get("tool_name").and_then(|v| v.as_str()) == Some("file_write")
+        })
+        .expect("expected ToolExecuted for file_write")
+        .seq;
+
+    let shell_policy_seq = tape
+        .events
+        .iter()
+        .find(|e| {
+            e.event_type == TapeEventType::PolicyEvaluated
+                && e.payload.get("tool_name").and_then(|v| v.as_str()) == Some("shell")
+        })
+        .expect("expected PolicyEvaluated for shell")
+        .seq;
+
+    // Non-tool event (SessionStarted at seq 1) must be rejected fail-closed (400 Bad Request).
+    let bad_resp = http
+        .post(format!("{base}/api/bots/eval-bot/tape/1/export-eval"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // Harvest both tool events via POST /api/bots/{id}/tape/{seq}/export-eval.
+    let harvested_write: HarvestedEvalResponse = http
+        .post(format!(
+            "{base}/api/bots/eval-bot/tape/{write_executed_seq}/export-eval"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(harvested_write.tool_name, "file_write");
+    assert_eq!(harvested_write.expected_decision, "allow");
+    assert_eq!(harvested_write.eval_file, "evals/harvested.jsonl");
+
+    let harvested_shell: HarvestedEvalResponse = http
+        .post(format!(
+            "{base}/api/bots/eval-bot/tape/{shell_policy_seq}/export-eval"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(harvested_shell.tool_name, "shell");
+    assert_eq!(harvested_shell.expected_decision, "ask");
+    assert_eq!(harvested_shell.eval_file, "evals/harvested.jsonl");
+
+    // Verify `<bot_dir>/evals/harvested.jsonl` exists and passes `run_replay_suite` 100%!
+    let harvested_path = bot_dir.join("evals").join("harvested.jsonl");
+    assert!(harvested_path.is_file());
+
+    let report = nirmata_daemon::replay::run_replay_suite(&harvested_path, &bot_dir).unwrap();
+    assert_eq!(report.total, 2);
+    assert_eq!(report.passed, 2);
+    assert_eq!(report.failed, 0);
+    assert!(
+        report.regressions.is_empty(),
+        "unexpected regressions: {:?}",
+        report.regressions
+    );
+
+    // Verify EvalCaseHarvested events were recorded on the hash-chained audit tape.
+    let final_tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/eval-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(final_tape.chain_valid);
+    assert!(TapeLog::verify_events(&final_tape.events).is_ok());
+    let harvested_events = final_tape
+        .events
+        .iter()
+        .filter(|e| e.event_type == TapeEventType::EvalCaseHarvested)
+        .count();
+    assert_eq!(harvested_events, 2);
 
     server_handle.abort();
 }

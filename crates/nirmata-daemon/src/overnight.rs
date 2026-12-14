@@ -116,6 +116,9 @@ impl OvernightSession {
             status: BotStatus::Overnight,
         });
 
+        // Capture a pre-flight workspace snapshot before any overnight task runs.
+        state.create_bot_snapshot(&self.bot_id, "overnight")?;
+
         let mut completed_tasks = Vec::new();
         let mut held_actions = Vec::new();
         let mut changed_files: Vec<ChangedFile> = Vec::new();

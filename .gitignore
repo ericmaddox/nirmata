@@ -11,6 +11,8 @@ apps/nirmata-ui/src-tauri/gen/
 # Runtime bot state, tapes, and temporary files
 bots/dorothy/
 bots/*/memory/
+bots/*/snapshots/
+bots/*/evals/
 *.tape.jsonl
 tape.jsonl
 memory.jsonl

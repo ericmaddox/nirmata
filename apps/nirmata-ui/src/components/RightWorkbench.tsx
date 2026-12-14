@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import {
   ArrowUpRight,
+  Camera,
   Check,
   ChevronDown,
   ChevronRight,
@@ -8,9 +9,12 @@ import {
   Database,
   ExternalLink,
   FileDiff,
+  FlaskConical,
   Globe,
+  History,
   Layers,
   RefreshCw,
+  RotateCcw,
   ScrollText,
   Search,
   ShieldAlert,
@@ -21,13 +25,18 @@ import {
 } from "lucide-react";
 import type {
   BotMemoryResponse,
+  BotSnapshotsResponse,
   BotTapeResponse,
+  CreateSnapshotResponse,
+  HarvestedEvalResponse,
   MemoryEntry,
   MemoryKind,
   MemorySearchHit,
   MemorySearchResponse,
+  RollbackSnapshotResponse,
   TapeEvent,
   WorkbenchState,
+  WorkspaceSnapshotSummary,
 } from "../types";
 import { copyToClipboard, formatDisplayPath } from "../utils";
 
@@ -40,8 +49,12 @@ interface RightWorkbenchProps {
   memory: BotMemoryResponse | null;
   memoryLoading: boolean;
   memoryError: string | null;
+  snapshots: BotSnapshotsResponse | null;
+  snapshotsLoading: boolean;
+  snapshotsError: string | null;
   onRefreshTape: () => void;
   onRefreshMemory: () => void;
+  onRefreshSnapshots: () => void;
   onSearchMemory: (
     botId: string,
     query: string,
@@ -50,10 +63,49 @@ interface RightWorkbenchProps {
   ) => Promise<MemorySearchResponse>;
   onPromoteMemory: (botId: string, entryId: string) => Promise<void>;
   onDeleteMemory: (botId: string, entryId: string) => Promise<void>;
+  onCreateSnapshot: (botId: string) => Promise<CreateSnapshotResponse>;
+  onRollbackSnapshot: (
+    botId: string,
+    snapshotId: string,
+  ) => Promise<RollbackSnapshotResponse>;
+  onExportTapeEval: (
+    botId: string,
+    seq: number,
+  ) => Promise<HarvestedEvalResponse>;
 }
 
 type WorkbenchTab = "diffs" | "terminal" | "browser" | "memory" | "tape";
+type DiffsSubView = "diffs" | "snapshots";
 type MemoryKindFilter = "all" | MemoryKind;
+
+const HARVESTABLE_TAPE_TYPES = new Set<string>([
+  "tool_proposed",
+  "policy_evaluated",
+  "tool_approved",
+  "tool_denied",
+  "tool_executed",
+  "tool_repaired",
+]);
+
+function formatBytes(bytes: number): string {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
+}
+
+function formatRelativeTime(iso: string): string {
+  try {
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
+    const diffSec = Math.max(0, Math.floor((Date.now() - d.getTime()) / 1000));
+    if (diffSec < 60) return `${diffSec}s ago`;
+    if (diffSec < 3600) return `${Math.floor(diffSec / 60)}m ago`;
+    if (diffSec < 86400) return `${Math.floor(diffSec / 3600)}h ago`;
+    return d.toLocaleDateString([], { month: "short", day: "numeric" });
+  } catch {
+    return iso;
+  }
+}
 
 function formatNumber(n: number): string {
   return n.toLocaleString();
@@ -115,38 +167,89 @@ function formatJson(value: unknown): string {
   }
 }
 
-function TapeEventRow({ event }: { event: TapeEvent }) {
+function TapeEventRow({
+  event,
+  canHarvest,
+  harvesting,
+  harvestedEval,
+  onHarvest,
+}: {
+  event: TapeEvent;
+  canHarvest: boolean;
+  harvesting: boolean;
+  harvestedEval?: HarvestedEvalResponse;
+  onHarvest: (seq: number) => void;
+}) {
   const [expanded, setExpanded] = useState(false);
 
   return (
     <div className="tape-event-row">
-      <button
-        type="button"
-        className="tape-event-header"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
-      >
-        <span className="tape-chevron" aria-hidden="true">
-          {expanded ? (
-            <ChevronDown size={13} strokeWidth={1.6} />
-          ) : (
-            <ChevronRight size={13} strokeWidth={1.6} />
-          )}
-        </span>
-        <span className="tape-seq mono tabular">#{event.seq}</span>
-        <span className="tape-type mono">{event.event_type}</span>
-        {event.redacted_fields.length > 0 && (
-          <span
-            className="tape-redacted mono tabular"
-            title={`Redacted fields: ${event.redacted_fields.join(", ")}`}
-          >
-            {event.redacted_fields.length} redacted
+      <div className="tape-event-header-wrap">
+        <button
+          type="button"
+          className="tape-event-header"
+          onClick={() => setExpanded((prev) => !prev)}
+          aria-expanded={expanded}
+        >
+          <span className="tape-chevron" aria-hidden="true">
+            {expanded ? (
+              <ChevronDown size={13} strokeWidth={1.6} />
+            ) : (
+              <ChevronRight size={13} strokeWidth={1.6} />
+            )}
           </span>
+          <span className="tape-seq mono tabular">#{event.seq}</span>
+          <span className="tape-type mono">{event.event_type}</span>
+          {event.redacted_fields.length > 0 && (
+            <span
+              className="tape-redacted mono tabular"
+              title={`Redacted fields: ${event.redacted_fields.join(", ")}`}
+            >
+              {event.redacted_fields.length} redacted
+            </span>
+          )}
+          <span className="tape-time mono tabular" title={event.timestamp_utc}>
+            {formatTapeTimestamp(event.timestamp_utc)}
+          </span>
+        </button>
+        {canHarvest && (
+          <button
+            type="button"
+            className={`tape-eval-btn ${
+              harvestedEval ? "tape-eval-btn-saved" : ""
+            }`}
+            disabled={harvesting}
+            onClick={() => onHarvest(event.seq)}
+            title={
+              harvestedEval
+                ? `Saved case ${harvestedEval.case_id} to ${harvestedEval.eval_file}`
+                : `Export tape #${event.seq} as a regression eval case`
+            }
+            aria-label={`Save tape entry #${event.seq} as eval`}
+          >
+            {harvestedEval ? (
+              <Check size={11} strokeWidth={1.8} aria-hidden="true" />
+            ) : (
+              <FlaskConical size={11} strokeWidth={1.6} aria-hidden="true" />
+            )}
+            <span>
+              {harvesting ? "Saving…" : harvestedEval ? "Saved" : "Save as Eval"}
+            </span>
+          </button>
         )}
-        <span className="tape-time mono tabular" title={event.timestamp_utc}>
-          {formatTapeTimestamp(event.timestamp_utc)}
-        </span>
-      </button>
+      </div>
+      {harvestedEval && (
+        <div
+          className="tape-eval-confirm mono"
+          role="status"
+          title={`Case ${harvestedEval.case_id} · tool ${harvestedEval.tool_name} · expected ${harvestedEval.expected_decision}`}
+        >
+          <Check size={11} strokeWidth={1.8} aria-hidden="true" />
+          <span>
+            Saved to {harvestedEval.eval_file || "evals/harvested.jsonl"}
+          </span>
+        </div>
+      )}
       {expanded && (
         <div className="tape-event-body">
           <div className="tape-hash-meta mono tabular" title={event.event_hash}>
@@ -158,6 +261,96 @@ function TapeEventRow({ event }: { event: TapeEvent }) {
         </div>
       )}
     </div>
+  );
+}
+
+function SnapshotCard({
+  snapshot,
+  confirming,
+  rollingBack,
+  disabled,
+  onRequestRollback,
+  onConfirmRollback,
+  onCancelRollback,
+}: {
+  snapshot: WorkspaceSnapshotSummary;
+  confirming: boolean;
+  rollingBack: boolean;
+  disabled: boolean;
+  onRequestRollback: (snapshotId: string) => void;
+  onConfirmRollback: (snapshotId: string) => void;
+  onCancelRollback: () => void;
+}) {
+  return (
+    <article className="snapshot-card">
+      <div className="snapshot-card-header">
+        <div className="snapshot-card-left">
+          <span className="snapshot-trigger-pill mono">{snapshot.trigger}</span>
+          <span
+            className="snapshot-id mono tabular"
+            title={snapshot.id}
+          >
+            {snapshot.id.slice(0, 8)}
+          </span>
+        </div>
+        <span
+          className="snapshot-time mono tabular"
+          title={snapshot.created_at}
+        >
+          {formatRelativeTime(snapshot.created_at)}
+        </span>
+      </div>
+
+      <div className="snapshot-card-footer">
+        <div className="snapshot-stats mono tabular">
+          <span>
+            {snapshot.file_count}{" "}
+            {snapshot.file_count === 1 ? "file" : "files"}
+          </span>
+          <span className="snapshot-stats-sep" aria-hidden="true">
+            ·
+          </span>
+          <span>{formatBytes(snapshot.total_bytes)}</span>
+        </div>
+
+        <div className="snapshot-actions">
+          {confirming ? (
+            <>
+              <button
+                type="button"
+                className="snapshot-confirm-btn"
+                disabled={disabled || rollingBack}
+                onClick={() => onConfirmRollback(snapshot.id)}
+                aria-label={`Confirm rollback to snapshot ${snapshot.id}`}
+              >
+                <RotateCcw size={11} strokeWidth={1.7} aria-hidden="true" />
+                <span>{rollingBack ? "Rolling back…" : "Confirm Rollback"}</span>
+              </button>
+              <button
+                type="button"
+                className="snapshot-cancel-btn"
+                disabled={rollingBack}
+                onClick={onCancelRollback}
+              >
+                Cancel
+              </button>
+            </>
+          ) : (
+            <button
+              type="button"
+              className="snapshot-rollback-btn"
+              disabled={disabled || rollingBack}
+              onClick={() => onRequestRollback(snapshot.id)}
+              title="Roll back workspace files to this snapshot"
+              aria-label={`Rollback workspace to snapshot ${snapshot.id}`}
+            >
+              <RotateCcw size={11} strokeWidth={1.6} aria-hidden="true" />
+              <span>Rollback</span>
+            </button>
+          )}
+        </div>
+      </div>
+    </article>
   );
 }
 
@@ -291,13 +484,21 @@ export function RightWorkbench({
   memory,
   memoryLoading,
   memoryError,
+  snapshots,
+  snapshotsLoading,
+  snapshotsError,
   onRefreshTape,
   onRefreshMemory,
+  onRefreshSnapshots,
   onSearchMemory,
   onPromoteMemory,
   onDeleteMemory,
+  onCreateSnapshot,
+  onRollbackSnapshot,
+  onExportTapeEval,
 }: RightWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("diffs");
+  const [diffsSubView, setDiffsSubView] = useState<DiffsSubView>("diffs");
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
   const [memoryQuery, setMemoryQuery] = useState("");
   const [memoryKindFilter, setMemoryKindFilter] =
@@ -310,11 +511,34 @@ export function RightWorkbench({
   const [mutatingMemoryId, setMutatingMemoryId] = useState<string | null>(null);
   const [searchVersion, setSearchVersion] = useState(0);
 
-  // Reset search input & transient results when switching bots.
+  // Workspace snapshot UI state
+  const [creatingSnapshot, setCreatingSnapshot] = useState(false);
+  const [confirmRollbackId, setConfirmRollbackId] = useState<string | null>(
+    null,
+  );
+  const [rollingBackId, setRollingBackId] = useState<string | null>(null);
+  const [snapshotStatus, setSnapshotStatus] = useState<string | null>(null);
+  const [snapshotActionError, setSnapshotActionError] = useState<string | null>(
+    null,
+  );
+
+  // Trace-to-Eval harvesting UI state
+  const [harvestingSeq, setHarvestingSeq] = useState<number | null>(null);
+  const [harvestedBySeq, setHarvestedBySeq] = useState<
+    Record<number, HarvestedEvalResponse>
+  >({});
+  const [tapeActionError, setTapeActionError] = useState<string | null>(null);
+
+  // Reset transient per-bot UI state when switching bots.
   useEffect(() => {
     setMemoryQuery("");
     setSearchHits(null);
     setMemoryActionError(null);
+    setConfirmRollbackId(null);
+    setSnapshotStatus(null);
+    setSnapshotActionError(null);
+    setHarvestedBySeq({});
+    setTapeActionError(null);
   }, [botId]);
 
   const trimmedQuery = memoryQuery.trim();
@@ -387,6 +611,7 @@ export function RightWorkbench({
       : 0;
 
   const diffs = workbench?.diffs ?? [];
+  const snapshotList = snapshots?.snapshots ?? [];
   const terminalLines = workbench?.terminal_lines ?? [];
   const screenshot = workbench?.browser_screenshot_b64 ?? null;
   const tapeEvents = tape?.events ?? [];
@@ -443,6 +668,66 @@ export function RightWorkbench({
       window.setTimeout(() => {
         setCopiedHash((prev) => (prev === sha ? null : prev));
       }, 1500);
+    }
+  };
+
+  const handleTakeSnapshot = async () => {
+    if (!botId) return;
+    setCreatingSnapshot(true);
+    setSnapshotActionError(null);
+    setSnapshotStatus(null);
+    try {
+      const res = await onCreateSnapshot(botId);
+      setDiffsSubView("snapshots");
+      setSnapshotStatus(
+        `Snapshot captured · ${res.snapshot.file_count} ${
+          res.snapshot.file_count === 1 ? "file" : "files"
+        } (${formatBytes(res.snapshot.total_bytes)})`,
+      );
+    } catch (err) {
+      setSnapshotActionError(
+        `Failed to take snapshot: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setCreatingSnapshot(false);
+    }
+  };
+
+  const handleConfirmRollback = async (snapshotId: string) => {
+    if (!botId) return;
+    setRollingBackId(snapshotId);
+    setSnapshotActionError(null);
+    setSnapshotStatus(null);
+    try {
+      const res = await onRollbackSnapshot(botId, snapshotId);
+      setConfirmRollbackId(null);
+      setSnapshotStatus(
+        `Restored ${res.restored_files} ${
+          res.restored_files === 1 ? "file" : "files"
+        }, removed ${res.removed_files}`,
+      );
+    } catch (err) {
+      setSnapshotActionError(
+        `Rollback failed: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setRollingBackId(null);
+    }
+  };
+
+  const handleHarvestTapeEntry = async (seq: number) => {
+    if (!botId) return;
+    setHarvestingSeq(seq);
+    setTapeActionError(null);
+    try {
+      const res = await onExportTapeEval(botId, seq);
+      setHarvestedBySeq((prev) => ({ ...prev, [seq]: res }));
+    } catch (err) {
+      setTapeActionError(
+        `Failed to export tape #${seq}: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setHarvestingSeq(null);
     }
   };
 
@@ -603,51 +888,181 @@ export function RightWorkbench({
 
       <div className="workbench-content">
         {activeTab === "diffs" && (
-          <div className={diffs.length === 0 ? "wb-empty-state" : "diffs-list"}>
-            {diffs.length === 0 ? (
-              <>
-                <FileDiff size={20} strokeWidth={1.5} className="wb-empty-icon" />
-                <div className="wb-empty-title">No file diffs</div>
-                <div className="wb-empty-sub">
-                  Modified files with verified SHA-256 digests appear here.
-                </div>
-              </>
-            ) : (
-              diffs.map((diff) => {
-                const isCopied = copiedHash === diff.sha256;
-                return (
-                  <article key={diff.path} className="diff-card">
-                    <div className="diff-card-header">
-                      <span className="diff-path mono" title={diff.path}>
-                        {formatDisplayPath(diff.path)}
-                      </span>
-                      <div className="diff-hash-group">
-                        <span
-                          className="diff-hash mono tabular"
-                          title={diff.sha256}
-                        >
-                          {diff.sha256.slice(0, 10)}
-                        </span>
-                        <button
-                          type="button"
-                          className={`copy-icon-btn ${isCopied ? "copy-icon-copied" : ""}`}
-                          onClick={() => void handleCopySha(diff.sha256)}
-                          title={`Copy full SHA-256: ${diff.sha256}`}
-                        >
-                          {isCopied ? (
-                            <Check size={12} strokeWidth={1.8} />
-                          ) : (
-                            <Copy size={12} strokeWidth={1.6} />
-                          )}
-                        </button>
-                      </div>
+          <div className="diffs-view">
+            <div className="diffs-subbar">
+              <div
+                className="diffs-segmented"
+                role="group"
+                aria-label="Diffs and snapshots view"
+              >
+                <button
+                  type="button"
+                  className={`diffs-seg-btn ${
+                    diffsSubView === "diffs" ? "diffs-seg-active" : ""
+                  }`}
+                  aria-pressed={diffsSubView === "diffs"}
+                  onClick={() => setDiffsSubView("diffs")}
+                >
+                  <span>File Diffs</span>
+                  <span className="diffs-seg-count mono tabular">
+                    {diffs.length}
+                  </span>
+                </button>
+                <button
+                  type="button"
+                  className={`diffs-seg-btn ${
+                    diffsSubView === "snapshots" ? "diffs-seg-active" : ""
+                  }`}
+                  aria-pressed={diffsSubView === "snapshots"}
+                  onClick={() => {
+                    setDiffsSubView("snapshots");
+                    if (botId) {
+                      onRefreshSnapshots();
+                    }
+                  }}
+                >
+                  <span>Snapshots</span>
+                  <span className="diffs-seg-count mono tabular">
+                    {snapshotList.length}
+                  </span>
+                </button>
+              </div>
+
+              <div className="diffs-subbar-actions">
+                <button
+                  type="button"
+                  className="snapshot-take-btn"
+                  disabled={!botId || creatingSnapshot}
+                  onClick={() => void handleTakeSnapshot()}
+                  title="Capture a manual workspace snapshot"
+                >
+                  <Camera size={12} strokeWidth={1.6} aria-hidden="true" />
+                  <span>{creatingSnapshot ? "Saving…" : "Take Snapshot"}</span>
+                </button>
+                {diffsSubView === "snapshots" && (
+                  <button
+                    type="button"
+                    className="icon-btn-subtle"
+                    disabled={!botId || snapshotsLoading}
+                    onClick={onRefreshSnapshots}
+                    title="Refresh workspace snapshots"
+                    aria-label="Refresh workspace snapshots"
+                  >
+                    <RefreshCw
+                      size={13}
+                      strokeWidth={1.6}
+                      className={snapshotsLoading ? "spin-icon" : undefined}
+                    />
+                  </button>
+                )}
+              </div>
+            </div>
+
+            {snapshotStatus && (
+              <div className="snapshot-status-banner tabular" role="status">
+                <span className="snapshot-status-text">
+                  <Check size={12} strokeWidth={1.8} aria-hidden="true" />
+                  <span>{snapshotStatus}</span>
+                </span>
+                <button
+                  type="button"
+                  className="snapshot-status-dismiss"
+                  onClick={() => setSnapshotStatus(null)}
+                  aria-label="Dismiss snapshot status"
+                >
+                  <X size={11} strokeWidth={1.6} />
+                </button>
+              </div>
+            )}
+
+            {(snapshotsError || snapshotActionError) && (
+              <div className="tape-error-banner mono">
+                {snapshotActionError ?? snapshotsError}
+              </div>
+            )}
+
+            {diffsSubView === "diffs" ? (
+              <div
+                className={diffs.length === 0 ? "wb-empty-state" : "diffs-list"}
+              >
+                {diffs.length === 0 ? (
+                  <>
+                    <FileDiff
+                      size={20}
+                      strokeWidth={1.5}
+                      className="wb-empty-icon"
+                    />
+                    <div className="wb-empty-title">No file diffs</div>
+                    <div className="wb-empty-sub">
+                      Modified files with verified SHA-256 digests appear here.
                     </div>
-                    <pre className="diff-preview mono">
-                      {diff.preview || "(empty file)"}
-                    </pre>
-                  </article>
-                );
-              })
+                  </>
+                ) : (
+                  diffs.map((diff) => {
+                    const isCopied = copiedHash === diff.sha256;
+                    return (
+                      <article key={diff.path} className="diff-card">
+                        <div className="diff-card-header">
+                          <span className="diff-path mono" title={diff.path}>
+                            {formatDisplayPath(diff.path)}
+                          </span>
+                          <div className="diff-hash-group">
+                            <span
+                              className="diff-hash mono tabular"
+                              title={diff.sha256}
+                            >
+                              {diff.sha256.slice(0, 10)}
+                            </span>
+                            <button
+                              type="button"
+                              className={`copy-icon-btn ${isCopied ? "copy-icon-copied" : ""}`}
+                              onClick={() => void handleCopySha(diff.sha256)}
+                              title={`Copy full SHA-256: ${diff.sha256}`}
+                            >
+                              {isCopied ? (
+                                <Check size={12} strokeWidth={1.8} />
+                              ) : (
+                                <Copy size={12} strokeWidth={1.6} />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+                        <pre className="diff-preview mono">
+                          {diff.preview || "(empty file)"}
+                        </pre>
+                      </article>
+                    );
+                  })
+                )}
+              </div>
+            ) : snapshotList.length === 0 ? (
+              <div className="wb-empty-state">
+                <History
+                  size={20}
+                  strokeWidth={1.5}
+                  className="wb-empty-icon"
+                />
+                <div className="wb-empty-title">No workspace snapshots</div>
+                <div className="wb-empty-sub">
+                  Automatic checkpoints before file writes and manual snapshots
+                  appear here for one-click rollback.
+                </div>
+              </div>
+            ) : (
+              <div className="snapshots-list">
+                {snapshotList.map((snap) => (
+                  <SnapshotCard
+                    key={snap.id}
+                    snapshot={snap}
+                    confirming={confirmRollbackId === snap.id}
+                    rollingBack={rollingBackId === snap.id}
+                    disabled={!botId || rollingBackId !== null}
+                    onRequestRollback={(id) => setConfirmRollbackId(id)}
+                    onConfirmRollback={(id) => void handleConfirmRollback(id)}
+                    onCancelRollback={() => setConfirmRollbackId(null)}
+                  />
+                ))}
+              </div>
             )}
           </div>
         )}
@@ -770,6 +1185,8 @@ export function RightWorkbench({
                   aria-hidden="true"
                 />
                 <input
+                  id="memory-search-input"
+                  name="memorySearch"
                   type="text"
                   className="memory-search-input"
                   value={memoryQuery}
@@ -937,8 +1354,10 @@ export function RightWorkbench({
               </button>
             </div>
 
-            {tapeError && (
-              <div className="tape-error-banner mono">{tapeError}</div>
+            {(tapeError || tapeActionError) && (
+              <div className="tape-error-banner mono">
+                {tapeActionError ?? tapeError}
+              </div>
             )}
 
             {reversedTapeEvents.length === 0 ? (
@@ -959,6 +1378,13 @@ export function RightWorkbench({
                   <TapeEventRow
                     key={`${event.seq}-${event.event_hash}`}
                     event={event}
+                    canHarvest={
+                      Boolean(botId) &&
+                      HARVESTABLE_TAPE_TYPES.has(event.event_type)
+                    }
+                    harvesting={harvestingSeq === event.seq}
+                    harvestedEval={harvestedBySeq[event.seq]}
+                    onHarvest={(seq) => void handleHarvestTapeEntry(seq)}
                   />
                 ))}
               </div>

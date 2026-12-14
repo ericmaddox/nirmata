@@ -238,6 +238,9 @@ export type TapeEventType =
   | "premise_check_triggered"
   | "memory_promoted"
   | "memory_deleted"
+  | "workspace_snapshot_created"
+  | "workspace_rolled_back"
+  | "eval_case_harvested"
   | string;
 
 export interface TapeEvent {
@@ -425,4 +428,34 @@ export interface PromoteMemoryResponse {
 
 export interface DeleteMemoryResponse {
   deleted: string;
+}
+
+export interface WorkspaceSnapshotSummary {
+  id: string;
+  created_at: string;
+  trigger: string;
+  file_count: number;
+  total_bytes: number;
+}
+
+export interface BotSnapshotsResponse {
+  snapshots: WorkspaceSnapshotSummary[];
+}
+
+export interface CreateSnapshotResponse {
+  snapshot: WorkspaceSnapshotSummary;
+}
+
+export interface RollbackSnapshotResponse {
+  ok: boolean;
+  snapshot_id: string;
+  restored_files: number;
+  removed_files: number;
+}
+
+export interface HarvestedEvalResponse {
+  case_id: string;
+  eval_file: string;
+  tool_name: string;
+  expected_decision: string;
 }

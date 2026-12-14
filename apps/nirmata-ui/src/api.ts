@@ -4,23 +4,27 @@ import type {
   BotResetResponse,
   BotSchedule,
   BotSessionResponse,
+  BotSnapshotsResponse,
   BotSummary,
   BotTapeResponse,
   ClearTaintResponse,
   ConnectionState,
   CreateBotRequest,
   CreateScheduleRequest,
+  CreateSnapshotResponse,
   DaemonEvent,
   DeleteMemoryResponse,
   DeleteScheduleResponse,
   GlobalKillResponse,
   GlobalResetResponse,
   HandoffRequest,
+  HarvestedEvalResponse,
   HealthResponse,
   MemoryKind,
   MemorySearchResponse,
   MorningReport,
   PromoteMemoryResponse,
+  RollbackSnapshotResponse,
   ToggleSkillResponse,
   TurnResult,
 } from "./types";
@@ -208,6 +212,46 @@ export class DaemonApiClient {
     return requestJson<BotTapeResponse>(
       this.baseUrl,
       `/api/bots/${encodeURIComponent(botId)}/tape`,
+    );
+  }
+
+  exportTapeEval(botId: string, seq: number): Promise<HarvestedEvalResponse> {
+    return requestJson<HarvestedEvalResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/tape/${seq}/export-eval`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  getBotSnapshots(botId: string): Promise<BotSnapshotsResponse> {
+    return requestJson<BotSnapshotsResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/snapshots`,
+    );
+  }
+
+  createBotSnapshot(botId: string): Promise<CreateSnapshotResponse> {
+    return requestJson<CreateSnapshotResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/snapshots`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  rollbackBotSnapshot(
+    botId: string,
+    snapshotId: string,
+  ): Promise<RollbackSnapshotResponse> {
+    return requestJson<RollbackSnapshotResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/snapshots/${encodeURIComponent(snapshotId)}/rollback`,
+      {
+        method: "POST",
+      },
     );
   }
 

@@ -54,6 +54,12 @@ pub enum TapeEventType {
     MemoryPromoted,
     /// A memory entry was rejected or deleted by the operator.
     MemoryDeleted,
+    /// A content-addressed workspace snapshot was created.
+    WorkspaceSnapshotCreated,
+    /// A workspace was rolled back to a previously captured snapshot.
+    WorkspaceRolledBack,
+    /// A tape event was harvested into a golden replay eval case.
+    EvalCaseHarvested,
 }
 
 /// Single immutable, hash-chained record in the JSONL audit tape.
@@ -628,5 +634,42 @@ mod tests {
             "\"session_taint_cleared\""
         );
         assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 2);
+    }
+
+    #[test]
+    fn snapshot_and_eval_harvest_tape_events_serialize_and_verify_chain() {
+        let mut log = TapeLog::in_memory();
+        let e1 = log
+            .append(make_event(
+                TapeEventType::WorkspaceSnapshotCreated,
+                json!({"snapshot_id": "snap-1", "trigger": "file_write", "file_count": 3}),
+            ))
+            .unwrap();
+        let e2 = log
+            .append(make_event(
+                TapeEventType::WorkspaceRolledBack,
+                json!({"snapshot_id": "snap-1", "restored_files": 3, "removed_files": 1}),
+            ))
+            .unwrap();
+        let e3 = log
+            .append(make_event(
+                TapeEventType::EvalCaseHarvested,
+                json!({"case_id": "coder-1-seq-2", "eval_file": "evals/harvested.jsonl"}),
+            ))
+            .unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&e1.event_type).unwrap(),
+            "\"workspace_snapshot_created\""
+        );
+        assert_eq!(
+            serde_json::to_string(&e2.event_type).unwrap(),
+            "\"workspace_rolled_back\""
+        );
+        assert_eq!(
+            serde_json::to_string(&e3.event_type).unwrap(),
+            "\"eval_case_harvested\""
+        );
+        assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 3);
     }
 }

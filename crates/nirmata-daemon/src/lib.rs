@@ -7,6 +7,7 @@ pub mod error;
 pub mod overnight;
 pub mod replay;
 pub mod scheduler;
+pub mod snapshots;
 pub mod state;
 
 pub use advisory_gate::{
@@ -20,17 +21,24 @@ pub use agent_loop::{
 pub use api::{
     build_router, serve, serve_with_listener, BotKillResponse, BotMemoryResponse, BotResetResponse,
     BotSessionResponse, BotSummary, BotTapeResponse, ChatTurnRequest, ClearTaintResponse,
-    CreateBotRequest, CreateScheduleRequest, DeleteMemoryResponse, DeleteScheduleResponse,
-    GlobalKillResponse, GlobalResetResponse, HealthResponse, KillRequest, ListMemoryQuery,
-    ListSchedulesQuery, MemorySearchResponse, OvernightRunRequest, PromoteMemoryResponse,
-    ReplayRequest, SearchMemoryQuery, ToggleScheduleRequest, ToggleSkillRequest,
-    ToggleSkillResponse,
+    CreateBotRequest, CreateScheduleRequest, CreateSnapshotResponse, DeleteMemoryResponse,
+    DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse, HealthResponse, KillRequest,
+    ListMemoryQuery, ListSchedulesQuery, ListSnapshotsResponse, MemorySearchResponse,
+    OvernightRunRequest, PromoteMemoryResponse, ReplayRequest, RollbackSnapshotResponse,
+    SearchMemoryQuery, ToggleScheduleRequest, ToggleSkillRequest, ToggleSkillResponse,
 };
 pub use error::DaemonError;
 pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};
-pub use replay::{GoldenCase, GoldenTapeSuite, ReplayRegression, ReplayReport};
+pub use replay::{
+    harvest_tape_entry_to_eval, run_replay_suite, GoldenCase, GoldenTapeSuite,
+    HarvestedEvalResponse, ReplayRegression, ReplayReport,
+};
 pub use scheduler::{
     BotSchedule, ScheduleRunOutcome, ScheduleRunReport, Scheduler, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+};
+pub use snapshots::{
+    RollbackResult, SnapshotFileEntry, WorkspaceSnapshotManifest, WorkspaceSnapshotStore,
+    WorkspaceSnapshotSummary, MAX_SNAPSHOTS_PER_BOT,
 };
 pub use state::{
     BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval, PromptLayerStats,

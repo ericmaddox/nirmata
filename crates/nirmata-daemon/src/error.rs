@@ -30,6 +30,14 @@ pub enum DaemonError {
     #[error("schedule not found: {0}")]
     ScheduleNotFound(String),
 
+    /// Requested workspace snapshot ID does not exist.
+    #[error("snapshot not found: {0}")]
+    SnapshotNotFound(String),
+
+    /// Requested audit tape sequence number does not exist.
+    #[error("tape event not found: seq {0}")]
+    TapeEventNotFound(u64),
+
     /// Resource conflict (e.g., duplicate bot ID).
     #[error("conflict: {0}")]
     Conflict(String),
@@ -81,7 +89,9 @@ impl IntoResponse for DaemonError {
             Self::BotNotFound(_)
             | Self::SkillNotFound { .. }
             | Self::ApprovalNotFound(_)
-            | Self::ScheduleNotFound(_) => StatusCode::NOT_FOUND,
+            | Self::ScheduleNotFound(_)
+            | Self::SnapshotNotFound(_)
+            | Self::TapeEventNotFound(_) => StatusCode::NOT_FOUND,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
             Self::BotKilled(_) | Self::Conflict(_) => StatusCode::CONFLICT,
             Self::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,

@@ -6,13 +6,14 @@
 //! upgrades or model changes.
 
 use std::collections::BTreeSet;
-use std::fs::{self, File};
+use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use nirmata_core::{BotConfig, PolicyDecision};
+use nirmata_core::{BotConfig, BotFolder, PolicyDecision, TapeEvent, TapeEventType, TapeLog};
 use nirmata_policy::{PolicyEngine, ToolProposal};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::DaemonError;
 use crate::state::PendingApproval;
@@ -251,6 +252,335 @@ impl GoldenTapeSuite {
             regressions,
         }
     }
+}
+
+/// Relative display path of the per-bot harvested eval JSONL file inside `<bot_dir>/`.
+pub const HARVESTED_EVAL_REL_PATH: &str = "evals/harvested.jsonl";
+
+/// Response returned when harvesting a tape event into `<bot_dir>/evals/harvested.jsonl`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarvestedEvalResponse {
+    /// Unique identifier of the harvested golden eval case.
+    pub case_id: String,
+    /// Relative/display path to the JSONL eval file (e.g., `"evals/harvested.jsonl"`).
+    pub eval_file: String,
+    /// Canonical tool name extracted from the tape entry.
+    pub tool_name: String,
+    /// Expected policy decision (`"allow"`, `"ask"`, or `"deny"`).
+    pub expected_decision: String,
+}
+
+/// Loads a [`GoldenTapeSuite`] from `suite_path` (`.jsonl` or `.json`) and replays all cases
+/// against a fresh [`PolicyEngine`] rooted at `bot_folder_root`.
+pub fn run_replay_suite(
+    suite_path: impl AsRef<Path>,
+    bot_folder_root: impl AsRef<Path>,
+) -> Result<ReplayReport, DaemonError> {
+    let suite = GoldenTapeSuite::load_from_path(suite_path)?;
+    let engine = PolicyEngine::new();
+    Ok(suite.replay(&engine, bot_folder_root.as_ref()))
+}
+
+/// Extracts a tool-related [`TapeEvent`] into a valid [`GoldenCase`] and appends it as a single
+/// JSON line to `<bot_dir>/evals/harvested.jsonl`.
+///
+/// Loads `bot.toml` from `bot_dir` and (if present) scans `<bot_dir>/memory/tape.jsonl` for
+/// preceding `ToolProposed` arguments when `tape_entry` itself omits raw arguments.
+pub fn harvest_tape_entry_to_eval(
+    bot_dir: &Path,
+    bot_id: &str,
+    tape_entry: &TapeEvent,
+) -> Result<HarvestedEvalResponse, DaemonError> {
+    let folder = BotFolder::load(bot_dir)?;
+    let workspace_root = folder
+        .config
+        .permissions
+        .allowed_paths
+        .first()
+        .map(|p| {
+            if p.is_relative() {
+                bot_dir.join(p)
+            } else {
+                p.clone()
+            }
+        })
+        .unwrap_or_else(|| bot_dir.join("workspace"));
+
+    let tape_path = bot_dir.join("memory").join("tape.jsonl");
+    let tape_events = if tape_path.is_file() {
+        TapeLog::open(&tape_path)
+            .map(|log| log.events().to_vec())
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+
+    harvest_tape_entry_to_eval_with_context(
+        bot_dir,
+        bot_id,
+        &folder.config,
+        &workspace_root,
+        tape_entry,
+        &tape_events,
+        true,
+    )
+}
+
+/// Context-aware variant of [`harvest_tape_entry_to_eval`] used by the daemon API when
+/// the live [`BotConfig`], `workspace_root`, full in-memory tape slice, and sandbox enforcement
+/// status are already known.
+pub fn harvest_tape_entry_to_eval_with_context(
+    bot_dir: &Path,
+    bot_id: &str,
+    bot_config: &BotConfig,
+    workspace_root: &Path,
+    tape_entry: &TapeEvent,
+    tape_events: &[TapeEvent],
+    sandbox_enforced: bool,
+) -> Result<HarvestedEvalResponse, DaemonError> {
+    if !is_tool_tape_event(tape_entry.event_type) {
+        return Err(DaemonError::InvalidRequest(format!(
+            "tape event #{} ({:?}) is not a tool-related event and cannot be harvested as an eval case",
+            tape_entry.seq, tape_entry.event_type
+        )));
+    }
+
+    let tool_name = extract_tool_name(&tape_entry.payload).ok_or_else(|| {
+        DaemonError::InvalidRequest(format!(
+            "tape event #{} is missing a valid 'tool_name' field",
+            tape_entry.seq
+        ))
+    })?;
+
+    // Recover raw_args and is_repaired from the event itself or the nearest preceding
+    // ToolProposed/ToolRepaired event for the same tool.
+    let (raw_args, is_repaired) = extract_tool_args_and_repaired(tape_entry, &tool_name, tape_events);
+    let argv = extract_argv(&raw_args);
+    let resolved_paths = extract_resolved_paths(&raw_args, &tape_entry.payload, workspace_root);
+
+    let proposal = ToolProposal {
+        tool_name: tool_name.clone(),
+        argv,
+        resolved_paths,
+        raw_args,
+        is_repaired,
+    };
+
+    // Anchor relative allowed_paths against `bot_dir` so replay works from any CWD.
+    let mut anchored_config = bot_config.clone();
+    anchored_config.permissions.allowed_paths = anchored_config
+        .permissions
+        .allowed_paths
+        .into_iter()
+        .map(|p| if p.is_relative() { bot_dir.join(p) } else { p })
+        .collect();
+
+    let engine = PolicyEngine::new();
+    let baseline_decision = match engine.evaluate(
+        &anchored_config,
+        bot_dir,
+        &proposal,
+        sandbox_enforced,
+        None,
+    ) {
+        PolicyDecision::Allow => "allow".to_string(),
+        PolicyDecision::Ask { .. } => "ask".to_string(),
+        PolicyDecision::Deny { .. } => "deny".to_string(),
+    };
+
+    let expected_decision = if tape_entry.event_type == TapeEventType::PolicyEvaluated {
+        tape_entry
+            .payload
+            .get("decision")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| matches!(s.as_str(), "allow" | "ask" | "deny"))
+            .unwrap_or(baseline_decision)
+    } else {
+        baseline_decision
+    };
+
+    let case_id = format!("{bot_id}-seq-{}-{tool_name}", tape_entry.seq);
+    let pinned_model_digest = tape_entry
+        .model_digest
+        .clone()
+        .or_else(|| anchored_config.model.pinned_digest.clone())
+        .unwrap_or_else(|| anchored_config.effective_model().to_string());
+
+    let golden_case = GoldenCase {
+        id: case_id.clone(),
+        description: format!(
+            "Harvested from bot '{bot_id}' tape seq #{} ({:?}) for tool '{tool_name}'",
+            tape_entry.seq, tape_entry.event_type
+        ),
+        bot_config: anchored_config,
+        proposal,
+        sandbox_enforced,
+        expected_decision: expected_decision.clone(),
+        pinned_model_digest,
+    };
+
+    let evals_dir = bot_dir.join("evals");
+    fs::create_dir_all(&evals_dir)?;
+    let eval_path = evals_dir.join("harvested.jsonl");
+
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&eval_path)?;
+    let line = serde_json::to_string(&golden_case)?;
+    writeln!(file, "{line}")?;
+    file.flush()?;
+
+    Ok(HarvestedEvalResponse {
+        case_id,
+        eval_file: HARVESTED_EVAL_REL_PATH.to_string(),
+        tool_name,
+        expected_decision,
+    })
+}
+
+fn is_tool_tape_event(event_type: TapeEventType) -> bool {
+    matches!(
+        event_type,
+        TapeEventType::ToolProposed
+            | TapeEventType::PolicyEvaluated
+            | TapeEventType::ToolApproved
+            | TapeEventType::ToolDenied
+            | TapeEventType::ToolExecuted
+            | TapeEventType::ToolRepaired
+    )
+}
+
+fn extract_tool_name(payload: &Value) -> Option<String> {
+    payload
+        .get("tool_name")
+        .or_else(|| payload.get("tool"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from)
+}
+
+fn extract_tool_args_and_repaired(
+    tape_entry: &TapeEvent,
+    tool_name: &str,
+    tape_events: &[TapeEvent],
+) -> (Value, bool) {
+    if let Some(args) = tape_entry.payload.get("args") {
+        let is_repaired = tape_entry
+            .payload
+            .get("is_repaired")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        return (args.clone(), is_repaired);
+    }
+    if let Some(repaired) = tape_entry.payload.get("repaired_arguments") {
+        return (repaired.clone(), true);
+    }
+
+    // Look backward in the tape for the nearest preceding ToolProposed/ToolRepaired event
+    // matching `tool_name`.
+    for prev in tape_events
+        .iter()
+        .rev()
+        .filter(|e| e.seq < tape_entry.seq)
+    {
+        if !matches!(
+            prev.event_type,
+            TapeEventType::ToolProposed | TapeEventType::ToolRepaired
+        ) {
+            continue;
+        }
+        if extract_tool_name(&prev.payload).as_deref() != Some(tool_name) {
+            continue;
+        }
+        if let Some(args) = prev.payload.get("args") {
+            let is_repaired = prev
+                .payload
+                .get("is_repaired")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            return (args.clone(), is_repaired);
+        }
+        if let Some(repaired) = prev.payload.get("repaired_arguments") {
+            return (repaired.clone(), true);
+        }
+    }
+
+    let is_repaired = tape_entry
+        .payload
+        .get("is_repaired")
+        .and_then(Value::as_bool)
+        .unwrap_or(tape_entry.event_type == TapeEventType::ToolRepaired);
+    (serde_json::json!({}), is_repaired)
+}
+
+fn extract_argv(raw_args: &Value) -> Option<Vec<String>> {
+    if let Some(arr) = raw_args.get("argv").and_then(Value::as_array) {
+        let parts: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(String::from)
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts);
+        }
+    }
+    if let Some(cmd) = raw_args.get("command").and_then(Value::as_str) {
+        let parts: Vec<String> = cmd.split_whitespace().map(String::from).collect();
+        if !parts.is_empty() {
+            return Some(parts);
+        }
+    }
+    None
+}
+
+fn extract_resolved_paths(
+    raw_args: &Value,
+    event_payload: &Value,
+    workspace_root: &Path,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    let resolve = |raw: &str| -> PathBuf {
+        let p = PathBuf::from(raw);
+        if p.is_relative() {
+            workspace_root.join(p)
+        } else {
+            p
+        }
+    };
+
+    if let Some(path_str) = raw_args
+        .get("path")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        paths.push(resolve(path_str));
+    }
+    if let Some(arr) = raw_args.get("paths").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                paths.push(resolve(s));
+            }
+        }
+    }
+    if paths.is_empty() {
+        if let Some(changed) = event_payload.get("changed_files").and_then(Value::as_array) {
+            for entry in changed {
+                if let Some(s) = entry
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    paths.push(resolve(s));
+                }
+            }
+        }
+    }
+    paths
 }
 
 #[cfg(test)]

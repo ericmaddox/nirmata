@@ -20,6 +20,7 @@ use tokio::sync::{broadcast, watch};
 
 use crate::error::DaemonError;
 use crate::scheduler::Scheduler;
+use crate::snapshots::{RollbackResult, WorkspaceSnapshotStore, WorkspaceSnapshotSummary};
 
 /// Default capacity of the WebSocket [`DaemonEvent`] broadcast channel.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
@@ -986,6 +987,98 @@ impl DaemonState {
             .filter(|rec| bot_id.is_none_or(|id| rec.approval.bot_id == id))
             .map(|rec| rec.approval.clone())
             .collect()
+    }
+
+    /// Creates a content-addressed snapshot of the bot's workspace and logs
+    /// [`TapeEventType::WorkspaceSnapshotCreated`] to its hash-chained audit tape.
+    pub fn create_bot_snapshot(
+        &self,
+        bot_id: &str,
+        trigger: &str,
+    ) -> Result<WorkspaceSnapshotSummary, DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let (bot_dir, workspace_root) = {
+            let bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            (bot.folder.root.clone(), bot.workspace_root.clone())
+        };
+
+        let store = WorkspaceSnapshotStore::new(&bot_dir);
+        let summary = store.create_snapshot(&workspace_root, trigger)?;
+
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.log_tape(
+                TapeEventType::WorkspaceSnapshotCreated,
+                json!({
+                    "snapshot_id": summary.id,
+                    "trigger": summary.trigger,
+                    "file_count": summary.file_count,
+                    "total_bytes": summary.total_bytes,
+                }),
+                &secret_refs,
+            )?;
+        }
+
+        Ok(summary)
+    }
+
+    /// Lists retained workspace snapshots for `bot_id`, ordered newest-first.
+    pub fn list_bot_snapshots(
+        &self,
+        bot_id: &str,
+    ) -> Result<Vec<WorkspaceSnapshotSummary>, DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let bot_dir = {
+            let bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.folder.root.clone()
+        };
+        WorkspaceSnapshotStore::new(&bot_dir).list_snapshots()
+    }
+
+    /// Rolls back `bot_id`'s workspace to `snapshot_id` (fail-closed) and logs
+    /// [`TapeEventType::WorkspaceRolledBack`] to its hash-chained audit tape.
+    pub fn rollback_bot_snapshot(
+        &self,
+        bot_id: &str,
+        snapshot_id: &str,
+    ) -> Result<RollbackResult, DaemonError> {
+        let bot_arc = self.get_bot(bot_id)?;
+        let (bot_dir, workspace_root) = {
+            let bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            (bot.folder.root.clone(), bot.workspace_root.clone())
+        };
+
+        let store = WorkspaceSnapshotStore::new(&bot_dir);
+        let result = store.rollback(&workspace_root, snapshot_id)?;
+
+        let secrets = self.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.log_tape(
+                TapeEventType::WorkspaceRolledBack,
+                json!({
+                    "snapshot_id": result.snapshot_id,
+                    "restored_files": result.restored_files,
+                    "removed_files": result.removed_files,
+                }),
+                &secret_refs,
+            )?;
+        }
+
+        Ok(result)
     }
 }
 
