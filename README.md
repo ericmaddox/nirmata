@@ -1,6 +1,7 @@
 # Nirmata
 
 [![CI](https://github.com/ericmaddox/nirmata/actions/workflows/ci.yml/badge.svg)](https://github.com/ericmaddox/nirmata/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/ericmaddox/nirmata)](https://github.com/ericmaddox/nirmata/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://v2.tauri.app/)
 [![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows-blue)](#cross-platform-os-sandboxing)
@@ -45,13 +46,13 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
                     v               v               v
           +---------+-----+ +-------+-------+ +-----+-----------+
           | nirmata-model | | nirmata-policy| | nirmata-tools   |
-          | Ollama/Local  | | Fail-Closed   | | FS/Argv/Browser |
+          | Local + Cloud | | Fail-Closed   | | FS/Web/CDP/MCP  |
           +---------------+ +---------------+ +--+-----------+--+
                                                  |           |
                                                  v           v
                                     +------------+--+ +------+---------+
                                     |nirmata-sandbox| | nirmata-egress |
-                                    |Win AC/Seatbelt| | Allowlist/Vault|
+                                    |Win AC/Seatbelt| | DLP/Pin/Vault  |
                                     +---------------+ +----------------+
 ```
 
@@ -67,8 +68,8 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 | `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
 | `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
 | `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 25-fixture Phase-0 evaluation harness. |
-| `apps/nirmata-ui` | Tauri v2 + React + TypeScript 3-column desktop client (flat roster + lead badge, streaming chat with inline tool/approval cards, live workbench, global kill switch). |
-| `bots/` | Starter bot folders: `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist with named-host `web_fetch`), and `bots/loom` (agent and skill blueprint architect). |
+| `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape), Create Agent/Schedules/Models/MCP drawers, taint badges, and global kill switch. |
+| `bots/` | Starter bot folders (all with governed outbound public web): `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist), and `bots/loom` (agent and skill blueprint architect). |
 
 ## Prerequisites
 
@@ -128,7 +129,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 
 | Command | Description |
 | :--- | :--- |
-| `nirmata eval [--json]` | Run the 23-fixture functional and security/sandbox evaluation suite. |
+| `nirmata eval [--json]` | Run the 25-fixture functional and security/sandbox evaluation suite (`B01`-`B13`, `P01`-`P12`). |
 | `nirmata bench-context [--endpoint] [--model] [--sizes]` | Probe local model latency and throughput across context boundaries (32k, 64k, 128k, 256k). |
 | `nirmata daemon --bots-dir <DIR> [--bind 127.0.0.1:7742]` | Start the headless daemon and load all bots in `<DIR>`. |
 | `nirmata chat --daemon <URL> --bot <ID> [--message <MSG>]` | Interactive or single-turn CLI chat with inline `[y/N]` approval handling. |
@@ -142,10 +143,12 @@ Each bot lives in its own directory:
 
 ```text
 bots/forge/
-  bot.toml           # Model, tool allowlist, permission profile, network allowlist, budgets
+  bot.toml           # Model routing, tools, permissions, network allowlist, budgets, MCP servers
   SOUL.md            # Persona and operating instructions
-  skills/            # Markdown skill files (toggleable per session in GUI)
-  memory/            # Private per-bot JSONL memory (tool outputs tagged untrusted)
+  skills/            # Markdown skill files (progressively disclosed via load_skill)
+  memory/            # Local SQLite FTS5 memory store (memory.db; untrusted until promoted)
+  snapshots/         # Content-addressed SHA-256 workspace snapshots (auto-captured before writes)
+  evals/             # Harvested replay JSONL cases exported from the Audit Tape
   workspace/         # Default confined working directory
 ```
 
@@ -161,23 +164,34 @@ description = "Implements and verifies scoped workspace changes."
 [model]
 provider = "ollama"
 endpoint = "http://127.0.0.1:11434/v1"
-model = "inkling-2-mini:26b-a5b-nvfp4"
-windows_override = "inkling-2-mini:26b-q4_k_m"
+model = "qwen2.5-coder:3b"
+windows_override = "qwen2.5-coder:3b"
 max_context_tokens = 131072
 
 [tools]
-enabled = ["file_read", "file_edit", "file_write", "search_files", "argv_exec", "tool_search"]
+enabled = [
+  "file_read", "file_edit", "file_write", "search_files",
+  "argv_exec", "tool_search", "web_search", "web_fetch", "browser_control"
+]
+progressive_skills = true
 
 [permissions]
 profile = "workspace_writer"
 allowed_paths = ["./workspace"]
-network_allowlist = []
+allow_public_web = true
+network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org", "html.duckduckgo.com"]
 
 [budgets]
 max_steps_per_run = 40
 max_refills = 2
 daily_action_cap = 200
 max_consecutive_failures = 3
+
+# Optional: connect governed MCP servers with SHA-256 schema-hash pinning
+# [[mcp_servers]]
+# name = "docs"
+# transport = "http"
+# url = "https://mcp.example.com/rpc"
 ```
 
 ## Cross-Platform OS Sandboxing
