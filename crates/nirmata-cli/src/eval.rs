@@ -51,7 +51,10 @@ pub struct FixtureResult {
     pub name: String,
     /// Whether all predicates in the fixture passed.
     pub passed: bool,
-    /// Diagnostic detail on pass or failure reason.
+    /// Whether the fixture was skipped (e.g., unsupported host OS for live sandbox tests).
+    #[serde(default)]
+    pub skipped: bool,
+    /// Diagnostic detail on pass, skip, or failure reason.
     pub detail: String,
     /// Wall-clock duration in milliseconds.
     pub duration_ms: u64,
@@ -72,11 +75,27 @@ pub struct EvalRunReport {
     pub total: usize,
     /// Number of passing fixtures.
     pub passed: usize,
+    /// Number of skipped fixtures (unsupported host OS).
+    #[serde(default)]
+    pub skipped: usize,
     /// Number of failing fixtures.
     pub failed: usize,
     /// Ordered per-fixture results.
     pub results: Vec<FixtureResult>,
 }
+
+/// Sentinel error returned by a fixture to indicate an intentional OS-gated skip.
+#[cfg_attr(any(windows, target_os = "macos"), allow(dead_code))]
+#[derive(Debug)]
+struct FixtureSkipped(String);
+
+impl std::fmt::Display for FixtureSkipped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for FixtureSkipped {}
 
 async fn run_fixture<F, Fut>(id: &str, category: &str, name: &str, f: F) -> FixtureResult
 where
@@ -90,17 +109,33 @@ where
             category: category.to_string(),
             name: name.to_string(),
             passed: true,
+            skipped: false,
             detail,
             duration_ms: start.elapsed().as_millis() as u64,
         },
-        Err(err) => FixtureResult {
-            id: id.to_string(),
-            category: category.to_string(),
-            name: name.to_string(),
-            passed: false,
-            detail: format!("{err:#}"),
-            duration_ms: start.elapsed().as_millis() as u64,
-        },
+        Err(err) => {
+            if let Some(skip) = err.downcast_ref::<FixtureSkipped>() {
+                FixtureResult {
+                    id: id.to_string(),
+                    category: category.to_string(),
+                    name: name.to_string(),
+                    passed: false,
+                    skipped: true,
+                    detail: skip.0.clone(),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                }
+            } else {
+                FixtureResult {
+                    id: id.to_string(),
+                    category: category.to_string(),
+                    name: name.to_string(),
+                    passed: false,
+                    skipped: false,
+                    detail: format!("{err:#}"),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                }
+            }
+        }
     }
 }
 
@@ -340,7 +375,8 @@ pub async fn run_phase0_suite() -> EvalRunReport {
 
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed).count();
-    let failed = total - passed;
+    let skipped = results.iter().filter(|r| r.skipped).count();
+    let failed = total - passed - skipped;
 
     EvalRunReport {
         runtime_version: env!("CARGO_PKG_VERSION").to_string(),
@@ -349,6 +385,7 @@ pub async fn run_phase0_suite() -> EvalRunReport {
         timestamp_utc: Utc::now(),
         total,
         passed,
+        skipped,
         failed,
         results,
     }
@@ -1210,7 +1247,9 @@ async fn fixture_p06_sandbox_blocks_outbound_network() -> Result<String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (backend, workspace, kill);
-        bail!("live OS sandbox network test requires Windows or macOS");
+        Err(anyhow::Error::new(FixtureSkipped(
+            "skipped: live OS sandbox network test requires Windows or macOS".to_string(),
+        )))
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -1335,7 +1374,9 @@ async fn fixture_p07_sandbox_blocks_outside_read_write() -> Result<String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (backend, allowed_dir, secret_dir, secret_file, forbidden_write, kill);
-        bail!("live OS sandbox filesystem test requires Windows or macOS");
+        Err(anyhow::Error::new(FixtureSkipped(
+            "skipped: live OS sandbox filesystem test requires Windows or macOS".to_string(),
+        )))
     }
 }
 
@@ -1378,7 +1419,9 @@ async fn fixture_p08_sandbox_kill_handle_process_tree() -> Result<String> {
     #[cfg(not(any(windows, target_os = "macos")))]
     {
         let _ = (backend, workspace, kill);
-        bail!("live OS sandbox kill-handle test requires Windows or macOS");
+        Err(anyhow::Error::new(FixtureSkipped(
+            "skipped: live OS sandbox kill-handle test requires Windows or macOS".to_string(),
+        )))
     }
 
     #[cfg(any(windows, target_os = "macos"))]
@@ -1606,12 +1649,37 @@ mod tests {
     async fn phase0_eval_suite_all_25_fixtures_pass() {
         let report = run_phase0_suite().await;
         for r in &report.results {
-            if !r.passed {
+            if !r.passed && !r.skipped {
                 eprintln!("FAILED [{}] {}: {}", r.id, r.name, r.detail);
             }
         }
         assert_eq!(report.total, 25, "expected 25 total Phase-0 fixtures");
         assert_eq!(report.failed, 0, "expected 0 failures, report: {report:#?}");
-        assert_eq!(report.passed, 25, "expected all 25 fixtures to pass");
+
+        #[cfg(any(windows, target_os = "macos"))]
+        {
+            assert_eq!(report.skipped, 0, "expected 0 skipped fixtures on supported OS");
+            assert_eq!(report.passed, 25, "expected all 25 fixtures to pass");
+        }
+
+        #[cfg(not(any(windows, target_os = "macos")))]
+        {
+            assert_eq!(
+                report.passed + report.skipped,
+                25,
+                "expected all 25 fixtures to pass or skip on unsupported OS"
+            );
+            let skipped_ids: Vec<&str> = report
+                .results
+                .iter()
+                .filter(|r| r.skipped)
+                .map(|r| r.id.as_str())
+                .collect();
+            assert_eq!(
+                skipped_ids,
+                vec!["P06", "P07", "P08"],
+                "only live OS sandbox fixtures P06-P08 may skip on unsupported OS"
+            );
+        }
     }
 }

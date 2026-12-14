@@ -162,7 +162,13 @@ async fn main() -> Result<()> {
                 );
                 println!("------------------------------------------------------------");
                 for r in &report.results {
-                    let status = if r.passed { "PASS" } else { "FAIL" };
+                    let status = if r.passed {
+                        "PASS"
+                    } else if r.skipped {
+                        "SKIP"
+                    } else {
+                        "FAIL"
+                    };
                     println!(
                         "[{status}] {} ({:<10}) {:>4}ms  {}",
                         r.id, r.category, r.duration_ms, r.name
@@ -172,10 +178,17 @@ async fn main() -> Result<()> {
                     }
                 }
                 println!("------------------------------------------------------------");
-                println!(
-                    "Summary: {}/{} passed, {} failed",
-                    report.passed, report.total, report.failed
-                );
+                if report.skipped > 0 {
+                    println!(
+                        "Summary: {}/{} passed, {} skipped, {} failed",
+                        report.passed, report.total, report.skipped, report.failed
+                    );
+                } else {
+                    println!(
+                        "Summary: {}/{} passed, {} failed",
+                        report.passed, report.total, report.failed
+                    );
+                }
             }
             if report.failed > 0 {
                 std::process::exit(1);
