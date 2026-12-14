@@ -290,6 +290,7 @@ mod tests {
                 profile: PermissionProfile::WorkspaceWriter,
                 allowed_paths: vec![workspace.to_path_buf()],
                 network_allowlist: Vec::new(),
+                allow_public_web: false,
             },
             budgets: BudgetsConfig::default(),
         }

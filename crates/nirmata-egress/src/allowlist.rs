@@ -26,6 +26,7 @@ struct AllowlistEntry {
 #[derive(Debug, Clone, Default)]
 pub struct HostAllowlist {
     entries: Vec<AllowlistEntry>,
+    allow_public_web: bool,
 }
 
 impl HostAllowlist {
@@ -44,13 +45,40 @@ impl HostAllowlist {
         for raw in hosts {
             entries.push(parse_allowlist_entry(raw)?);
         }
-        Ok(Self { entries })
+        Ok(Self {
+            entries,
+            allow_public_web: false,
+        })
     }
 
-    /// Returns `true` if the allowlist has no entries (denies all egress).
+    /// Constructs a `HostAllowlist` that permits arbitrary public web hosts while strictly
+    /// blocking private, loopback, link-local, cloud-metadata, and reserved IP ranges as well
+    /// as local/internal hostnames (`localhost`, `*.localhost`, `*.local`, `*.internal`),
+    /// unless explicitly listed in `extra_hosts`.
+    ///
+    /// `extra_hosts` is strictly validated (wildcards `*`, schemes, paths, and whitespace
+    /// are rejected).
+    pub fn public_web_with_extra(extra_hosts: &[String]) -> Result<Self, EgressError> {
+        let mut entries = Vec::with_capacity(extra_hosts.len());
+        for raw in extra_hosts {
+            entries.push(parse_allowlist_entry(raw)?);
+        }
+        Ok(Self {
+            entries,
+            allow_public_web: true,
+        })
+    }
+
+    /// Returns `true` if public web mode is enabled on this allowlist.
+    #[must_use]
+    pub fn allows_public_web(&self) -> bool {
+        self.allow_public_web
+    }
+
+    /// Returns `true` if the allowlist denies all egress (no entries and public web disabled).
     #[must_use]
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        !self.allow_public_web && self.entries.is_empty()
     }
 
     /// Returns the number of configured allowlist entries.
@@ -62,9 +90,16 @@ impl HostAllowlist {
     /// Checks whether outbound egress to `(host, port)` is permitted.
     ///
     /// Performs exact case-insensitive host matching (and exact port matching when the
-    /// allowlist entry specifies a port). Link-local and cloud-metadata IP addresses
-    /// (`169.254.x.x`, `fd00::/8`, `fe80::/10`, and IPv4-mapped `::ffff:169.254.x.x`) are
-    /// denied unless explicitly allowlisted by IP.
+    /// allowlist entry specifies a port).
+    ///
+    /// When `allow_public_web` is enabled, public domain names and public IP literals are
+    /// permitted, while `localhost`, `*.localhost`, `*.local`, `*.internal`, and any literal
+    /// IP matching [`is_private_or_reserved_ip`] are rejected unless explicitly listed in
+    /// `extra_hosts`.
+    ///
+    /// Link-local and cloud-metadata IP addresses (`169.254.x.x`, `fd00::/8`, `fe80::/10`,
+    /// and IPv4-mapped `::ffff:169.254.x.x`) are always denied unless explicitly allowlisted
+    /// by IP.
     #[must_use]
     pub fn is_allowed(&self, host: &str, port: Option<u16>) -> bool {
         let Some(normalized) = normalize_host(host) else {
@@ -72,11 +107,81 @@ impl HostAllowlist {
         };
 
         if let Ok(ip) = normalized.parse::<IpAddr>() {
+            if self.allow_public_web {
+                if is_private_or_reserved_ip(ip) {
+                    return self.is_ip_explicitly_allowlisted(ip, port);
+                }
+                return true;
+            }
             if is_blocked_link_local_or_metadata_ip(ip) {
                 return self.is_ip_explicitly_allowlisted(ip, port);
             }
+            return self.is_normalized_host_explicitly_allowlisted(&normalized, port);
         }
 
+        if self.is_normalized_host_explicitly_allowlisted(&normalized, port) {
+            return true;
+        }
+
+        if self.allow_public_web {
+            if is_blocked_local_hostname(&normalized) {
+                return false;
+            }
+            return validate_dns_hostname(&normalized).is_ok();
+        }
+
+        false
+    }
+
+    /// Checks whether a resolved IP address is permitted as a connection target.
+    ///
+    /// In strict mode, link-local and cloud-metadata IPs are blocked unless explicitly
+    /// allowlisted by IP. In public-web mode, all private/loopback/reserved IPs are blocked
+    /// unless explicitly allowlisted by IP.
+    #[must_use]
+    pub fn is_resolved_ip_allowed(&self, ip: IpAddr, port: Option<u16>) -> bool {
+        if self.allow_public_web {
+            if is_private_or_reserved_ip(ip) {
+                return self.is_ip_explicitly_allowlisted(ip, port);
+            }
+            return true;
+        }
+        if !is_blocked_link_local_or_metadata_ip(ip) {
+            return true;
+        }
+        self.is_ip_explicitly_allowlisted(ip, port)
+    }
+
+    /// Checks whether a resolved IP address for a given `host` is permitted as a connection target.
+    ///
+    /// Prevents DNS rebinding SSRF: when `allow_public_web` is `true` and `host` is NOT
+    /// explicitly in `extra_hosts`, any resolved IP matching [`is_private_or_reserved_ip`]
+    /// is rejected. Link-local and cloud-metadata IPs always require explicit IP allowlisting.
+    #[must_use]
+    pub fn is_resolved_ip_allowed_for_host(
+        &self,
+        host: &str,
+        ip: IpAddr,
+        port: Option<u16>,
+    ) -> bool {
+        if is_blocked_link_local_or_metadata_ip(ip) {
+            return self.is_ip_explicitly_allowlisted(ip, port);
+        }
+
+        if self.allow_public_web && is_private_or_reserved_ip(ip) {
+            let host_explicit = normalize_host(host)
+                .is_some_and(|norm| self.is_normalized_host_explicitly_allowlisted(&norm, port));
+            return self.is_ip_explicitly_allowlisted(ip, port) || host_explicit;
+        }
+
+        true
+    }
+
+    fn is_normalized_host_explicitly_allowlisted(
+        &self,
+        normalized: &str,
+        port: Option<u16>,
+    ) -> bool {
         self.entries.iter().any(|entry| {
             entry.host == normalized
                 && match entry.port {
@@ -84,19 +189,6 @@ impl HostAllowlist {
                     Some(required_port) => port == Some(required_port),
                 }
         })
-    }
-
-    /// Checks whether a resolved IP address is permitted as a connection target.
-    ///
-    /// Non-link-local/non-metadata IPs are allowed (assuming the hostname itself passed
-    /// [`Self::is_allowed`]). Link-local and cloud-metadata IPs are blocked unless
-    /// explicitly allowlisted by IP.
-    #[must_use]
-    pub fn is_resolved_ip_allowed(&self, ip: IpAddr, port: Option<u16>) -> bool {
-        if !is_blocked_link_local_or_metadata_ip(ip) {
-            return true;
-        }
-        self.is_ip_explicitly_allowlisted(ip, port)
     }
 
     fn is_ip_explicitly_allowlisted(&self, ip: IpAddr, port: Option<u16>) -> bool {
@@ -109,6 +201,51 @@ impl HostAllowlist {
                     Some(required_port) => port == Some(required_port),
                 }
         })
+    }
+}
+
+/// Returns `true` if `normalized` (already lowercased) is a local/internal hostname
+/// (`localhost`, `*.localhost`, `*.local`, or `*.internal`).
+fn is_blocked_local_hostname(normalized: &str) -> bool {
+    let trimmed = normalized.trim_end_matches('.');
+    trimmed == "localhost"
+        || trimmed.ends_with(".localhost")
+        || trimmed.ends_with(".local")
+        || trimmed.ends_with(".internal")
+}
+
+/// Returns `true` if `ip` belongs to a private, loopback, link-local, cloud-metadata,
+/// unspecified, CGNAT, or ULA range that must be blocked for public-web anti-SSRF defense:
+///
+/// - IPv4: `127.0.0.0/8`, `10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`,
+///   `169.254.0.0/16`, `0.0.0.0/8`, `100.64.0.0/10`
+/// - IPv6: `::1`, `::`, `fc00::/7`, `fe80::/10`, and IPv4-mapped `::ffff:0:0/96`
+///   delegating to the IPv4 check.
+#[must_use]
+pub fn is_private_or_reserved_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_this_network = a == 0;
+            let is_cgnat = a == 100 && (b & 0xc0) == 64;
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || is_this_network
+                || is_cgnat
+        }
+        IpAddr::V6(v6) => {
+            let first_segment = v6.segments()[0];
+            // fc00::/7 (Unique Local Address)
+            let is_ula = (first_segment & 0xfe00) == 0xfc00;
+            // fe80::/10 (IPv6 link-local)
+            let is_link_local = (first_segment & 0xffc0) == 0xfe80;
+            // IPv4-mapped IPv6 ::ffff:0:0/96
+            let is_mapped_private = v6
+                .to_ipv4_mapped()
+                .is_some_and(|v4| is_private_or_reserved_ip(IpAddr::V4(v4)));
+            v6.is_loopback() || v6.is_unspecified() || is_ula || is_link_local || is_mapped_private
+        }
     }
 }
 
@@ -470,5 +607,114 @@ mod tests {
         // Still blocks other link-local IPs
         assert!(!explicit.is_allowed("169.254.1.2", Some(80)));
         assert!(!explicit.is_resolved_ip_allowed(link_local_v4, Some(80)));
+    }
+
+    #[test]
+    fn public_web_allows_public_hosts_and_blocks_private_loopback_metadata_and_local_hosts() {
+        let allowlist = HostAllowlist::public_web_with_extra(&[]).unwrap();
+        assert!(allowlist.allows_public_web());
+        assert!(!allowlist.is_empty());
+
+        // Public hosts allowed
+        for host in ["docs.rs", "example.com", "html.duckduckgo.com", "1.1.1.1"] {
+            assert!(
+                allowlist.is_allowed(host, Some(443)),
+                "expected public host '{host}' to be allowed"
+            );
+        }
+
+        // Local/internal hostnames blocked
+        for local_host in [
+            "localhost",
+            "LOCALHOST",
+            "api.localhost",
+            "printer.local",
+            "metadata.google.internal",
+        ] {
+            assert!(
+                !allowlist.is_allowed(local_host, Some(80)),
+                "expected local/internal host '{local_host}' to be blocked"
+            );
+        }
+
+        // Private, loopback, link-local, metadata, unspecified, CGNAT, ULA IPs blocked
+        let blocked_ips = [
+            "127.0.0.1",
+            "127.0.0.2",
+            "10.0.0.1",
+            "172.16.0.1",
+            "172.31.255.254",
+            "192.168.1.1",
+            "169.254.169.254",
+            "0.0.0.0",
+            "0.1.2.3",
+            "100.64.0.1",
+            "100.127.255.254",
+            "::1",
+            "::",
+            "fc00::1",
+            "fd12:3456::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "::ffff:10.0.0.1",
+            "::ffff:169.254.169.254",
+        ];
+
+        for ip_str in blocked_ips {
+            let ip: IpAddr = ip_str.parse().unwrap();
+            assert!(
+                is_private_or_reserved_ip(ip),
+                "expected is_private_or_reserved_ip({ip_str}) == true"
+            );
+            assert!(
+                !allowlist.is_allowed(ip_str, Some(80)),
+                "expected literal IP '{ip_str}' to be blocked in public_web mode"
+            );
+            assert!(
+                !allowlist.is_resolved_ip_allowed(ip, Some(80)),
+                "expected resolved IP '{ip_str}' to be blocked in public_web mode"
+            );
+            assert!(
+                !allowlist.is_resolved_ip_allowed_for_host("evil-rebind.example.com", ip, Some(80)),
+                "expected DNS-rebound IP '{ip_str}' for public host to be blocked"
+            );
+        }
+
+        // Public IPs pass is_private_or_reserved_ip == false and resolved IP checks
+        for public_ip_str in ["1.1.1.1", "8.8.8.8", "93.184.216.34", "2606:2800:220:1:248:1893:25c8:1946"] {
+            let ip: IpAddr = public_ip_str.parse().unwrap();
+            assert!(!is_private_or_reserved_ip(ip));
+            assert!(allowlist.is_resolved_ip_allowed(ip, Some(443)));
+            assert!(allowlist.is_resolved_ip_allowed_for_host("example.com", ip, Some(443)));
+        }
+    }
+
+    #[test]
+    fn public_web_with_extra_validates_entries_and_permits_explicit_extra_hosts() {
+        // Wildcards strictly rejected even in public_web_with_extra
+        assert!(HostAllowlist::public_web_with_extra(&["*".to_string()]).is_err());
+        assert!(HostAllowlist::public_web_with_extra(&["*.local".to_string()]).is_err());
+
+        // Explicit extra host (e.g. local Ollama on 127.0.0.1:11434) is permitted
+        let allowlist = HostAllowlist::public_web_with_extra(&[
+            "127.0.0.1:11434".to_string(),
+            "localhost:8080".to_string(),
+        ])
+        .unwrap();
+
+        assert!(allowlist.is_allowed("127.0.0.1", Some(11434)));
+        assert!(!allowlist.is_allowed("127.0.0.1", Some(80)));
+        assert!(allowlist.is_allowed("localhost", Some(8080)));
+        assert!(!allowlist.is_allowed("localhost", Some(9090)));
+        assert!(allowlist.is_resolved_ip_allowed_for_host(
+            "localhost",
+            "127.0.0.1".parse().unwrap(),
+            Some(8080)
+        ));
+        assert!(!allowlist.is_resolved_ip_allowed_for_host(
+            "rebind.example.com",
+            "127.0.0.1".parse().unwrap(),
+            Some(8080)
+        ));
     }
 }

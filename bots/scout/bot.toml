@@ -2,7 +2,7 @@
 id = "scout"
 name = "Scout"
 role = "worker"
-description = "Research and verification specialist with named-host web fetch and workspace report writing."
+description = "Research and verification specialist with public web search, egress-gated fetch, headless browser automation, and workspace report writing."
 
 [model]
 provider = "ollama"
@@ -17,14 +17,17 @@ enabled = [
     "file_write",
     "file_edit",
     "search_files",
+    "web_search",
     "web_fetch",
+    "browser_control",
     "tool_search",
 ]
 
 [permissions]
 profile = "workspace_writer"
 allowed_paths = ["workspace"]
-network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org"]
+allow_public_web = true
+network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org", "html.duckduckgo.com"]
 
 [budgets]
 max_steps_per_run = 25

@@ -53,6 +53,7 @@ fn make_bot_config(
             profile,
             allowed_paths,
             network_allowlist: Vec::new(),
+            allow_public_web: false,
         },
         budgets: BudgetsConfig::default(),
     }

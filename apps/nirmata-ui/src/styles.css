@@ -1145,6 +1145,56 @@ button:disabled {
   cursor: pointer;
 }
 
+.drawer-checkbox-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 8px 10px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.45;
+  cursor: pointer;
+  user-select: none;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.drawer-checkbox-row:hover:not(.drawer-checkbox-disabled) {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+}
+
+.drawer-checkbox-checked {
+  background: var(--bg-elevated);
+  border-color: var(--border-focus);
+  color: var(--text-primary);
+}
+
+.drawer-checkbox-disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.drawer-checkbox-row input[type="checkbox"] {
+  margin: 2px 0 0;
+  flex-shrink: 0;
+  accent-color: var(--accent-primary-bg);
+  cursor: pointer;
+}
+
+.drawer-checkbox-disabled input[type="checkbox"] {
+  cursor: not-allowed;
+}
+
+.drawer-checkbox-text {
+  min-width: 0;
+}
+
 /* Schedules Drawer */
 
 .schedules-list {
@@ -2248,14 +2298,71 @@ button:disabled {
 
 .browser-view {
   padding: 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.browser-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 24px;
+}
+
+.browser-header-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  font-weight: 500;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.browser-header-title svg {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.browser-open-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 22px;
+  padding: 0 7px;
+  background: transparent;
+  color: var(--text-muted);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-sm);
+  font-size: 11px;
+  font-weight: 500;
+  white-space: nowrap;
+  flex-shrink: 0;
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.browser-open-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+  border-color: var(--border-default);
+}
+
+.browser-frame {
+  background: var(--bg-code);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  overflow: hidden;
 }
 
 .browser-screenshot {
   display: block;
   width: 100%;
   height: auto;
-  border-radius: var(--radius-md);
-  border: 1px solid var(--border-default);
 }
 
 /* Audit Tape Tab */

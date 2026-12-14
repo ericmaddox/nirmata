@@ -107,6 +107,7 @@ fn make_bot_config(
             profile,
             allowed_paths,
             network_allowlist: network_allowlist.into_iter().map(String::from).collect(),
+            allow_public_web: false,
         },
         budgets: BudgetsConfig::default(),
     }
@@ -986,7 +987,7 @@ async fn browser_control_enforces_egress_allowlist_and_returns_base64_screenshot
             },
             BrowserAction::Screenshot,
             BrowserAction::GetText {
-                selector: "h1".to_string()
+                selector: Some("h1".to_string())
             },
         ]
     );

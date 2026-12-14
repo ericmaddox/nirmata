@@ -357,6 +357,7 @@ fn make_worker_config(allowed_paths: Vec<PathBuf>, enabled_tools: Vec<String>) -
             profile: PermissionProfile::WorkspaceWriter,
             allowed_paths,
             network_allowlist: vec!["docs.rs".to_string()],
+            allow_public_web: false,
         },
         budgets: BudgetsConfig::default(),
     }

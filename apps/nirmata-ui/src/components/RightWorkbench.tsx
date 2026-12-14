@@ -4,6 +4,7 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
+  ExternalLink,
   FileDiff,
   Globe,
   RefreshCw,
@@ -36,6 +37,31 @@ function normalizeImageSrc(b64: string): string {
     return trimmed;
   }
   return `data:image/png;base64,${trimmed}`;
+}
+
+function openImageFullSize(dataUri: string): void {
+  try {
+    const commaIdx = dataUri.indexOf(",");
+    if (commaIdx !== -1) {
+      const header = dataUri.slice(0, commaIdx);
+      const b64 = dataUri.slice(commaIdx + 1);
+      const mimeMatch = /^data:([^;]+);base64$/i.exec(header);
+      const mime = mimeMatch ? mimeMatch[1] : "image/png";
+      const binary = atob(b64);
+      const bytes = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i += 1) {
+        bytes[i] = binary.charCodeAt(i);
+      }
+      const blob = new Blob([bytes], { type: mime });
+      const blobUrl = URL.createObjectURL(blob);
+      window.open(blobUrl, "_blank", "noopener,noreferrer");
+      window.setTimeout(() => URL.revokeObjectURL(blobUrl), 60_000);
+      return;
+    }
+  } catch {
+    // Fallback to direct data URI navigation if decoding fails.
+  }
+  window.open(dataUri, "_blank", "noopener,noreferrer");
 }
 
 function formatTapeTimestamp(iso: string): string {
@@ -354,11 +380,32 @@ export function RightWorkbench({
         {activeTab === "browser" && (
           <div className={screenshot ? "browser-view" : "wb-empty-state"}>
             {screenshot ? (
-              <img
-                src={normalizeImageSrc(screenshot)}
-                alt="Live browser screenshot"
-                className="browser-screenshot"
-              />
+              <>
+                <div className="browser-header">
+                  <div className="browser-header-title">
+                    <Globe size={13} strokeWidth={1.6} aria-hidden="true" />
+                    <span>Live browser capture</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="browser-open-btn"
+                    onClick={() =>
+                      openImageFullSize(normalizeImageSrc(screenshot))
+                    }
+                    title="Open screenshot full size in a new window"
+                  >
+                    <span>Open full size</span>
+                    <ExternalLink size={11} strokeWidth={1.6} aria-hidden="true" />
+                  </button>
+                </div>
+                <div className="browser-frame">
+                  <img
+                    src={normalizeImageSrc(screenshot)}
+                    alt="Live browser screenshot"
+                    className="browser-screenshot"
+                  />
+                </div>
+              </>
             ) : (
               <>
                 <Globe size={20} strokeWidth={1.5} className="wb-empty-icon" />

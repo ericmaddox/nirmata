@@ -6,7 +6,9 @@ pub mod keychain;
 pub mod proxy;
 pub mod vault;
 
-pub use allowlist::{is_blocked_link_local_or_metadata_ip, HostAllowlist};
+pub use allowlist::{
+    is_blocked_link_local_or_metadata_ip, is_private_or_reserved_ip, HostAllowlist,
+};
 pub use error::EgressError;
 pub use keychain::{InMemoryKeychain, KeychainStore, OsKeychain, KEYCHAIN_SERVICE};
 pub use proxy::{EgressClient, EgressProxy, EgressResponse};

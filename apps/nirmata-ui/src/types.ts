@@ -57,6 +57,7 @@ export interface CreateBotRequest {
   profile: PermissionProfile;
   tools_enabled?: string[];
   network_allowlist?: string[];
+  allow_public_web?: boolean;
   soul_markdown: string;
   initial_skill_name?: string | null;
   initial_skill_markdown?: string | null;

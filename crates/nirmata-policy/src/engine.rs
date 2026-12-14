@@ -224,22 +224,70 @@ impl PolicyEngine {
                     "destructive action requires human approval: {classification_reason}"
                 )),
                 RiskClass::External => {
-                    let target_host = extract_target_host(&canonical_proposal);
-                    match target_host {
-                        Some(ref host)
-                            if is_host_allowed(host, &bot_config.permissions.network_allowlist) =>
-                        {
-                            BaseOutcome::Ask(format!(
-                                "external access to allowlisted host '{host}' requires human approval"
-                            ))
+                    if bot_config.permissions.allow_public_web {
+                        BaseOutcome::Ask(format!(
+                            "external web/browser action '{tool_norm}' (allow_public_web=true) requires human approval"
+                        ))
+                    } else if tool_norm == "web_search" {
+                        let search_provider_allowed = is_host_allowed(
+                            "html.duckduckgo.com",
+                            &bot_config.permissions.network_allowlist,
+                        ) || is_host_allowed(
+                            "html.duckduckgo.com:443",
+                            &bot_config.permissions.network_allowlist,
+                        ) || is_host_allowed(
+                            "api.search.brave.com",
+                            &bot_config.permissions.network_allowlist,
+                        ) || is_host_allowed(
+                            "api.search.brave.com:443",
+                            &bot_config.permissions.network_allowlist,
+                        );
+                        if search_provider_allowed {
+                            BaseOutcome::Ask(
+                                "external web_search via allowlisted search provider requires human approval"
+                                    .to_string(),
+                            )
+                        } else {
+                            BaseOutcome::Deny(
+                                "web_search denied: neither 'html.duckduckgo.com' nor 'api.search.brave.com' is in network_allowlist and allow_public_web is false"
+                                    .to_string(),
+                            )
                         }
-                        Some(host) => BaseOutcome::Deny(format!(
-                            "external host '{host}' is not in network_allowlist"
-                        )),
-                        None => BaseOutcome::Deny(
-                            "external action without verifiable allowlisted host is denied (fail-closed)"
-                                .to_string(),
-                        ),
+                    } else if tool_norm == "browser_control"
+                        && is_browser_non_navigate_action(&canonical_proposal)
+                    {
+                        if !bot_config.permissions.network_allowlist.is_empty() {
+                            BaseOutcome::Ask(
+                                "browser_control interactive action requires human approval"
+                                    .to_string(),
+                            )
+                        } else {
+                            BaseOutcome::Deny(
+                                "browser_control denied: network_allowlist is empty and allow_public_web is false"
+                                    .to_string(),
+                            )
+                        }
+                    } else {
+                        let target_host = extract_target_host(&canonical_proposal);
+                        match target_host {
+                            Some(ref host)
+                                if is_host_allowed(
+                                    host,
+                                    &bot_config.permissions.network_allowlist,
+                                ) =>
+                            {
+                                BaseOutcome::Ask(format!(
+                                    "external access to allowlisted host '{host}' requires human approval"
+                                ))
+                            }
+                            Some(host) => BaseOutcome::Deny(format!(
+                                "external host '{host}' is not in network_allowlist"
+                            )),
+                            None => BaseOutcome::Deny(
+                                "external action without verifiable allowlisted host is denied (fail-closed)"
+                                    .to_string(),
+                            ),
+                        }
                     }
                 }
             },
@@ -347,7 +395,7 @@ fn classify_tool_proposal(
         )),
 
         "http_request" | "http_get" | "http_post" | "fetch" | "web_fetch" | "curl"
-        | "network" => Ok((
+        | "network" | "web_search" | "browser_control" => Ok((
             RiskClass::External,
             false,
             format!("external network tool '{tool_norm}'"),
@@ -382,6 +430,23 @@ fn classify_tool_proposal(
             format!("unrecognized tool '{other}' classified as destructive (fail-closed)"),
         )),
     }
+}
+
+/// Returns `true` if `proposal` is a non-navigate `browser_control` action
+/// (`snapshot`, `click`, `type_text`, `scroll`, `get_text`, `screenshot`) that has no `url` argument.
+fn is_browser_non_navigate_action(proposal: &ToolProposal) -> bool {
+    proposal
+        .raw_args
+        .as_object()
+        .and_then(|obj| obj.get("action"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|action| {
+            matches!(
+                action.as_str(),
+                "snapshot" | "click" | "type_text" | "scroll" | "get_text" | "screenshot"
+            )
+        })
 }
 
 /// Extracts a target `host[:port]` from `proposal.raw_args` (`host` or `url`) or `proposal.argv`.
@@ -486,6 +551,7 @@ mod tests {
                 profile,
                 allowed_paths,
                 network_allowlist: network_allowlist.into_iter().map(String::from).collect(),
+                allow_public_web: false,
             },
             budgets: BudgetsConfig::default(),
         }
@@ -868,5 +934,170 @@ mod tests {
             matches!(decision, PolicyDecision::Deny { ref reason } if reason.contains("fail-closed")),
             "expected fail-closed Deny on fault injection, got {decision:?}"
         );
+    }
+
+    #[test]
+    fn workspace_writer_allow_public_web_returns_ask_for_web_search_and_browser_control() {
+        let (_tmp, workspace, bot_dir) = setup_dirs();
+        let mut cfg = make_bot_config(
+            "w1",
+            BotRole::Worker,
+            PermissionProfile::WorkspaceWriter,
+            vec!["web_search", "browser_control", "web_fetch"],
+            vec![workspace],
+            vec![],
+        );
+        cfg.permissions.allow_public_web = true;
+        let engine = PolicyEngine::new();
+
+        let search_prop = ToolProposal {
+            tool_name: "web_search".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"query": "rust tokio tutorial"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &search_prop, true, None)
+                .is_ask()
+        );
+
+        let nav_prop = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "navigate", "url": "https://docs.rs/tokio"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &nav_prop, true, None)
+                .is_ask()
+        );
+
+        for action in [
+            "snapshot",
+            "click",
+            "type_text",
+            "scroll",
+            "get_text",
+            "screenshot",
+        ] {
+            let prop = ToolProposal {
+                tool_name: "browser_control".to_string(),
+                argv: None,
+                resolved_paths: vec![],
+                raw_args: json!({"action": action}),
+                is_repaired: false,
+            };
+            assert!(
+                engine.evaluate(&cfg, &bot_dir, &prop, true, None).is_ask(),
+                "expected Ask for browser_control action '{action}' when allow_public_web=true"
+            );
+        }
+    }
+
+    #[test]
+    fn workspace_writer_without_public_web_checks_search_providers_and_browser_actions() {
+        let (_tmp, workspace, bot_dir) = setup_dirs();
+        let engine = PolicyEngine::new();
+
+        // 1. Empty allowlist + allow_public_web=false -> Deny for both web_search and browser_control
+        let empty_cfg = make_bot_config(
+            "w1",
+            BotRole::Worker,
+            PermissionProfile::WorkspaceWriter,
+            vec!["web_search", "browser_control"],
+            vec![workspace.clone()],
+            vec![],
+        );
+        let search_prop = ToolProposal {
+            tool_name: "web_search".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"query": "rust"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&empty_cfg, &bot_dir, &search_prop, true, None)
+                .is_deny()
+        );
+        let snap_prop = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "snapshot"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&empty_cfg, &bot_dir, &snap_prop, true, None)
+                .is_deny()
+        );
+
+        // 2. Allowlist with docs.rs only -> non-navigate browser_control Ask, navigate to docs.rs Ask,
+        //    navigate to evil.com Deny, web_search Deny
+        let docs_cfg = make_bot_config(
+            "w1",
+            BotRole::Worker,
+            PermissionProfile::WorkspaceWriter,
+            vec!["web_search", "browser_control"],
+            vec![workspace.clone()],
+            vec!["docs.rs"],
+        );
+        assert!(
+            engine
+                .evaluate(&docs_cfg, &bot_dir, &snap_prop, true, None)
+                .is_ask()
+        );
+        let nav_ok = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "navigate", "url": "https://docs.rs/serde"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&docs_cfg, &bot_dir, &nav_ok, true, None)
+                .is_ask()
+        );
+        let nav_bad = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "navigate", "url": "https://evil.example.com"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&docs_cfg, &bot_dir, &nav_bad, true, None)
+                .is_deny()
+        );
+        assert!(
+            engine
+                .evaluate(&docs_cfg, &bot_dir, &search_prop, true, None)
+                .is_deny()
+        );
+
+        // 3. Allowlist with html.duckduckgo.com or api.search.brave.com -> web_search Ask
+        for provider in ["html.duckduckgo.com", "api.search.brave.com"] {
+            let search_cfg = make_bot_config(
+                "w1",
+                BotRole::Worker,
+                PermissionProfile::WorkspaceWriter,
+                vec!["web_search"],
+                vec![workspace.clone()],
+                vec![provider],
+            );
+            assert!(
+                engine
+                    .evaluate(&search_cfg, &bot_dir, &search_prop, true, None)
+                    .is_ask(),
+                "expected Ask for web_search with allowlisted provider '{provider}'"
+            );
+        }
     }
 }

@@ -103,6 +103,9 @@ pub struct CreateBotRequest {
     /// Named host allowlist (optional `:port`). Wildcards (`*`) and schemes are forbidden.
     #[serde(default)]
     pub network_allowlist: Vec<String>,
+    /// Whether arbitrary public web hosts are permitted (private/loopback/metadata IPs remain blocked).
+    #[serde(default)]
+    pub allow_public_web: bool,
     /// Markdown contents of `SOUL.md`.
     pub soul_markdown: String,
     /// Optional initial skill filename stem (written to `skills/<name>.md`).
@@ -541,6 +544,7 @@ async fn create_bot_handler(
             profile: req.profile,
             allowed_paths: vec![PathBuf::from("workspace")],
             network_allowlist: req.network_allowlist,
+            allow_public_web: req.allow_public_web,
         },
         budgets: BudgetsConfig {
             max_steps_per_run: req.max_steps_per_run.unwrap_or(DEFAULT_MAX_STEPS_PER_RUN),

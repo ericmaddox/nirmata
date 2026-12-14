@@ -9,7 +9,7 @@ use nirmata_core::{
     BotFolder, ChangedFile, HandoffRequest, NewTapeEvent, PrivateMemoryStore, RiskClass,
     TapeEventType, TapeLog,
 };
-use nirmata_egress::EgressClient;
+use nirmata_egress::{EgressClient, EgressProxy, HostAllowlist, SecretVault};
 use nirmata_model::{ChatMessage, ContextBudget, LoopBreaker, ModelClient, ToolCall};
 use nirmata_policy::{PolicyEngine, ToolProposal};
 use nirmata_sandbox::{KillHandle, SandboxBackend};
@@ -252,6 +252,12 @@ pub struct BotRuntime {
     pub daily_actions: u32,
     /// Primary workspace root used to anchor relative tool paths.
     pub workspace_root: PathBuf,
+    /// Per-bot egress client built from `permissions.allow_public_web` / `network_allowlist`.
+    pub egress_client: Option<Arc<EgressClient>>,
+    /// Lazily spawned loopback egress proxy port for this bot (used by `browser_control`).
+    pub egress_proxy_port: Option<u16>,
+    /// Live loopback egress proxy handle kept alive for the lifetime of this bot runtime.
+    egress_proxy: Option<EgressProxy>,
 }
 
 impl BotRuntime {
@@ -295,6 +301,31 @@ impl BotRuntime {
         let kill_handle = KillHandle::new();
         let _kill_rx = kill_handle.subscribe();
 
+        let egress_client = if folder.config.permissions.allow_public_web
+            || !folder.config.permissions.network_allowlist.is_empty()
+        {
+            let allowlist = if folder.config.permissions.allow_public_web {
+                HostAllowlist::public_web_with_extra(&folder.config.permissions.network_allowlist)
+            } else {
+                HostAllowlist::new(&folder.config.permissions.network_allowlist)
+            }
+            .map_err(|e| {
+                DaemonError::Internal(format!(
+                    "failed to build egress allowlist for bot '{}': {e}",
+                    folder.config.bot.id
+                ))
+            })?;
+            let client = EgressClient::new(allowlist, SecretVault::new()).map_err(|e| {
+                DaemonError::Internal(format!(
+                    "failed to initialize egress client for bot '{}': {e}",
+                    folder.config.bot.id
+                ))
+            })?;
+            Some(Arc::new(client))
+        } else {
+            None
+        };
+
         Ok(Self {
             folder,
             status: BotStatus::Idle,
@@ -310,6 +341,9 @@ impl BotRuntime {
             skill_toggles,
             daily_actions: 0,
             workspace_root,
+            egress_client,
+            egress_proxy_port: None,
+            egress_proxy: None,
         })
     }
 
@@ -566,11 +600,66 @@ impl DaemonState {
         );
         if let Some(ref egress) = self.egress {
             ctx = ctx.with_egress(Arc::clone(egress));
+        } else if let Some(ref egress) = bot.egress_client {
+            ctx = ctx.with_egress(Arc::clone(egress));
         }
-        if let Some(port) = self.egress_proxy_port {
+        if let Some(port) = self.egress_proxy_port.or(bot.egress_proxy_port) {
             ctx = ctx.with_egress_proxy_port(port);
         }
         ctx
+    }
+
+    /// Lazily spawns a per-bot loopback [`EgressProxy`] on `127.0.0.1:0` enforcing the bot's
+    /// exact allowlist and anti-SSRF perimeter, caches its port on [`BotRuntime`], and keeps
+    /// the proxy handle alive so `browser_control` can pass `--proxy-server=http://127.0.0.1:<port>`.
+    ///
+    /// Returns `Some(port)` if a daemon-level or per-bot proxy is available, or `None` if the
+    /// bot has no egress permissions (fail-closed) or proxy startup fails.
+    pub async fn ensure_bot_egress_proxy(&self, bot_id: &str) -> Option<u16> {
+        if let Some(port) = self.egress_proxy_port {
+            return Some(port);
+        }
+
+        let bot_arc = self.get_bot(bot_id).ok()?;
+        let allowlist = {
+            let bot = bot_arc.lock().ok()?;
+            if let Some(port) = bot.egress_proxy_port {
+                return Some(port);
+            }
+            self.egress
+                .as_ref()
+                .or(bot.egress_client.as_ref())
+                .map(|client| Arc::clone(client.allowlist()))?
+        };
+
+        let mut proxy = match EgressProxy::start_shared(allowlist, Arc::new(SecretVault::new())).await
+        {
+            Ok(proxy) => proxy,
+            Err(err) => {
+                tracing::warn!(
+                    bot_id = %bot_id,
+                    error = %err,
+                    "failed to start per-bot loopback egress proxy"
+                );
+                return None;
+            }
+        };
+
+        let port = proxy.local_addr().port();
+        let cached_port = if let Ok(mut bot) = bot_arc.lock() {
+            if let Some(existing_port) = bot.egress_proxy_port {
+                proxy.shutdown();
+                Some(existing_port)
+            } else {
+                bot.egress_proxy_port = Some(port);
+                bot.egress_proxy = Some(proxy);
+                Some(port)
+            }
+        } else {
+            proxy.shutdown();
+            None
+        };
+        cached_port
     }
 
     /// Triggers the kill switch for a single bot, logs `KillSwitchTriggered` to its tape,
@@ -1060,6 +1149,144 @@ allowed_paths = ["{ws_escaped}"]
             let bot = bot_arc.lock().unwrap();
             assert_eq!(bot.status, BotStatus::Idle);
             assert!(!bot.kill_handle.is_killed());
+        }
+    }
+
+    fn create_egress_bot(
+        dir: &Path,
+        id: &str,
+        workspace: &Path,
+        allow_public_web: bool,
+        network_allowlist: &[&str],
+    ) -> PathBuf {
+        let bot_dir = dir.join(id);
+        fs::create_dir_all(bot_dir.join("skills")).unwrap();
+        let ws_escaped = workspace.to_string_lossy().replace('\\', "\\\\");
+        let hosts_toml: Vec<String> = network_allowlist
+            .iter()
+            .map(|h| format!("\"{h}\""))
+            .collect();
+        let toml = format!(
+            r#"
+[bot]
+id = "{id}"
+name = "Bot {id}"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5:14b"
+
+[tools]
+enabled = ["file_read", "web_fetch", "browser_control"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{ws_escaped}"]
+allow_public_web = {allow_public_web}
+network_allowlist = [{}]
+"#,
+            hosts_toml.join(", ")
+        );
+        fs::write(bot_dir.join("bot.toml"), toml).unwrap();
+        fs::write(bot_dir.join("SOUL.md"), "# Soul\nBe precise.").unwrap();
+        bot_dir
+    }
+
+    #[tokio::test]
+    async fn per_bot_egress_client_and_lazy_proxy_enforce_permissions() {
+        let tmp = TempDir::new().unwrap();
+        let workspace = tmp.path().join("workspace");
+        fs::create_dir_all(&workspace).unwrap();
+
+        let no_net = create_egress_bot(tmp.path(), "no-net", &workspace, false, &[]);
+        let allowlisted =
+            create_egress_bot(tmp.path(), "allow-net", &workspace, false, &["docs.rs"]);
+        let public_web =
+            create_egress_bot(tmp.path(), "pub-net", &workspace, true, &["docs.rs"]);
+
+        let state = DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::default()),
+        );
+        state.load_bot_folder(&no_net, workspace.clone()).unwrap();
+        state
+            .load_bot_folder(&allowlisted, workspace.clone())
+            .unwrap();
+        state.load_bot_folder(&public_web, workspace).unwrap();
+
+        // Bot with no network permissions gets None for egress_client and proxy.
+        {
+            let bot_arc = state.get_bot("no-net").unwrap();
+            let bot = bot_arc.lock().unwrap();
+            assert!(bot.egress_client.is_none());
+            let ctx = state.build_tool_context(&bot, None, None);
+            assert!(ctx.egress.is_none());
+            assert!(ctx.egress_proxy_port.is_none());
+        }
+        assert!(state.ensure_bot_egress_proxy("no-net").await.is_none());
+
+        // Bot with explicit network_allowlist gets named-host allowlist (not public web).
+        {
+            let bot_arc = state.get_bot("allow-net").unwrap();
+            let bot = bot_arc.lock().unwrap();
+            let egress = bot.egress_client.as_ref().expect("egress_client expected");
+            assert!(!egress.allowlist().allows_public_web());
+            assert!(egress.allowlist().is_allowed("docs.rs", Some(443)));
+            assert!(!egress.allowlist().is_allowed("example.com", Some(443)));
+            let ctx = state.build_tool_context(&bot, None, None);
+            assert!(ctx.egress.is_some());
+        }
+
+        // Bot with allow_public_web gets public web allowlist and lazy loopback proxy.
+        let port1 = state
+            .ensure_bot_egress_proxy("pub-net")
+            .await
+            .expect("proxy should start for public-web bot");
+        let port2 = state
+            .ensure_bot_egress_proxy("pub-net")
+            .await
+            .expect("proxy port should be cached");
+        assert_eq!(port1, port2);
+        assert!(port1 > 0);
+
+        {
+            let bot_arc = state.get_bot("pub-net").unwrap();
+            let bot = bot_arc.lock().unwrap();
+            let egress = bot.egress_client.as_ref().expect("egress_client expected");
+            assert!(egress.allowlist().allows_public_web());
+            assert!(egress.allowlist().is_allowed("example.com", Some(443)));
+            assert!(!egress.allowlist().is_allowed("127.0.0.1", Some(80)));
+            let ctx = state.build_tool_context(&bot, None, None);
+            assert!(ctx.egress.is_some());
+            assert_eq!(ctx.egress_proxy_port, Some(port1));
+        }
+
+        // Explicit daemon-level egress override takes precedence over bot.egress_client.
+        let override_allowlist = HostAllowlist::new(&["override.example".to_string()]).unwrap();
+        let override_client =
+            Arc::new(EgressClient::new(override_allowlist, SecretVault::new()).unwrap());
+        let state_with_override = DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::default()),
+        )
+        .with_egress(override_client, Some(19999));
+        state_with_override
+            .load_bot_folder(&public_web, tmp.path().join("workspace"))
+            .unwrap();
+        {
+            let bot_arc = state_with_override.get_bot("pub-net").unwrap();
+            let bot = bot_arc.lock().unwrap();
+            let ctx = state_with_override.build_tool_context(&bot, None, None);
+            let egress = ctx.egress.as_ref().expect("override egress expected");
+            assert!(!egress.allowlist().allows_public_web());
+            assert!(egress.allowlist().is_allowed("override.example", Some(443)));
+            assert_eq!(ctx.egress_proxy_port, Some(19999));
         }
     }
 }

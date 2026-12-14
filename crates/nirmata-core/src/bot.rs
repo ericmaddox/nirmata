@@ -102,6 +102,9 @@ pub struct PermissionsConfig {
     /// Named host allowlist (optional `:port`). Wildcards and schemes are forbidden.
     #[serde(default)]
     pub network_allowlist: Vec<String>,
+    /// Whether the bot may access arbitrary public web hosts (subject to anti-SSRF private/reserved IP blocking).
+    #[serde(default)]
+    pub allow_public_web: bool,
 }
 
 /// `[budgets]` section of `bot.toml`.
@@ -213,6 +216,11 @@ impl BotConfig {
             if self.permissions.profile == PermissionProfile::PowerUser {
                 return Err(CoreError::InvalidConfig(
                     "lead bot cannot use permission profile 'power_user'".to_string(),
+                ));
+            }
+            if self.permissions.allow_public_web {
+                return Err(CoreError::InvalidConfig(
+                    "lead bot cannot enable 'allow_public_web'".to_string(),
                 ));
             }
             for tool in &self.tools.enabled {
@@ -474,6 +482,7 @@ network_allowlist = ["docs.rs", "crates.io:443"]
         let cfg = BotConfig::from_toml_str(sample_worker_toml()).unwrap();
         assert_eq!(cfg.bot.id, "coder-1");
         assert_eq!(cfg.bot.role, BotRole::Worker);
+        assert!(!cfg.permissions.allow_public_web);
         assert_eq!(cfg.model.max_context_tokens, DEFAULT_MAX_CONTEXT_TOKENS);
         assert_eq!(cfg.budgets.max_steps_per_run, DEFAULT_MAX_STEPS_PER_RUN);
         assert_eq!(cfg.budgets.max_refills, DEFAULT_MAX_REFILLS);
@@ -594,6 +603,40 @@ profile = "lead_coordinator"
         // Lead with PowerUser fails
         cfg.tools.enabled = vec!["read_file".to_string()];
         cfg.permissions.profile = PermissionProfile::PowerUser;
+        assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+
+        // Lead with allow_public_web = true fails
+        cfg.permissions.profile = PermissionProfile::LeadCoordinator;
+        cfg.permissions.allow_public_web = true;
+        assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
+    }
+
+    #[test]
+    fn worker_with_allow_public_web_validates_and_still_rejects_wildcards() {
+        let toml_str = r#"
+[bot]
+id = "researcher-1"
+name = "Web Researcher"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5:14b"
+
+[tools]
+enabled = ["read_file", "web_search", "browser_control"]
+
+[permissions]
+profile = "workspace_writer"
+allow_public_web = true
+network_allowlist = ["docs.rs"]
+"#;
+        let mut cfg = BotConfig::from_toml_str(toml_str).unwrap();
+        assert!(cfg.permissions.allow_public_web);
+
+        // Wildcards in network_allowlist remain strictly rejected even when allow_public_web = true
+        cfg.permissions.network_allowlist = vec!["*".to_string()];
         assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
     }
 

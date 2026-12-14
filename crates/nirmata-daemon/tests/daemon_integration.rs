@@ -18,7 +18,10 @@ use nirmata_policy::{PolicyEngine, ToolProposal};
 use nirmata_sandbox::{
     CommandSpec, FailingTestBackend, SandboxBackend, SandboxCapability, SandboxError, SandboxOutput,
 };
-use nirmata_tools::{compute_file_sha256, ToolRegistry};
+use nirmata_tools::{
+    browser_tool::MOCK_PNG_BASE64, compute_file_sha256, BrowserTool, MockBrowserDriver,
+    ToolRegistry,
+};
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::sync::watch;
@@ -1648,6 +1651,141 @@ async fn schedule_management_lifecycle_end_to_end() {
         .unwrap();
     assert_eq!(remaining.len(), 1);
     assert_eq!(remaining[0].id, "sched-b");
+
+    server_handle.abort();
+}
+
+/// Test: When `browser_control` returns `screenshot_base64`, `GET /api/bots/{id}/session`
+/// exposes `workbench.browser_screenshot_b64` and `DaemonEvent::WorkbenchUpdated` carries it,
+/// while the bot's per-bot `EgressClient` and lazy loopback `EgressProxy` are automatically wired.
+#[tokio::test]
+async fn browser_tool_screenshot_streams_to_workbench_session_and_events() {
+    let tmp = TempDir::new().unwrap();
+    let bots_dir = tmp.path().join("bots");
+    fs::create_dir_all(&bots_dir).unwrap();
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("tc-shot", "browser_control", r#"{"action":"screenshot"}"#),
+        ScriptedResponse::text("Captured the browser screenshot."),
+    ]));
+
+    let mut registry = ToolRegistry::with_default_tools();
+    registry.register(Arc::new(BrowserTool::new(Arc::new(MockBrowserDriver::new()))));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(registry),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.set_bots_dir(bots_dir);
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Create a bot via POST /api/bots with allow_public_web = true and browser_control enabled.
+    let create_resp = http
+        .post(format!("{base}/api/bots"))
+        .json(&json!({
+            "id": "web-scout",
+            "name": "Web Scout",
+            "role": "worker",
+            "description": "Browser screenshot integration test bot",
+            "model": "qwen2.5-coder:14b",
+            "profile": "workspace_writer",
+            "tools_enabled": ["file_read", "browser_control"],
+            "allow_public_web": true,
+            "network_allowlist": ["docs.rs"],
+            "soul_markdown": "# Web Scout\nCapture screenshots carefully."
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(create_resp.status(), reqwest::StatusCode::CREATED);
+
+    let mut events_rx = state.subscribe_events();
+
+    // Trigger chat turn -> pauses for approval on External browser_control action.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/web-scout/chat"))
+        .json(&json!({ "message": "Take a screenshot of the current page" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let token_id = match turn {
+        TurnResult::WaitingApproval {
+            token_id,
+            tool_name,
+            ..
+        } => {
+            assert_eq!(tool_name, "browser_control");
+            token_id
+        }
+        other => panic!("expected WaitingApproval for browser_control, got {other:?}"),
+    };
+
+    // Approve the tool execution -> executes MockBrowserDriver and completes the turn.
+    let approved_turn: TurnResult = http
+        .post(format!("{base}/api/approvals/{token_id}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match approved_turn {
+        TurnResult::Completed { reply, .. } => {
+            assert!(reply.contains("screenshot"));
+        }
+        other => panic!("expected Completed after approval, got {other:?}"),
+    }
+
+    // 1. Verify GET /api/bots/web-scout/session exposes workbench.browser_screenshot_b64.
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/web-scout/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        session.workbench.browser_screenshot_b64.as_deref(),
+        Some(MOCK_PNG_BASE64)
+    );
+
+    // 2. Verify DaemonEvent::WorkbenchUpdated carried browser_screenshot_b64.
+    let mut saw_screenshot_event = false;
+    while let Ok(evt) = events_rx.try_recv() {
+        if let DaemonEvent::WorkbenchUpdated { bot_id, workbench } = evt {
+            if bot_id == "web-scout"
+                && workbench.browser_screenshot_b64.as_deref() == Some(MOCK_PNG_BASE64)
+            {
+                saw_screenshot_event = true;
+            }
+        }
+    }
+    assert!(
+        saw_screenshot_event,
+        "expected DaemonEvent::WorkbenchUpdated carrying browser_screenshot_b64"
+    );
+
+    // 3. Verify per-bot egress_client and lazy loopback egress_proxy_port were initialized.
+    {
+        let bot_arc = state.get_bot("web-scout").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert!(bot.folder.config.permissions.allow_public_web);
+        assert!(bot.egress_client.is_some());
+        assert!(
+            bot.egress_proxy_port.is_some_and(|p| p > 0),
+            "expected per-bot loopback egress proxy port to be cached before browser_control"
+        );
+    }
 
     server_handle.abort();
 }

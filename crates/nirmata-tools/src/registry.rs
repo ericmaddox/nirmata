@@ -21,7 +21,7 @@ use crate::error::ToolError;
 use crate::exec_tools::{ArgvExecTool, PythonTool, ShellTool};
 use crate::fs_tools::{FileEditTool, FileReadTool, FileWriteTool, SearchFilesTool};
 use crate::handoff_tool::HandoffTool;
-use crate::web_tools::WebFetchTool;
+use crate::web_tools::{WebFetchTool, WebSearchTool};
 
 /// Declarative metadata and JSON Schema for a registered tool.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -150,6 +150,9 @@ pub struct ToolOutput {
     pub changed_files: Vec<ChangedFile>,
     /// Effective risk class of the executed tool invocation.
     pub risk_class: RiskClass,
+    /// Optional Base64-encoded PNG screenshot captured by browser/UI tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub screenshot_base64: Option<String>,
 }
 
 /// Policy-gated outcome of [`ToolRegistry::execute`].
@@ -344,8 +347,8 @@ impl ToolRegistry {
 
     /// Creates a [`ToolRegistry`] pre-populated with all built-in Nirmata tools:
     /// `file_read`, `file_write`, `file_edit`, `search_files`, `argv_exec`,
-    /// `shell`, `python`, `web_fetch`, `browser_control`, `computer_control`,
-    /// and `handoff`.
+    /// `shell`, `python`, `web_fetch`, `web_search`, `browser_control`,
+    /// `computer_control`, and `handoff`.
     ///
     /// Note: `browser_control` and `computer_control` are opt-in External/Destructive
     /// tools and are never enabled in default worker bot profiles.
@@ -360,7 +363,8 @@ impl ToolRegistry {
         registry.register(Arc::new(ShellTool));
         registry.register(Arc::new(PythonTool));
         registry.register(Arc::new(WebFetchTool));
-        registry.register(Arc::new(BrowserTool::with_cdp_from_env()));
+        registry.register(Arc::new(WebSearchTool::default()));
+        registry.register(Arc::new(BrowserTool::with_cdp_auto()));
         registry.register(Arc::new(ComputerControlTool::with_unavailable_driver()));
         registry.register(Arc::new(HandoffTool));
         registry

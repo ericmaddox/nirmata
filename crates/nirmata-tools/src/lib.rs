@@ -12,7 +12,8 @@ pub mod registry;
 pub mod web_tools;
 
 pub use browser_tool::{
-    BrowserAction, BrowserDriver, BrowserTool, CdpBrowserDriver, MockBrowserDriver,
+    find_chrome_binary, BrowserAction, BrowserDriver, BrowserStepResult, BrowserTool,
+    CdpBrowserDriver, MockBrowserDriver,
 };
 pub use computer_control::{
     ComputerAction, ComputerControlTool, InputDriver, MockInputDriver, MouseButton,
@@ -26,4 +27,4 @@ pub use registry::{
     compute_bytes_sha256, compute_file_sha256, Tool, ToolContext, ToolExecutionOutcome,
     ToolOutput, ToolRegistry, ToolSpec,
 };
-pub use web_tools::WebFetchTool;
+pub use web_tools::{sanitize_html_to_text, wrap_untrusted_web, WebFetchTool, WebSearchTool};

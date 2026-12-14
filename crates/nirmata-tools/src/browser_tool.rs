@@ -1,4 +1,6 @@
-//! Egress-gated browser automation tool (`browser_control`).
+//! Egress-gated browser automation tool (`browser_control`) with a pure-Rust
+//! Chrome DevTools Protocol (CDP) driver (`CdpBrowserDriver`) and deterministic
+//! offline [`MockBrowserDriver`].
 //!
 //! Enforces strict fail-closed host allowlisting and link-local/cloud-metadata IP
 //! blocking through [`nirmata_egress::EgressClient`] before any browser or CDP
@@ -6,32 +8,55 @@
 
 use std::collections::HashMap;
 use std::net::IpAddr;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use async_trait::async_trait;
+use futures_util::{SinkExt, StreamExt};
 use nirmata_core::RiskClass;
 use nirmata_egress::{is_blocked_link_local_or_metadata_ip, EgressError, HostAllowlist};
 use nirmata_policy::ToolProposal;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
+use tempfile::TempDir;
+use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::watch;
+use tokio::process::{Child, Command};
+use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio_tungstenite::tungstenite::Message;
+use tokio_tungstenite::{connect_async, MaybeTlsStream, WebSocketStream};
 use tracing::{debug, warn};
 use url::Url;
 
 use crate::error::ToolError;
 use crate::registry::{Tool, ToolContext, ToolOutput, ToolSpec};
+use crate::web_tools::{
+    collapse_whitespace, strip_invisible_unicode, truncate_chars, wrap_untrusted_web,
+    DEFAULT_MAX_BODY_CHARS,
+};
 
-/// Environment variable specifying the local CDP/Playwright endpoint URL.
+/// Environment variable specifying an existing local CDP endpoint URL.
 pub const CDP_URL_ENV: &str = "NIRMATA_CDP_URL";
+/// Environment variable overriding the Chrome/Chromium/Edge binary path.
+pub const CHROME_PATH_ENV: &str = "NIRMATA_CHROME_PATH";
+/// Environment variable (`"1"`) to launch Chrome in visible headful mode instead of `--headless=new`.
+pub const BROWSER_HEADFUL_ENV: &str = "NIRMATA_BROWSER_HEADFUL";
 
-/// Default TCP connect timeout when probing the local CDP endpoint.
-const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(3);
+/// Default timeout for CDP startup / commands.
+const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Default scroll distance in CSS pixels.
+const DEFAULT_SCROLL_AMOUNT: i32 = 500;
 
 /// Valid 1x1 transparent PNG image encoded as standard Base64 (used by [`MockBrowserDriver`]).
 pub const MOCK_PNG_BASE64: &str =
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+fn default_scroll_amount() -> i32 {
+    DEFAULT_SCROLL_AMOUNT
+}
 
 /// Structured browser action accepted by [`BrowserTool`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -42,70 +67,382 @@ pub enum BrowserAction {
         /// Target URL to load.
         url: String,
     },
+    /// Return compact `@e1`, `@e2`, ... interactive element refs + page title/URL.
+    Snapshot,
     /// Capture a PNG screenshot of the current viewport as Base64.
     Screenshot,
-    /// Click a DOM element matching `selector`.
+    /// Click a DOM element matching a CSS selector or `@eN` ref from `Snapshot`.
     Click {
-        /// CSS selector targeting the element to click.
+        /// CSS selector or `@eN` reference targeting the element to click.
         selector: String,
     },
-    /// Type UTF-8 text into a DOM element matching `selector`.
+    /// Type UTF-8 text into a DOM element matching a CSS selector or `@eN` ref.
     TypeText {
-        /// CSS selector targeting the input element.
+        /// CSS selector or `@eN` reference targeting the input element.
         selector: String,
         /// Text to type into the element.
         text: String,
+        /// Whether to press Enter / submit the enclosing form after typing.
+        #[serde(default)]
+        submit: bool,
     },
-    /// Read visible text content from a DOM element matching `selector`.
+    /// Scroll the viewport up or down by `amount` pixels (default 500).
+    Scroll {
+        /// Scroll direction: `"up"` or `"down"`.
+        direction: String,
+        /// Scroll distance in pixels (default 500).
+        #[serde(default = "default_scroll_amount")]
+        amount: i32,
+    },
+    /// Read sanitized visible text content from a CSS selector, `@eN` ref, or the entire body.
     GetText {
-        /// CSS selector targeting the element to read.
-        selector: String,
+        /// Optional CSS selector or `@eN` ref (omit to read full `document.body.innerText`).
+        #[serde(default)]
+        selector: Option<String>,
     },
 }
 
-/// Async driver abstraction for browser automation backends (CDP/Playwright or mock).
+/// Result returned by interactive browser actions that also capture a viewport screenshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BrowserStepResult {
+    /// Human- and model-readable status summary.
+    pub status: String,
+    /// Optional Base64-encoded PNG screenshot captured immediately after the action.
+    pub screenshot_base64: Option<String>,
+}
+
+/// Async driver abstraction for browser automation backends (pure-Rust CDP or mock).
 #[async_trait]
 pub trait BrowserDriver: Send + Sync {
-    /// Navigates the browser to `url` and returns a status summary or page title.
-    async fn navigate(&self, url: &str) -> Result<String, ToolError>;
+    /// Navigates the browser to `url`, waits for load, and captures a screenshot.
+    async fn navigate(&self, url: &str) -> Result<BrowserStepResult, ToolError>;
+
+    /// Tags visible interactive elements with `@e1`, `@e2`, ... and returns a compact summary.
+    async fn snapshot(&self) -> Result<String, ToolError>;
 
     /// Captures a PNG screenshot and returns it as a Base64-encoded string.
     async fn screenshot(&self) -> Result<String, ToolError>;
 
-    /// Clicks the element matching `selector`.
-    async fn click(&self, selector: &str) -> Result<String, ToolError>;
+    /// Clicks the element matching `selector` (CSS selector or `@eN` ref) and captures a screenshot.
+    async fn click(&self, selector: &str) -> Result<BrowserStepResult, ToolError>;
 
-    /// Types `text` into the element matching `selector`.
-    async fn type_text(&self, selector: &str, text: &str) -> Result<String, ToolError>;
+    /// Types `text` into the element matching `selector`, optionally submits, and captures a screenshot.
+    async fn type_text(
+        &self,
+        selector: &str,
+        text: &str,
+        submit: bool,
+    ) -> Result<BrowserStepResult, ToolError>;
 
-    /// Extracts text content from the element matching `selector`.
-    async fn get_text(&self, selector: &str) -> Result<String, ToolError>;
+    /// Scrolls the viewport `"up"` or `"down"` by `amount` pixels and captures a screenshot.
+    async fn scroll(&self, direction: &str, amount: i32) -> Result<BrowserStepResult, ToolError>;
+
+    /// Extracts visible text from `selector` (CSS or `@eN`) or `document.body` when `None`.
+    async fn get_text(&self, selector: Option<&str>) -> Result<String, ToolError>;
+
+    /// Configures the loopback egress proxy port (`--proxy-server=http://127.0.0.1:<port>`).
+    fn set_proxy_port(&self, _port: Option<u16>) {}
+
+    /// Immediately terminates any active browser session / spawned child process.
+    async fn kill_session(&self) {}
 }
 
-/// Local CDP/Playwright browser driver configured via `NIRMATA_CDP_URL`.
+/// Locates an installed Chrome, Chromium, or Microsoft Edge binary on Windows, macOS, or Linux.
 ///
-/// Fails closed if `NIRMATA_CDP_URL` is unset, malformed, non-loopback, or unreachable.
-#[derive(Debug, Clone)]
+/// Checks `NIRMATA_CHROME_PATH` first, then standard platform installation directories,
+/// and finally `PATH` entries.
+#[must_use]
+pub fn find_chrome_binary() -> Option<PathBuf> {
+    if let Ok(env_path) = std::env::var(CHROME_PATH_ENV) {
+        let trimmed = env_path.trim();
+        if !trimmed.is_empty() {
+            let p = PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+
+    let mut candidates: Vec<PathBuf> = Vec::new();
+
+    #[cfg(windows)]
+    {
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Google\Chrome\Application\chrome.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        ));
+        if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
+            candidates.push(
+                PathBuf::from(local_app_data)
+                    .join("Google")
+                    .join("Chrome")
+                    .join("Application")
+                    .join("chrome.exe"),
+            );
+        }
+        candidates.push(PathBuf::from(
+            r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        ));
+        candidates.push(PathBuf::from(
+            r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+        ));
+    }
+
+    #[cfg(target_os = "macos")]
+    {
+        candidates.push(PathBuf::from(
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+        ));
+        candidates.push(PathBuf::from(
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ));
+        candidates.push(PathBuf::from(
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+        ));
+    }
+
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        for p in [
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/snap/bin/chromium",
+        ] {
+            candidates.push(PathBuf::from(p));
+        }
+    }
+
+    for candidate in candidates {
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+
+    // Fallback: search PATH for common browser executable names.
+    if let Ok(path_var) = std::env::var("PATH") {
+        let names: &[&str] = if cfg!(windows) {
+            &["chrome.exe", "msedge.exe", "chromium.exe"]
+        } else {
+            &["chromium", "chromium-browser", "google-chrome", "msedge"]
+        };
+        for dir in std::env::split_paths(&path_var) {
+            for name in names {
+                let p = dir.join(name);
+                if p.is_file() {
+                    return Some(p);
+                }
+            }
+        }
+    }
+
+    None
+}
+
+type CdpWs = WebSocketStream<MaybeTlsStream<TcpStream>>;
+
+struct CdpSession {
+    ws: CdpWs,
+    next_id: u64,
+    child: Option<Child>,
+    _profile_dir: Option<TempDir>,
+    current_url: String,
+}
+
+impl CdpSession {
+    async fn send_cdp(
+        &mut self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, ToolError> {
+        self.next_id = self.next_id.wrapping_add(1);
+        let id = self.next_id;
+        let payload = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        })
+        .to_string();
+
+        self.ws
+            .send(Message::Text(payload.into()))
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("CDP send '{method}' failed: {e}")))?;
+
+        let read_fut = async {
+            loop {
+                match self.ws.next().await {
+                    Some(Ok(Message::Text(text))) => {
+                        let Ok(val) = serde_json::from_str::<Value>(text.as_str()) else {
+                            continue;
+                        };
+                        if val.get("id").and_then(Value::as_u64) == Some(id) {
+                            if let Some(err) = val.get("error") {
+                                return Err(ToolError::ExecutionFailed(format!(
+                                    "CDP '{method}' error: {err}"
+                                )));
+                            }
+                            return Ok(val.get("result").cloned().unwrap_or_else(|| json!({})));
+                        }
+                    }
+                    Some(Ok(Message::Ping(data))) => {
+                        let _ = self.ws.send(Message::Pong(data)).await;
+                    }
+                    Some(Ok(Message::Close(_))) | None => {
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "CDP WebSocket closed while waiting for '{method}'"
+                        )));
+                    }
+                    Some(Ok(_)) => {}
+                    Some(Err(e)) => {
+                        return Err(ToolError::ExecutionFailed(format!(
+                            "CDP WebSocket read error for '{method}': {e}"
+                        )));
+                    }
+                }
+            }
+        };
+
+        tokio::time::timeout(timeout, read_fut)
+            .await
+            .map_err(|_| ToolError::ExecutionFailed(format!("CDP '{method}' timed out")))?
+    }
+
+    async fn eval_js(&mut self, expression: &str, timeout: Duration) -> Result<Value, ToolError> {
+        let res = self
+            .send_cdp(
+                "Runtime.evaluate",
+                json!({
+                    "expression": expression,
+                    "returnByValue": true,
+                    "awaitPromise": true,
+                }),
+                timeout,
+            )
+            .await?;
+
+        if let Some(exc) = res.get("exceptionDetails") {
+            let desc = exc
+                .pointer("/exception/description")
+                .or_else(|| exc.get("text"))
+                .and_then(Value::as_str)
+                .unwrap_or("JS evaluation exception");
+            return Err(ToolError::ExecutionFailed(format!(
+                "browser JS evaluation failed: {desc}"
+            )));
+        }
+
+        Ok(res
+            .pointer("/result/value")
+            .cloned()
+            .unwrap_or(Value::Null))
+    }
+
+    async fn capture_screenshot(&mut self, timeout: Duration) -> Result<String, ToolError> {
+        let res = self
+            .send_cdp(
+                "Page.captureScreenshot",
+                json!({ "format": "png" }),
+                timeout,
+            )
+            .await?;
+        res.get("data")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .ok_or_else(|| {
+                ToolError::ExecutionFailed("CDP Page.captureScreenshot returned no data".into())
+            })
+    }
+
+    async fn wait_for_ready(&mut self, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3).min(timeout);
+        while tokio::time::Instant::now() < deadline {
+            if let Ok(Value::String(state)) =
+                self.eval_js("document.readyState", Duration::from_secs(2)).await
+            {
+                if state == "complete" || state == "interactive" {
+                    break;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+    }
+
+    async fn shutdown(&mut self) {
+        let _ = self.ws.close(None).await;
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+            let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+        }
+    }
+}
+
+impl Drop for CdpSession {
+    fn drop(&mut self) {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.start_kill();
+        }
+    }
+}
+
+/// Pure-Rust Chrome DevTools Protocol (CDP) browser driver.
+///
+/// Supports two modes:
+/// 1. Explicit loopback CDP endpoint via [`CdpBrowserDriver::new`] or `NIRMATA_CDP_URL`.
+/// 2. Lazy auto-launch via [`CdpBrowserDriver::auto_discover`], spawning Chrome/Edge in
+///    an isolated ephemeral `TempDir` profile (`--headless=new` unless `NIRMATA_BROWSER_HEADFUL=1`,
+///    loopback debugging port, and optional `--proxy-server=http://127.0.0.1:<port>`).
 pub struct CdpBrowserDriver {
     cdp_url: Option<String>,
+    auto_launch: bool,
     timeout: Duration,
+    proxy_port: Arc<AtomicU16>,
+    session: Arc<AsyncMutex<Option<CdpSession>>>,
+}
+
+impl std::fmt::Debug for CdpBrowserDriver {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CdpBrowserDriver")
+            .field("cdp_url", &self.cdp_url)
+            .field("auto_launch", &self.auto_launch)
+            .field("timeout", &self.timeout)
+            .field("proxy_port", &self.proxy_port.load(Ordering::Relaxed))
+            .finish_non_exhaustive()
+    }
 }
 
 impl CdpBrowserDriver {
-    /// Creates a [`CdpBrowserDriver`] reading [`CDP_URL_ENV`] (`NIRMATA_CDP_URL`) from the environment.
+    /// Creates a [`CdpBrowserDriver`] that connects to `NIRMATA_CDP_URL` if set,
+    /// otherwise lazily spawns an isolated local Chrome/Chromium/Edge process.
     #[must_use]
-    pub fn from_env() -> Self {
+    pub fn auto_discover() -> Self {
         let cdp_url = std::env::var(CDP_URL_ENV)
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let auto_launch = cdp_url.is_none();
         Self {
             cdp_url,
+            auto_launch,
             timeout: DEFAULT_CDP_TIMEOUT,
+            proxy_port: Arc::new(AtomicU16::new(0)),
+            session: Arc::new(AsyncMutex::new(None)),
         }
     }
 
-    /// Creates a [`CdpBrowserDriver`] with an explicit optional endpoint URL.
+    /// Creates a [`CdpBrowserDriver`] configured from environment (`NIRMATA_CDP_URL` or auto-launch).
+    #[must_use]
+    pub fn from_env() -> Self {
+        Self::auto_discover()
+    }
+
+    /// Creates a [`CdpBrowserDriver`] bound strictly to an explicit optional loopback CDP URL
+    /// (does not auto-launch Chrome when `cdp_url` is `None`; fails closed).
     #[must_use]
     pub fn new(cdp_url: Option<String>) -> Self {
         let cleaned = cdp_url
@@ -113,116 +450,620 @@ impl CdpBrowserDriver {
             .filter(|s| !s.is_empty());
         Self {
             cdp_url: cleaned,
+            auto_launch: false,
             timeout: DEFAULT_CDP_TIMEOUT,
+            proxy_port: Arc::new(AtomicU16::new(0)),
+            session: Arc::new(AsyncMutex::new(None)),
         }
     }
 
-    /// Overrides the TCP connect timeout for endpoint availability probing.
+    /// Overrides the CDP command/connect timeout.
     #[must_use]
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
         self.timeout = timeout;
         self
     }
 
-    /// Validates that the configured CDP endpoint is a local loopback URL and probes reachability.
-    async fn ensure_local_endpoint_available(&self) -> Result<Url, ToolError> {
-        let Some(raw_url) = self.cdp_url.as_deref() else {
+    async fn ensure_session<'a>(
+        &self,
+        guard: &'a mut Option<CdpSession>,
+    ) -> Result<&'a mut CdpSession, ToolError> {
+        if guard.is_none() {
+            let new_session = self.connect_or_launch().await?;
+            *guard = Some(new_session);
+        }
+        guard
+            .as_mut()
+            .ok_or_else(|| ToolError::ExecutionFailed("CDP session unavailable".into()))
+    }
+
+    async fn connect_or_launch(&self) -> Result<CdpSession, ToolError> {
+        if let Some(raw_url) = self.cdp_url.as_deref() {
+            let parsed = validate_loopback_cdp_url(raw_url)?;
+            let ws_url = resolve_page_ws_url(&parsed, self.timeout).await?;
+            return open_cdp_ws(&ws_url, None, None, self.timeout).await;
+        }
+
+        if !self.auto_launch {
             return Err(ToolError::ExecutionFailed(format!(
                 "{CDP_URL_ENV} is not configured; CDP browser driver unavailable (fail-closed)"
             )));
-        };
+        }
 
-        let parsed = Url::parse(raw_url).map_err(|e| {
-            ToolError::ExecutionFailed(format!("invalid {CDP_URL_ENV} '{raw_url}': {e}"))
+        let chrome_path = find_chrome_binary().ok_or_else(|| {
+            ToolError::ExecutionFailed(format!(
+                "no Chrome/Chromium/Edge binary found; set {CHROME_PATH_ENV} or {CDP_URL_ENV}"
+            ))
         })?;
 
-        if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
-            return Err(ToolError::ExecutionFailed(format!(
-                "unsupported {CDP_URL_ENV} scheme '{}'; expected http, https, ws, or wss",
-                parsed.scheme()
-            )));
-        }
-
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(ToolError::ExecutionFailed(format!(
-                "{CDP_URL_ENV} must not include userinfo credentials"
-            )));
-        }
-
-        let host = parsed.host_str().ok_or_else(|| {
-            ToolError::ExecutionFailed(format!("{CDP_URL_ENV} '{raw_url}' must include a host"))
-        })?;
-
-        let unbracketed = strip_ipv6_brackets(host);
-        let is_loopback = unbracketed.eq_ignore_ascii_case("localhost")
-            || unbracketed
-                .parse::<IpAddr>()
-                .is_ok_and(|ip| ip.is_loopback());
-
-        if !is_loopback {
-            return Err(ToolError::ExecutionFailed(format!(
-                "{CDP_URL_ENV} host '{host}' must be loopback (localhost, 127.0.0.1, or ::1)"
-            )));
-        }
-
-        let port = parsed.port_or_known_default().ok_or_else(|| {
-            ToolError::ExecutionFailed(format!("{CDP_URL_ENV} '{raw_url}' must specify a port"))
-        })?;
-
-        let addr = format!("{unbracketed}:{port}");
-        match tokio::time::timeout(self.timeout, TcpStream::connect(&addr)).await {
-            Ok(Ok(_stream)) => Ok(parsed),
-            Ok(Err(err)) => Err(ToolError::ExecutionFailed(format!(
-                "CDP/Playwright endpoint '{raw_url}' is unavailable: {err}"
-            ))),
-            Err(_) => Err(ToolError::ExecutionFailed(format!(
-                "timed out connecting to CDP/Playwright endpoint '{raw_url}'"
-            ))),
-        }
+        let proxy_port = self.proxy_port.load(Ordering::Relaxed);
+        let proxy_opt = (proxy_port != 0).then_some(proxy_port);
+        launch_isolated_chrome(&chrome_path, proxy_opt, self.timeout).await
     }
 }
 
 impl Default for CdpBrowserDriver {
     fn default() -> Self {
-        Self::from_env()
+        Self::auto_discover()
     }
 }
 
+fn validate_loopback_cdp_url(raw_url: &str) -> Result<Url, ToolError> {
+    let parsed = Url::parse(raw_url).map_err(|e| {
+        ToolError::ExecutionFailed(format!("invalid {CDP_URL_ENV} '{raw_url}': {e}"))
+    })?;
+
+    if !matches!(parsed.scheme(), "http" | "https" | "ws" | "wss") {
+        return Err(ToolError::ExecutionFailed(format!(
+            "unsupported {CDP_URL_ENV} scheme '{}'; expected http, https, ws, or wss",
+            parsed.scheme()
+        )));
+    }
+
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(ToolError::ExecutionFailed(format!(
+            "{CDP_URL_ENV} must not include userinfo credentials"
+        )));
+    }
+
+    let host = parsed.host_str().ok_or_else(|| {
+        ToolError::ExecutionFailed(format!("{CDP_URL_ENV} '{raw_url}' must include a host"))
+    })?;
+
+    let unbracketed = strip_ipv6_brackets(host);
+    let is_loopback = unbracketed.eq_ignore_ascii_case("localhost")
+        || unbracketed
+            .parse::<IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+
+    if !is_loopback {
+        return Err(ToolError::ExecutionFailed(format!(
+            "{CDP_URL_ENV} host '{host}' must be loopback (localhost, 127.0.0.1, or ::1)"
+        )));
+    }
+
+    if parsed.port_or_known_default().is_none() {
+        return Err(ToolError::ExecutionFailed(format!(
+            "{CDP_URL_ENV} '{raw_url}' must specify a port"
+        )));
+    }
+
+    Ok(parsed)
+}
+
+async fn resolve_page_ws_url(endpoint: &Url, timeout: Duration) -> Result<String, ToolError> {
+    if matches!(endpoint.scheme(), "ws" | "wss") && endpoint.path().contains("/devtools/page/") {
+        return Ok(endpoint.to_string());
+    }
+
+    let host = endpoint.host_str().unwrap_or("127.0.0.1");
+    let port = endpoint.port_or_known_default().ok_or_else(|| {
+        ToolError::ExecutionFailed(format!("CDP endpoint '{endpoint}' missing port"))
+    })?;
+    let http_base = format!("http://{host}:{port}");
+
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(timeout)
+        .build()
+        .map_err(|e| ToolError::ExecutionFailed(format!("failed to build CDP HTTP client: {e}")))?;
+
+    // Probe /json/list first for an existing page target.
+    let list_url = format!("{http_base}/json/list");
+    let resp = client.get(&list_url).send().await.map_err(|e| {
+        ToolError::ExecutionFailed(format!(
+            "CDP endpoint '{endpoint}' is unavailable at /json/list: {e}"
+        ))
+    })?;
+
+    let targets: Vec<Value> = resp.json().await.map_err(|e| {
+        ToolError::ExecutionFailed(format!("invalid CDP /json/list JSON response: {e}"))
+    })?;
+
+    if let Some(ws_url) = targets.iter().find_map(|t| {
+        if t.get("type").and_then(Value::as_str) == Some("page") {
+            t.get("webSocketDebuggerUrl")
+                .and_then(Value::as_str)
+                .map(ToString::to_string)
+        } else {
+            None
+        }
+    }) {
+        validate_loopback_cdp_url(&ws_url)?;
+        return Ok(ws_url);
+    }
+
+    // No page target yet: create one via /json/new.
+    let new_url = format!("{http_base}/json/new?about:blank");
+    let created: Value = match client.put(&new_url).send().await {
+        Ok(r) if r.status().is_success() => r.json().await.map_err(|e| {
+            ToolError::ExecutionFailed(format!("invalid CDP /json/new JSON response: {e}"))
+        })?,
+        _ => client
+            .get(&new_url)
+            .send()
+            .await
+            .map_err(|e| ToolError::ExecutionFailed(format!("CDP /json/new failed: {e}")))?
+            .json()
+            .await
+            .map_err(|e| {
+                ToolError::ExecutionFailed(format!("invalid CDP /json/new JSON response: {e}"))
+            })?,
+    };
+
+    let ws_url = created
+        .get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(ToString::to_string)
+        .ok_or_else(|| {
+            ToolError::ExecutionFailed("CDP /json/new did not return webSocketDebuggerUrl".into())
+        })?;
+    validate_loopback_cdp_url(&ws_url)?;
+    Ok(ws_url)
+}
+
+async fn launch_isolated_chrome(
+    chrome_path: &Path,
+    proxy_port: Option<u16>,
+    timeout: Duration,
+) -> Result<CdpSession, ToolError> {
+    let profile_dir = tempfile::Builder::new()
+        .prefix("nirmata-chrome-")
+        .tempdir()
+        .map_err(|e| {
+            ToolError::ExecutionFailed(format!("failed to create ephemeral Chrome profile: {e}"))
+        })?;
+
+    let headful = std::env::var(BROWSER_HEADFUL_ENV)
+        .ok()
+        .is_some_and(|v| v.trim() == "1");
+
+    let mut cmd = Command::new(chrome_path);
+    cmd.kill_on_drop(true);
+    if !headful {
+        cmd.arg("--headless=new");
+    }
+    cmd.arg(format!("--user-data-dir={}", profile_dir.path().display()))
+        .arg("--remote-debugging-address=127.0.0.1")
+        .arg("--remote-debugging-port=0")
+        .arg("--no-first-run")
+        .arg("--no-default-browser-check")
+        .arg("--disable-background-networking")
+        .arg("--disable-sync")
+        .arg("--disable-extensions")
+        .arg("--mute-audio")
+        .arg("--window-size=1280,800");
+
+    if let Some(port) = proxy_port {
+        cmd.arg(format!("--proxy-server=http://127.0.0.1:{port}"));
+    }
+
+    cmd.arg("about:blank");
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+    debug!(
+        chrome = %chrome_path.display(),
+        headful,
+        proxy_port = ?proxy_port,
+        "spawning isolated Chrome CDP instance"
+    );
+
+    let mut child = cmd.spawn().map_err(|e| {
+        ToolError::ExecutionFailed(format!(
+            "failed to spawn Chrome at '{}': {e}",
+            chrome_path.display()
+        ))
+    })?;
+
+    let stderr = child.stderr.take().ok_or_else(|| {
+        ToolError::ExecutionFailed("failed to capture Chrome stderr for CDP discovery".into())
+    })?;
+
+    let mut reader = BufReader::new(stderr);
+    let ws_browser_url = tokio::time::timeout(timeout, async {
+        let mut line = String::new();
+        loop {
+            line.clear();
+            let n = reader.read_line(&mut line).await.map_err(|e| {
+                ToolError::ExecutionFailed(format!("failed reading Chrome stderr: {e}"))
+            })?;
+            if n == 0 {
+                return Err(ToolError::ExecutionFailed(
+                    "Chrome exited before reporting DevTools listening URL".into(),
+                ));
+            }
+            if let Some(idx) = line.find("DevTools listening on ") {
+                let raw = line[idx + "DevTools listening on ".len()..].trim();
+                return Ok(raw.to_string());
+            }
+        }
+    })
+    .await
+    .map_err(|_| {
+        ToolError::ExecutionFailed("timed out waiting for Chrome DevTools listening URL".into())
+    })??;
+
+    // Drain remaining stderr in the background so Chrome never blocks on a full pipe.
+    tokio::spawn(async move {
+        let mut sink = String::new();
+        while let Ok(n) = reader.read_line(&mut sink).await {
+            if n == 0 {
+                break;
+            }
+            sink.clear();
+        }
+    });
+
+    let browser_parsed = validate_loopback_cdp_url(&ws_browser_url)?;
+    let page_ws_url = resolve_page_ws_url(&browser_parsed, timeout).await?;
+    open_cdp_ws(&page_ws_url, Some(child), Some(profile_dir), timeout).await
+}
+
+async fn open_cdp_ws(
+    page_ws_url: &str,
+    child: Option<Child>,
+    profile_dir: Option<TempDir>,
+    timeout: Duration,
+) -> Result<CdpSession, ToolError> {
+    let (ws, _) = tokio::time::timeout(timeout, connect_async(page_ws_url))
+        .await
+        .map_err(|_| ToolError::ExecutionFailed("timed out connecting to CDP WebSocket".into()))?
+        .map_err(|e| ToolError::ExecutionFailed(format!("CDP WebSocket connect failed: {e}")))?;
+
+    let mut session = CdpSession {
+        ws,
+        next_id: 0,
+        child,
+        _profile_dir: profile_dir,
+        current_url: "about:blank".to_string(),
+    };
+
+    session.send_cdp("Page.enable", json!({}), timeout).await?;
+    session
+        .send_cdp("Runtime.enable", json!({}), timeout)
+        .await?;
+
+    Ok(session)
+}
+
+/// Converts `@eN` snapshot refs into `[data-nirmata-ref="eN"]`; passes raw CSS selectors through.
+fn resolve_selector(selector: &str) -> String {
+    let trimmed = selector.trim();
+    if let Some(rest) = trimmed.strip_prefix('@') {
+        if rest.starts_with('e') && rest.len() > 1 && rest[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            return format!("[data-nirmata-ref=\"{rest}\"]");
+        }
+    }
+    trimmed.to_string()
+}
+
+const SNAPSHOT_JS: &str = r#"(() => {
+  document.querySelectorAll('[data-nirmata-ref]').forEach(el => el.removeAttribute('data-nirmata-ref'));
+  const selector = 'a[href], button, input:not([type="hidden"]), textarea, select, [role="button"], [role="link"], [role="textbox"], [role="checkbox"], [role="radio"], [tabindex]:not([tabindex="-1"])';
+  const nodes = Array.from(document.querySelectorAll(selector));
+  const items = [];
+  let idx = 1;
+  for (const el of nodes) {
+    if (idx > 100) break;
+    const style = window.getComputedStyle(el);
+    if (style.display === 'none' || style.visibility === 'hidden') continue;
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) continue;
+    const refId = 'e' + idx;
+    el.setAttribute('data-nirmata-ref', refId);
+    const tag = el.tagName.toLowerCase();
+    const role = el.getAttribute('role');
+    const typeAttr = el.getAttribute('type');
+    let kind = role ? role : (typeAttr ? tag + ':' + typeAttr : tag);
+    let label = (el.innerText || el.getAttribute('aria-label') || el.getAttribute('placeholder') || el.value || el.getAttribute('title') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+    let extra = '';
+    if (tag === 'a' && el.href) extra = ' -> ' + el.href.slice(0, 120);
+    if ((tag === 'input' || tag === 'textarea') && el.value) extra += ' value="' + String(el.value).slice(0, 40) + '"';
+    items.push('@' + refId + ' [' + kind + '] ' + JSON.stringify(label) + extra);
+    idx += 1;
+  }
+  return {
+    url: window.location.href,
+    title: document.title || '',
+    elements: items
+  };
+})()"#;
+
 #[async_trait]
 impl BrowserDriver for CdpBrowserDriver {
-    async fn navigate(&self, url: &str) -> Result<String, ToolError> {
-        let endpoint = self.ensure_local_endpoint_available().await?;
-        Err(ToolError::ExecutionFailed(format!(
-            "CDP session protocol handshake not established on '{endpoint}' for navigate('{url}')"
-        )))
+    async fn navigate(&self, url: &str) -> Result<BrowserStepResult, ToolError> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+
+        let nav = session
+            .send_cdp("Page.navigate", json!({ "url": url }), self.timeout)
+            .await?;
+        if let Some(err_text) = nav.get("errorText").and_then(Value::as_str) {
+            return Err(ToolError::ExecutionFailed(format!(
+                "navigation to '{url}' failed: {err_text}"
+            )));
+        }
+
+        session.wait_for_ready(self.timeout).await;
+
+        let meta = session
+            .eval_js(
+                "({ url: window.location.href, title: document.title || '' })",
+                self.timeout,
+            )
+            .await
+            .unwrap_or_else(|_| json!({ "url": url, "title": "" }));
+
+        let final_url = meta
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(url)
+            .to_string();
+        let title = meta
+            .get("title")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        session.current_url = final_url.clone();
+
+        let shot = session.capture_screenshot(self.timeout).await.ok();
+        let status = if title.is_empty() {
+            format!("Navigated to {final_url}")
+        } else {
+            format!("Navigated to {final_url} (title: {title})")
+        };
+
+        Ok(BrowserStepResult {
+            status,
+            screenshot_base64: shot,
+        })
+    }
+
+    async fn snapshot(&self) -> Result<String, ToolError> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+
+        let val = session.eval_js(SNAPSHOT_JS, self.timeout).await?;
+        let url = val
+            .get("url")
+            .and_then(Value::as_str)
+            .unwrap_or(&session.current_url);
+        let title = val.get("title").and_then(Value::as_str).unwrap_or("");
+        let elements: Vec<&str> = val
+            .get("elements")
+            .and_then(Value::as_array)
+            .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+            .unwrap_or_default();
+
+        let mut out = format!("URL: {url}\nTitle: {title}\nInteractive elements:");
+        if elements.is_empty() {
+            out.push_str("\n(none)");
+        } else {
+            for line in elements {
+                out.push('\n');
+                out.push_str(line);
+            }
+        }
+        Ok(strip_invisible_unicode(&out))
     }
 
     async fn screenshot(&self) -> Result<String, ToolError> {
-        let endpoint = self.ensure_local_endpoint_available().await?;
-        Err(ToolError::ExecutionFailed(format!(
-            "CDP session protocol handshake not established on '{endpoint}' for screenshot"
-        )))
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+        session.capture_screenshot(self.timeout).await
     }
 
-    async fn click(&self, selector: &str) -> Result<String, ToolError> {
-        let endpoint = self.ensure_local_endpoint_available().await?;
-        Err(ToolError::ExecutionFailed(format!(
-            "CDP session protocol handshake not established on '{endpoint}' for click('{selector}')"
-        )))
+    async fn click(&self, selector: &str) -> Result<BrowserStepResult, ToolError> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+
+        let css = resolve_selector(selector);
+        let sel_json = serde_json::to_string(&css).map_err(|e| {
+            ToolError::InvalidArguments(format!("failed to encode selector '{selector}': {e}"))
+        })?;
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel_json});
+  if (!el) return {{ ok: false, error: 'element not found' }};
+  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+  if (typeof el.focus === 'function') el.focus();
+  el.click();
+  const label = (el.innerText || el.value || el.getAttribute('aria-label') || '').replace(/\s+/g, ' ').trim().slice(0, 80);
+  return {{ ok: true, tag: el.tagName.toLowerCase(), label }};
+}})()"#
+        );
+
+        let res = session.eval_js(&js, self.timeout).await?;
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            let reason = res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("element not found");
+            return Err(ToolError::ExecutionFailed(format!(
+                "click('{selector}') failed: {reason}"
+            )));
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let shot = session.capture_screenshot(self.timeout).await.ok();
+        let tag = res.get("tag").and_then(Value::as_str).unwrap_or("element");
+        let label = res.get("label").and_then(Value::as_str).unwrap_or("");
+        let status = if label.is_empty() {
+            format!("Clicked {selector} (<{tag}>)")
+        } else {
+            format!("Clicked {selector} (<{tag}> \"{label}\")")
+        };
+
+        Ok(BrowserStepResult {
+            status,
+            screenshot_base64: shot,
+        })
     }
 
-    async fn type_text(&self, selector: &str, _text: &str) -> Result<String, ToolError> {
-        let endpoint = self.ensure_local_endpoint_available().await?;
-        Err(ToolError::ExecutionFailed(format!(
-            "CDP session protocol handshake not established on '{endpoint}' for type_text('{selector}')"
-        )))
+    async fn type_text(
+        &self,
+        selector: &str,
+        text: &str,
+        submit: bool,
+    ) -> Result<BrowserStepResult, ToolError> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+
+        let css = resolve_selector(selector);
+        let sel_json = serde_json::to_string(&css).map_err(|e| {
+            ToolError::InvalidArguments(format!("failed to encode selector '{selector}': {e}"))
+        })?;
+        let text_json = serde_json::to_string(text).map_err(|e| {
+            ToolError::InvalidArguments(format!("failed to encode text: {e}"))
+        })?;
+        let submit_flag = if submit { "true" } else { "false" };
+
+        let js = format!(
+            r#"(() => {{
+  const el = document.querySelector({sel_json});
+  if (!el) return {{ ok: false, error: 'element not found' }};
+  el.scrollIntoView({{ block: 'center', inline: 'center' }});
+  if (typeof el.focus === 'function') el.focus();
+  const val = {text_json};
+  const tag = el.tagName.toLowerCase();
+  if (tag === 'input' || tag === 'textarea') {{
+    const proto = tag === 'textarea' ? window.HTMLTextAreaElement.prototype : window.HTMLInputElement.prototype;
+    const setter = Object.getOwnPropertyDescriptor(proto, 'value')?.set;
+    if (setter) setter.call(el, val); else el.value = val;
+  }} else if (el.isContentEditable) {{
+    el.textContent = val;
+  }} else {{
+    el.value = val;
+  }}
+  el.dispatchEvent(new Event('input', {{ bubbles: true }}));
+  el.dispatchEvent(new Event('change', {{ bubbles: true }}));
+  if ({submit_flag}) {{
+    const opts = {{ key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true }};
+    el.dispatchEvent(new KeyboardEvent('keydown', opts));
+    el.dispatchEvent(new KeyboardEvent('keypress', opts));
+    el.dispatchEvent(new KeyboardEvent('keyup', opts));
+    if (el.form) {{
+      if (typeof el.form.requestSubmit === 'function') el.form.requestSubmit();
+      else el.form.submit();
+    }}
+  }}
+  return {{ ok: true }};
+}})()"#
+        );
+
+        let res = session.eval_js(&js, self.timeout).await?;
+        if res.get("ok").and_then(Value::as_bool) != Some(true) {
+            let reason = res
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("element not found");
+            return Err(ToolError::ExecutionFailed(format!(
+                "type_text('{selector}') failed: {reason}"
+            )));
+        }
+
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let shot = session.capture_screenshot(self.timeout).await.ok();
+        let status = if submit {
+            format!("Typed into '{selector}' and submitted")
+        } else {
+            format!("Typed into '{selector}'")
+        };
+
+        Ok(BrowserStepResult {
+            status,
+            screenshot_base64: shot,
+        })
     }
 
-    async fn get_text(&self, selector: &str) -> Result<String, ToolError> {
-        let endpoint = self.ensure_local_endpoint_available().await?;
-        Err(ToolError::ExecutionFailed(format!(
-            "CDP session protocol handshake not established on '{endpoint}' for get_text('{selector}')"
-        )))
+    async fn scroll(&self, direction: &str, amount: i32) -> Result<BrowserStepResult, ToolError> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+
+        let delta_y = if direction.eq_ignore_ascii_case("up") {
+            -amount.abs()
+        } else {
+            amount.abs()
+        };
+        let js = format!("(() => {{ window.scrollBy(0, {delta_y}); return Math.round(window.scrollY); }})()");
+        let scroll_y = session
+            .eval_js(&js, self.timeout)
+            .await?
+            .as_i64()
+            .unwrap_or(0);
+
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let shot = session.capture_screenshot(self.timeout).await.ok();
+        Ok(BrowserStepResult {
+            status: format!("Scrolled {direction} by {}px (scrollY={scroll_y})", amount.abs()),
+            screenshot_base64: shot,
+        })
+    }
+
+    async fn get_text(&self, selector: Option<&str>) -> Result<String, ToolError> {
+        let mut guard = self.session.lock().await;
+        let session = self.ensure_session(&mut guard).await?;
+
+        let js = match selector {
+            Some(sel) => {
+                let css = resolve_selector(sel);
+                let sel_json = serde_json::to_string(&css).map_err(|e| {
+                    ToolError::InvalidArguments(format!("failed to encode selector '{sel}': {e}"))
+                })?;
+                format!(
+                    "(() => {{ const el = document.querySelector({sel_json}); return el ? (el.innerText || el.textContent || '') : null; }})()"
+                )
+            }
+            None => "(() => document.body ? (document.body.innerText || document.body.textContent || '') : '')()".to_string(),
+        };
+
+        let val = session.eval_js(&js, self.timeout).await?;
+        let Some(raw) = val.as_str() else {
+            return Err(ToolError::ExecutionFailed(format!(
+                "element not found for get_text({selector:?})"
+            )));
+        };
+
+        let visible = strip_invisible_unicode(raw);
+        let collapsed = collapse_whitespace(&visible);
+        let (bounded, _) = truncate_chars(&collapsed, DEFAULT_MAX_BODY_CHARS);
+        Ok(bounded)
+    }
+
+    fn set_proxy_port(&self, port: Option<u16>) {
+        self.proxy_port
+            .store(port.unwrap_or(0), Ordering::Relaxed);
+    }
+
+    async fn kill_session(&self) {
+        let mut guard = self.session.lock().await;
+        if let Some(mut session) = guard.take() {
+            session.shutdown().await;
+        }
     }
 }
 
@@ -230,13 +1071,15 @@ impl BrowserDriver for CdpBrowserDriver {
 struct MockBrowserState {
     current_url: Option<String>,
     dom_text: HashMap<String, String>,
+    snapshot_text: Option<String>,
+    scroll_y: i32,
     actions: Vec<BrowserAction>,
 }
 
 /// Deterministic offline [`BrowserDriver`] for unit and integration testing.
 ///
 /// Returns a valid Base64-encoded PNG screenshot ([`MOCK_PNG_BASE64`]) and
-/// configurable DOM text while recording every invoked [`BrowserAction`].
+/// configurable DOM text / snapshot refs while recording every invoked [`BrowserAction`].
 #[derive(Debug)]
 pub struct MockBrowserDriver {
     state: Mutex<MockBrowserState>,
@@ -268,6 +1111,15 @@ impl MockBrowserDriver {
         self
     }
 
+    /// Pre-populates deterministic `@e1`, `@e2`, ... snapshot output returned by `snapshot`.
+    #[must_use]
+    pub fn with_snapshot(self, snapshot: impl Into<String>) -> Self {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.snapshot_text = Some(snapshot.into());
+        }
+        self
+    }
+
     /// Returns a snapshot of all [`BrowserAction`]s executed against this driver.
     #[must_use]
     pub fn recorded_actions(&self) -> Vec<BrowserAction> {
@@ -286,7 +1138,7 @@ impl MockBrowserDriver {
 
 #[async_trait]
 impl BrowserDriver for MockBrowserDriver {
-    async fn navigate(&self, url: &str) -> Result<String, ToolError> {
+    async fn navigate(&self, url: &str) -> Result<BrowserStepResult, ToolError> {
         let mut guard = self
             .state
             .lock()
@@ -295,7 +1147,25 @@ impl BrowserDriver for MockBrowserDriver {
         guard.actions.push(BrowserAction::Navigate {
             url: url.to_string(),
         });
-        Ok(format!("navigated to {url}"))
+        Ok(BrowserStepResult {
+            status: format!("navigated to {url}"),
+            screenshot_base64: Some(self.screenshot_base64.clone()),
+        })
+    }
+
+    async fn snapshot(&self) -> Result<String, ToolError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ToolError::ExecutionFailed("mock browser state lock poisoned".into()))?;
+        guard.actions.push(BrowserAction::Snapshot);
+        if let Some(custom) = guard.snapshot_text.clone() {
+            return Ok(custom);
+        }
+        let url = guard.current_url.as_deref().unwrap_or("about:blank");
+        Ok(format!(
+            "URL: {url}\nTitle: Mock Page\nInteractive elements:\n@e1 [button] \"Submit\""
+        ))
     }
 
     async fn screenshot(&self) -> Result<String, ToolError> {
@@ -307,7 +1177,7 @@ impl BrowserDriver for MockBrowserDriver {
         Ok(self.screenshot_base64.clone())
     }
 
-    async fn click(&self, selector: &str) -> Result<String, ToolError> {
+    async fn click(&self, selector: &str) -> Result<BrowserStepResult, ToolError> {
         let mut guard = self
             .state
             .lock()
@@ -315,10 +1185,18 @@ impl BrowserDriver for MockBrowserDriver {
         guard.actions.push(BrowserAction::Click {
             selector: selector.to_string(),
         });
-        Ok(format!("clicked '{selector}'"))
+        Ok(BrowserStepResult {
+            status: format!("clicked '{selector}'"),
+            screenshot_base64: Some(self.screenshot_base64.clone()),
+        })
     }
 
-    async fn type_text(&self, selector: &str, text: &str) -> Result<String, ToolError> {
+    async fn type_text(
+        &self,
+        selector: &str,
+        text: &str,
+        submit: bool,
+    ) -> Result<BrowserStepResult, ToolError> {
         let mut guard = self
             .state
             .lock()
@@ -327,21 +1205,47 @@ impl BrowserDriver for MockBrowserDriver {
         guard.actions.push(BrowserAction::TypeText {
             selector: selector.to_string(),
             text: text.to_string(),
+            submit,
         });
-        Ok(format!("typed into '{selector}'"))
+        Ok(BrowserStepResult {
+            status: format!("typed into '{selector}'"),
+            screenshot_base64: Some(self.screenshot_base64.clone()),
+        })
     }
 
-    async fn get_text(&self, selector: &str) -> Result<String, ToolError> {
+    async fn scroll(&self, direction: &str, amount: i32) -> Result<BrowserStepResult, ToolError> {
+        let mut guard = self
+            .state
+            .lock()
+            .map_err(|_| ToolError::ExecutionFailed("mock browser state lock poisoned".into()))?;
+        let delta = if direction.eq_ignore_ascii_case("up") {
+            -amount.abs()
+        } else {
+            amount.abs()
+        };
+        guard.scroll_y = (guard.scroll_y + delta).max(0);
+        guard.actions.push(BrowserAction::Scroll {
+            direction: direction.to_string(),
+            amount,
+        });
+        Ok(BrowserStepResult {
+            status: format!("scrolled {direction} by {amount}px (scrollY={})", guard.scroll_y),
+            screenshot_base64: Some(self.screenshot_base64.clone()),
+        })
+    }
+
+    async fn get_text(&self, selector: Option<&str>) -> Result<String, ToolError> {
         let mut guard = self
             .state
             .lock()
             .map_err(|_| ToolError::ExecutionFailed("mock browser state lock poisoned".into()))?;
         guard.actions.push(BrowserAction::GetText {
-            selector: selector.to_string(),
+            selector: selector.map(ToString::to_string),
         });
-        let text = guard.dom_text.get(selector).cloned().unwrap_or_else(|| {
+        let key = selector.unwrap_or("body");
+        let text = guard.dom_text.get(key).cloned().unwrap_or_else(|| {
             let page = guard.current_url.as_deref().unwrap_or("about:blank");
-            format!("DOM text for '{selector}' on {page}")
+            format!("DOM text for '{key}' on {page}")
         });
         Ok(text)
     }
@@ -364,7 +1268,7 @@ impl std::fmt::Debug for BrowserTool {
 
 impl Default for BrowserTool {
     fn default() -> Self {
-        Self::with_cdp_from_env()
+        Self::with_cdp_auto()
     }
 }
 
@@ -373,6 +1277,12 @@ impl BrowserTool {
     #[must_use]
     pub fn new(driver: Arc<dyn BrowserDriver>) -> Self {
         Self { driver }
+    }
+
+    /// Creates a [`BrowserTool`] backed by [`CdpBrowserDriver::auto_discover`].
+    #[must_use]
+    pub fn with_cdp_auto() -> Self {
+        Self::new(Arc::new(CdpBrowserDriver::auto_discover()))
     }
 
     /// Creates a [`BrowserTool`] backed by [`CdpBrowserDriver::from_env`].
@@ -387,7 +1297,7 @@ impl Tool for BrowserTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "browser_control".to_string(),
-            description: "Control a browser session (navigate, screenshot, click, type_text, get_text) with strict fail-closed egress allowlist enforcement on all navigation targets."
+            description: "Control a browser session (navigate, snapshot, screenshot, click, type_text, scroll, get_text) with strict fail-closed egress allowlist enforcement on all navigation targets."
                 .to_string(),
             risk_class: RiskClass::External,
             parameters_schema: json!({
@@ -395,7 +1305,7 @@ impl Tool for BrowserTool {
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["navigate", "screenshot", "click", "type_text", "get_text"],
+                        "enum": ["navigate", "snapshot", "screenshot", "click", "type_text", "scroll", "get_text"],
                         "description": "Browser action to perform."
                     },
                     "url": {
@@ -404,11 +1314,28 @@ impl Tool for BrowserTool {
                     },
                     "selector": {
                         "type": "string",
-                        "description": "CSS selector for 'click', 'type_text', or 'get_text'."
+                        "description": "CSS selector or @eN snapshot ref for 'click', 'type_text', or 'get_text' (optional for 'get_text')."
                     },
                     "text": {
                         "type": "string",
                         "description": "Text to type for 'type_text'."
+                    },
+                    "submit": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Whether to press Enter / submit the form after 'type_text'."
+                    },
+                    "direction": {
+                        "type": "string",
+                        "enum": ["up", "down"],
+                        "description": "Scroll direction for 'scroll'."
+                    },
+                    "amount": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 10000,
+                        "default": 500,
+                        "description": "Scroll distance in pixels for 'scroll'."
                     }
                 },
                 "required": ["action"],
@@ -419,6 +1346,7 @@ impl Tool for BrowserTool {
                 "web".to_string(),
                 "cdp".to_string(),
                 "screenshot".to_string(),
+                "snapshot".to_string(),
                 "external".to_string(),
             ],
         }
@@ -441,8 +1369,9 @@ impl Tool for BrowserTool {
     ) -> Result<ToolOutput, ToolError> {
         let mut kill_rx = ctx.kill_rx.clone();
         if *kill_rx.borrow() {
+            self.driver.kill_session().await;
             return Err(ToolError::ExecutionFailed(
-                "browser_control aborted: kill switch triggered".to_string(),
+                "aborted by kill switch".to_string(),
             ));
         }
 
@@ -458,16 +1387,19 @@ impl Tool for BrowserTool {
             validate_navigate_egress(url, egress.allowlist())?;
         }
 
+        self.driver.set_proxy_port(ctx.egress_proxy_port);
+
         debug!(
             bot_id = %ctx.bot_config.bot.id,
             action = ?action,
             "executing egress-verified browser_control action"
         );
 
-        let payload = tokio::select! {
+        let (payload, screenshot_base64) = tokio::select! {
             () = wait_for_kill(&mut kill_rx) => {
+                self.driver.kill_session().await;
                 return Err(ToolError::ExecutionFailed(
-                    "browser_control aborted: kill switch triggered".to_string(),
+                    "aborted by kill switch".to_string(),
                 ));
             }
             res = dispatch_browser_action(self.driver.as_ref(), &action) => res?,
@@ -475,10 +1407,11 @@ impl Tool for BrowserTool {
 
         Ok(ToolOutput {
             success: true,
-            output: payload.to_string(),
+            output: payload,
             exit_code: None,
             changed_files: Vec::new(),
             risk_class: RiskClass::External,
+            screenshot_base64,
         })
     }
 }
@@ -486,47 +1419,82 @@ impl Tool for BrowserTool {
 async fn dispatch_browser_action(
     driver: &dyn BrowserDriver,
     action: &BrowserAction,
-) -> Result<serde_json::Value, ToolError> {
+) -> Result<(String, Option<String>), ToolError> {
     match action {
         BrowserAction::Navigate { url } => {
-            let status = driver.navigate(url).await?;
-            Ok(json!({
+            let step = driver.navigate(url).await?;
+            let payload = json!({
                 "action": "navigate",
                 "url": url,
-                "status": status,
-            }))
+                "status": step.status,
+            })
+            .to_string();
+            Ok((payload, step.screenshot_base64))
+        }
+        BrowserAction::Snapshot => {
+            let raw = driver.snapshot().await?;
+            let framed = wrap_untrusted_web("browser_snapshot", &raw);
+            Ok((framed, None))
         }
         BrowserAction::Screenshot => {
             let png_base64 = driver.screenshot().await?;
-            Ok(json!({
+            let payload = json!({
                 "action": "screenshot",
                 "mime_type": "image/png",
                 "screenshot_base64": png_base64,
-            }))
+            })
+            .to_string();
+            Ok((payload, Some(png_base64)))
         }
         BrowserAction::Click { selector } => {
-            let status = driver.click(selector).await?;
-            Ok(json!({
+            let step = driver.click(selector).await?;
+            let payload = json!({
                 "action": "click",
                 "selector": selector,
-                "status": status,
-            }))
+                "status": step.status,
+            })
+            .to_string();
+            Ok((payload, step.screenshot_base64))
         }
-        BrowserAction::TypeText { selector, text } => {
-            let status = driver.type_text(selector, text).await?;
-            Ok(json!({
+        BrowserAction::TypeText {
+            selector,
+            text,
+            submit,
+        } => {
+            let step = driver.type_text(selector, text, *submit).await?;
+            let payload = json!({
                 "action": "type_text",
                 "selector": selector,
-                "status": status,
-            }))
+                "submit": submit,
+                "status": step.status,
+            })
+            .to_string();
+            Ok((payload, step.screenshot_base64))
+        }
+        BrowserAction::Scroll { direction, amount } => {
+            let step = driver.scroll(direction, *amount).await?;
+            let payload = json!({
+                "action": "scroll",
+                "direction": direction,
+                "amount": amount,
+                "status": step.status,
+            })
+            .to_string();
+            Ok((payload, step.screenshot_base64))
         }
         BrowserAction::GetText { selector } => {
-            let text = driver.get_text(selector).await?;
-            Ok(json!({
+            let raw = driver.get_text(selector.as_deref()).await?;
+            let sanitized = collapse_whitespace(&strip_invisible_unicode(&raw));
+            let source = selector.as_deref().unwrap_or("document.body");
+            let framed = wrap_untrusted_web(source, &sanitized);
+            let payload = json!({
                 "action": "get_text",
                 "selector": selector,
-                "text": text,
-            }))
+                "text": sanitized,
+                "framed": framed,
+            })
+            .to_string();
+            Ok((payload, None))
         }
     }
 }
@@ -545,16 +1513,35 @@ fn parse_and_validate_action(proposal: &ToolProposal) -> Result<BrowserAction, T
             }
             validate_url_syntax(trimmed)?;
         }
-        BrowserAction::Click { selector }
-        | BrowserAction::TypeText { selector, .. }
-        | BrowserAction::GetText { selector } => {
+        BrowserAction::Click { selector } | BrowserAction::TypeText { selector, .. } => {
             if selector.trim().is_empty() {
                 return Err(ToolError::InvalidArguments(
                     "browser action requires a non-empty 'selector'".to_string(),
                 ));
             }
         }
-        BrowserAction::Screenshot => {}
+        BrowserAction::GetText { selector } => {
+            if let Some(sel) = selector {
+                if sel.trim().is_empty() {
+                    return Err(ToolError::InvalidArguments(
+                        "get_text 'selector' must be non-empty when provided".to_string(),
+                    ));
+                }
+            }
+        }
+        BrowserAction::Scroll { direction, amount } => {
+            if !direction.eq_ignore_ascii_case("up") && !direction.eq_ignore_ascii_case("down") {
+                return Err(ToolError::InvalidArguments(format!(
+                    "scroll 'direction' must be 'up' or 'down', got '{direction}'"
+                )));
+            }
+            if *amount <= 0 || *amount > 10_000 {
+                return Err(ToolError::InvalidArguments(format!(
+                    "scroll 'amount' must be between 1 and 10000, got {amount}"
+                )));
+            }
+        }
+        BrowserAction::Snapshot | BrowserAction::Screenshot => {}
     }
 
     Ok(action)
@@ -653,7 +1640,43 @@ async fn wait_for_kill(kill_rx: &mut watch::Receiver<bool>) {
 
 #[cfg(test)]
 mod tests {
+    use nirmata_core::{
+        BotConfig, BotMetadata, BotRole, BudgetsConfig, ModelConfig, PermissionProfile,
+        PermissionsConfig, ToolsConfig,
+    };
+    use nirmata_egress::{EgressClient, SecretVault};
+    use nirmata_policy::PolicyEngine;
+    use nirmata_sandbox::{
+        CommandSpec, KillHandle, SandboxBackend, SandboxCapability, SandboxError, SandboxOutput,
+    };
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
     use super::*;
+
+    #[derive(Debug)]
+    struct DummySandbox;
+
+    #[async_trait]
+    impl SandboxBackend for DummySandbox {
+        fn name(&self) -> &'static str {
+            "dummy"
+        }
+
+        fn capability(&self) -> SandboxCapability {
+            SandboxCapability::Enforced {
+                backend: "test".to_string(),
+            }
+        }
+
+        async fn run(
+            &self,
+            _spec: &CommandSpec,
+            _kill_rx: watch::Receiver<bool>,
+        ) -> Result<SandboxOutput, SandboxError> {
+            unreachable!("not used by browser tests")
+        }
+    }
 
     #[test]
     fn validate_navigate_egress_enforces_allowlist_and_blocks_metadata_ips() {
@@ -690,6 +1713,8 @@ mod tests {
             json!({ "action": "click", "selector": "   " }),
             json!({ "action": "get_text", "selector": "" }),
             json!({ "action": "type_text", "selector": "", "text": "abc" }),
+            json!({ "action": "scroll", "direction": "sideways" }),
+            json!({ "action": "scroll", "direction": "down", "amount": 0 }),
             json!({ "action": "unknown" }),
         ] {
             let prop = ToolProposal {
@@ -704,6 +1729,42 @@ mod tests {
                 Err(ToolError::InvalidArguments(_))
             ));
         }
+
+        // Valid optional selector & defaults
+        let ok_text = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({ "action": "get_text" }),
+            is_repaired: false,
+        };
+        assert_eq!(
+            parse_and_validate_action(&ok_text).unwrap(),
+            BrowserAction::GetText { selector: None }
+        );
+
+        let ok_scroll = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({ "action": "scroll", "direction": "down" }),
+            is_repaired: false,
+        };
+        assert_eq!(
+            parse_and_validate_action(&ok_scroll).unwrap(),
+            BrowserAction::Scroll {
+                direction: "down".to_string(),
+                amount: 500,
+            }
+        );
+    }
+
+    #[test]
+    fn resolve_selector_maps_at_e_refs_and_preserves_css() {
+        assert_eq!(resolve_selector("@e1"), "[data-nirmata-ref=\"e1\"]");
+        assert_eq!(resolve_selector("@e42"), "[data-nirmata-ref=\"e42\"]");
+        assert_eq!(resolve_selector("#submit-btn"), "#submit-btn");
+        assert_eq!(resolve_selector("@notaref"), "@notaref");
     }
 
     #[tokio::test]
@@ -723,14 +1784,182 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn mock_driver_returns_valid_png_base64_and_dom_text() {
-        let driver = MockBrowserDriver::new().with_dom_text("h1", "Nirmata Docs");
-        driver.navigate("https://docs.rs").await.unwrap();
+    async fn mock_driver_actions_populate_tool_output_screenshot_and_snapshot() {
+        let driver = Arc::new(
+            MockBrowserDriver::new()
+                .with_dom_text("h1", "Nirmata Docs")
+                .with_snapshot("URL: https://docs.rs\nTitle: Docs\n@e1 [button] \"Go\""),
+        );
+        let tool = BrowserTool::new(driver.clone());
+
+        let tmp = tempfile::tempdir().unwrap();
+        let allowlist = HostAllowlist::new(&["docs.rs".to_string()]).unwrap();
+        let egress = Arc::new(EgressClient::new(allowlist, SecretVault::default()).unwrap());
+        let kill = KillHandle::new();
+
+        let cfg = BotConfig {
+            bot: BotMetadata {
+                id: "browser-bot".to_string(),
+                name: "Browser Bot".to_string(),
+                role: BotRole::Worker,
+                description: "test".to_string(),
+            },
+            model: ModelConfig {
+                provider: "ollama".to_string(),
+                endpoint: "http://127.0.0.1:11434".to_string(),
+                model: "qwen2.5:14b".to_string(),
+                windows_override: None,
+                pinned_digest: None,
+                max_context_tokens: 32_768,
+            },
+            tools: ToolsConfig {
+                enabled: vec!["browser_control".to_string()],
+            },
+            permissions: PermissionsConfig {
+                profile: PermissionProfile::PowerUser,
+                allowed_paths: vec![],
+                network_allowlist: vec!["docs.rs".to_string()],
+                allow_public_web: false,
+            },
+            budgets: BudgetsConfig::default(),
+        };
+
+        let ctx = ToolContext::new(
+            cfg,
+            tmp.path().join("bot"),
+            tmp.path().join("ws"),
+            Arc::new(PolicyEngine::new()),
+            Arc::new(DummySandbox),
+            kill.subscribe(),
+        )
+        .with_egress(egress);
+
+        let make_prop = |raw_args: Value| ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args,
+            is_repaired: false,
+        };
+
+        let nav_out = tool
+            .execute(&ctx, &make_prop(json!({ "action": "navigate", "url": "https://docs.rs" })))
+            .await
+            .unwrap();
+        assert!(nav_out
+            .screenshot_base64
+            .as_deref()
+            .is_some_and(|s| s.starts_with("iVBORw0KGgo")));
+
+        let snap_out = tool
+            .execute(&ctx, &make_prop(json!({ "action": "snapshot" })))
+            .await
+            .unwrap();
+        assert!(snap_out.output.contains("<untrusted_web_content"));
+        assert!(snap_out.output.contains("@e1 [button] \"Go\""));
+
+        let click_out = tool
+            .execute(&ctx, &make_prop(json!({ "action": "click", "selector": "@e1" })))
+            .await
+            .unwrap();
+        assert!(click_out.screenshot_base64.is_some());
+
+        let scroll_out = tool
+            .execute(
+                &ctx,
+                &make_prop(json!({ "action": "scroll", "direction": "down", "amount": 300 })),
+            )
+            .await
+            .unwrap();
+        assert!(scroll_out.screenshot_base64.is_some());
+
+        let shot_out = tool
+            .execute(&ctx, &make_prop(json!({ "action": "screenshot" })))
+            .await
+            .unwrap();
+        assert!(shot_out
+            .screenshot_base64
+            .as_deref()
+            .is_some_and(|s| s.starts_with("iVBORw0KGgo")));
+
+        assert_eq!(driver.recorded_actions().len(), 5);
+    }
+
+    #[tokio::test]
+    async fn cdp_live_browser_navigate_snapshot_click_screenshot() {
+        let Some(chrome) = find_chrome_binary() else {
+            eprintln!("skipping cdp_live_browser_navigate_snapshot_click_screenshot: no Chrome/Edge binary found");
+            return;
+        };
+        eprintln!("running live CDP test with browser: {}", chrome.display());
+
+        // Start a local loopback HTML test server.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let html = r#"<!DOCTYPE html>
+<html>
+<head><title>Nirmata CDP Test</title></head>
+<body>
+  <h1 id="status">Initial State</h1>
+  <button id="go" onclick="document.getElementById('status').textContent = 'Clicked OK';">Run Action</button>
+</body>
+</html>"#;
+
+        let server = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = [0u8; 2048];
+                let _ = stream.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    html.len(),
+                    html
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let driver = CdpBrowserDriver::auto_discover();
+        let url = format!("http://{addr}/");
+
+        let nav = driver.navigate(&url).await.unwrap();
+        assert!(
+            nav.status.contains("Nirmata CDP Test"),
+            "unexpected navigate status: {}",
+            nav.status
+        );
+        assert!(
+            nav.screenshot_base64
+                .as_deref()
+                .is_some_and(|s| s.starts_with("iVBORw0KGgo")),
+            "navigate must capture valid PNG base64"
+        );
+
+        let snap = driver.snapshot().await.unwrap();
+        assert!(
+            snap.contains("@e1") && snap.contains("Run Action"),
+            "snapshot should tag button as @e1: {snap}"
+        );
+
+        let click = driver.click("@e1").await.unwrap();
+        assert!(
+            click
+                .screenshot_base64
+                .as_deref()
+                .is_some_and(|s| s.starts_with("iVBORw0KGgo")),
+            "click must capture valid PNG base64"
+        );
+
+        let updated = driver.get_text(Some("#status")).await.unwrap();
+        assert_eq!(updated, "Clicked OK");
+
         let shot = driver.screenshot().await.unwrap();
-        // PNG magic header \x89PNG\r\n\x1a\n begins with "iVBORw0KGgo" in Base64.
         assert!(shot.starts_with("iVBORw0KGgo"));
-        assert_eq!(driver.get_text("h1").await.unwrap(), "Nirmata Docs");
-        assert_eq!(driver.current_url().as_deref(), Some("https://docs.rs"));
-        assert_eq!(driver.recorded_actions().len(), 3);
+
+        // Cleanly terminate spawned Chrome process.
+        driver.kill_session().await;
+        server.abort();
     }
 }

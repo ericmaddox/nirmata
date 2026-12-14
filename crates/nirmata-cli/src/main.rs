@@ -910,13 +910,21 @@ mod tests {
                 "file_write",
                 "file_edit",
                 "search_files",
+                "web_search",
                 "web_fetch",
+                "browser_control",
                 "tool_search",
             ]
         );
+        assert!(scout.config.permissions.allow_public_web);
         assert_eq!(
             scout.config.permissions.network_allowlist,
-            vec!["docs.rs", "crates.io", "doc.rust-lang.org"]
+            vec![
+                "docs.rs",
+                "crates.io",
+                "doc.rust-lang.org",
+                "html.duckduckgo.com",
+            ]
         );
         assert!(scout
             .skills
@@ -1066,6 +1074,7 @@ mod tests {
                 profile: PermissionProfile::WorkspaceWriter,
                 allowed_paths: vec![ws],
                 network_allowlist: Vec::new(),
+                allow_public_web: false,
             },
             budgets: BudgetsConfig::default(),
         };

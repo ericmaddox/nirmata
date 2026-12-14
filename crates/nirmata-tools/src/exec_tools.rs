@@ -241,6 +241,7 @@ impl Tool for ArgvExecTool {
             exit_code: Some(out.exit_code),
             changed_files: Vec::new(),
             risk_class: classification.risk,
+            screenshot_base64: None,
         })
     }
 }
@@ -360,6 +361,7 @@ impl Tool for ShellTool {
             exit_code: Some(out.exit_code),
             changed_files: Vec::new(),
             risk_class: RiskClass::Destructive,
+            screenshot_base64: None,
         })
     }
 }
@@ -480,6 +482,7 @@ impl Tool for PythonTool {
             exit_code: Some(out.exit_code),
             changed_files: Vec::new(),
             risk_class: RiskClass::Destructive,
+            screenshot_base64: None,
         })
     }
 }

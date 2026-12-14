@@ -293,6 +293,15 @@ pub async fn resolve_approval(
         // Approve the exact single-use token in PolicyEngine.
         state.policy_engine.approvals().approve(token_id)?;
 
+        if record
+            .approval
+            .tool_name
+            .trim()
+            .eq_ignore_ascii_case("browser_control")
+        {
+            let _ = state.ensure_bot_egress_proxy(&bot_id).await;
+        }
+
         let ctx = {
             let mut bot = bot_arc
                 .lock()
@@ -658,6 +667,11 @@ async fn process_tool_calls(
 
         let card_id = Uuid::new_v4().to_string();
         let tool_name = tc.function.name.clone();
+
+        // Lazily spin up this bot's loopback egress proxy before executing `browser_control`.
+        if tool_name.trim().eq_ignore_ascii_case("browser_control") {
+            let _ = state.ensure_bot_egress_proxy(bot_id).await;
+        }
 
         // Check kill handle, daily_action_cap, and build ToolContext.
         let (ctx, effective_enabled) = {
@@ -1309,6 +1323,7 @@ fn handle_tool_execution_result(
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class: default_risk,
+                screenshot_base64: None,
             };
             record_executed_output(
                 state,
@@ -1406,6 +1421,10 @@ fn record_executed_output(
             for line in output.output.lines() {
                 bot.workbench.terminal_lines.push(line.to_string());
             }
+        }
+
+        if let Some(ref b64) = output.screenshot_base64 {
+            bot.workbench.browser_screenshot_b64 = Some(b64.clone());
         }
 
         bot.upsert_tool_card(card.clone());
@@ -1637,6 +1656,7 @@ async fn execute_handoff_tool_proposal(
         exit_code: None,
         changed_files: res.changed_paths,
         risk_class: RiskClass::ReadOnly,
+        screenshot_base64: None,
     }))
 }
 

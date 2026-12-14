@@ -14,6 +14,8 @@ const AVAILABLE_TOOLS = [
   "search_files",
   "argv_exec",
   "web_fetch",
+  "web_search",
+  "browser_control",
   "handoff",
   "tool_search",
   "shell",
@@ -45,9 +47,13 @@ export function CreateAgentDrawer({
     "search_files",
   ]);
   const [networkHosts, setNetworkHosts] = useState("");
+  const [allowPublicWeb, setAllowPublicWeb] = useState(false);
   const [soulMarkdown, setSoulMarkdown] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const isLead = role === "lead";
+  const effectiveAllowPublicWeb = !isLead && allowPublicWeb;
 
   const toggleTool = (tool: string) => {
     setEnabledTools((prev) =>
@@ -76,6 +82,7 @@ export function CreateAgentDrawer({
       profile,
       tools_enabled: enabledTools,
       network_allowlist: parsedHosts,
+      allow_public_web: effectiveAllowPublicWeb,
       soul_markdown: soulMarkdown,
     };
 
@@ -182,7 +189,13 @@ export function CreateAgentDrawer({
               name="role"
               className="drawer-select mono"
               value={role}
-              onChange={(e) => setRole(e.target.value as BotRole)}
+              onChange={(e) => {
+                const nextRole = e.target.value as BotRole;
+                setRole(nextRole);
+                if (nextRole === "lead") {
+                  setAllowPublicWeb(false);
+                }
+              }}
               disabled={submitting}
             >
               <option value="worker">worker</option>
@@ -296,6 +309,26 @@ export function CreateAgentDrawer({
           />
           <span className="drawer-field-helper">
             Named hosts only — wildcards like * are rejected
+          </span>
+        </label>
+
+        <label
+          className={`drawer-checkbox-row ${
+            effectiveAllowPublicWeb ? "drawer-checkbox-checked" : ""
+          } ${isLead ? "drawer-checkbox-disabled" : ""}`}
+          htmlFor="create-bot-public-web"
+        >
+          <input
+            id="create-bot-public-web"
+            name="allow_public_web"
+            type="checkbox"
+            checked={effectiveAllowPublicWeb}
+            onChange={(e) => setAllowPublicWeb(e.target.checked)}
+            disabled={submitting || isLead}
+          />
+          <span className="drawer-checkbox-text">
+            Allow public web access (anti-SSRF private/loopback IP blocking stays
+            enforced)
           </span>
         </label>
 

@@ -427,6 +427,7 @@ impl Tool for ComputerControlTool {
             exit_code: None,
             changed_files: Vec::new(),
             risk_class: RiskClass::Destructive,
+            screenshot_base64: None,
         })
     }
 }

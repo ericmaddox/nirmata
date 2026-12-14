@@ -143,6 +143,7 @@ impl Tool for FileReadTool {
             exit_code: None,
             changed_files: Vec::new(),
             risk_class: RiskClass::ReadOnly,
+            screenshot_base64: None,
         })
     }
 }
@@ -254,6 +255,7 @@ impl Tool for FileWriteTool {
                 sha256,
             }],
             risk_class: RiskClass::Write,
+            screenshot_base64: None,
         })
     }
 }
@@ -368,6 +370,7 @@ impl Tool for FileEditTool {
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class: RiskClass::Write,
+                screenshot_base64: None,
             });
         }
 
@@ -380,6 +383,7 @@ impl Tool for FileEditTool {
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class: RiskClass::Write,
+                screenshot_base64: None,
             });
         }
 
@@ -403,6 +407,7 @@ impl Tool for FileEditTool {
                 sha256,
             }],
             risk_class: RiskClass::Write,
+            screenshot_base64: None,
         })
     }
 }
@@ -547,6 +552,7 @@ impl Tool for SearchFilesTool {
             exit_code: None,
             changed_files: Vec::new(),
             risk_class: RiskClass::ReadOnly,
+            screenshot_base64: None,
         })
     }
 }

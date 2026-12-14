@@ -1145,14 +1145,22 @@ async fn resolve_and_validate_addrs(
     }
 
     for addr in &addrs {
-        if !allowlist.is_resolved_ip_allowed(addr.ip(), Some(port)) {
+        if !allowlist.is_resolved_ip_allowed_for_host(host, addr.ip(), Some(port)) {
+            let reason = if allowlist.allows_public_web() {
+                format!(
+                    "resolved IP '{}' is a blocked private, loopback, link-local, or reserved address",
+                    addr.ip()
+                )
+            } else {
+                format!(
+                    "resolved IP '{}' is a blocked link-local or cloud-metadata address",
+                    addr.ip()
+                )
+            };
             return Err(EgressError::HostDenied {
                 host: host.to_string(),
                 port: Some(port),
-                reason: format!(
-                    "resolved IP '{}' is a blocked link-local or cloud-metadata address",
-                    addr.ip()
-                ),
+                reason,
             });
         }
     }
