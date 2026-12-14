@@ -44,6 +44,11 @@ pub fn repair_tool_call_json(raw: &str) -> Result<(Value, bool), ModelError> {
         }
     }
 
+    candidate = escape_control_chars_in_strings(&candidate);
+    if let Ok(val) = serde_json::from_str::<Value>(&candidate) {
+        return Ok((val, true));
+    }
+
     candidate = repair_single_quotes(&candidate);
     if let Ok(val) = serde_json::from_str::<Value>(&candidate) {
         return Ok((val, true));
@@ -342,6 +347,46 @@ fn close_unclosed_delimiters(input: &str) -> Option<String> {
     Some(out)
 }
 
+/// Escapes unescaped literal newline (`\n`), carriage return (`\r`), and tab (`\t`) characters
+/// occurring inside double-quoted JSON string literals (common in local-model `file_write`
+/// tool calls), leaving structural whitespace outside strings untouched.
+fn escape_control_chars_in_strings(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 16);
+    let mut in_string = false;
+    let mut escaped = false;
+
+    for ch in input.chars() {
+        if in_string {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+            } else {
+                match ch {
+                    '\\' => {
+                        out.push(ch);
+                        escaped = true;
+                    }
+                    '"' => {
+                        out.push(ch);
+                        in_string = false;
+                    }
+                    '\n' => out.push_str("\\n"),
+                    '\r' => out.push_str("\\r"),
+                    '\t' => out.push_str("\\t"),
+                    other => out.push(other),
+                }
+            }
+        } else {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+        }
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -468,5 +513,18 @@ mod tests {
 
         // Plain prose without a tool call returns None.
         assert!(extract_content_tool_call("The README summarizes Nirmata.", &registered).is_none());
+    }
+
+    #[test]
+    fn repairs_unescaped_literal_newlines_inside_json_string_values() {
+        let registered = vec!["file_write".to_string()];
+        let raw = "```json\n{\n  \"name\": \"file_write\",\n  \"arguments\": {\n    \"path\": \"src/lib.rs\",\n    \"content\": \"pub fn a() {}\n\npub fn b() {}\"\n  }\n}\n```";
+        let (val, repaired) = repair_tool_call_json(raw).expect("should repair raw newlines");
+        assert!(repaired);
+        assert_eq!(val["name"], "file_write");
+        assert_eq!(val["arguments"]["content"], "pub fn a() {}\n\npub fn b() {}");
+
+        let tc = extract_content_tool_call(raw, &registered).expect("should extract file_write");
+        assert_eq!(tc.function.name, "file_write");
     }
 }
