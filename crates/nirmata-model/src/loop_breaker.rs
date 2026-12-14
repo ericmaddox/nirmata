@@ -1,9 +1,12 @@
 //! Loop-breaker guardrail implementing the "Attack the premise" operating pattern
 //! and enforcing step/refill/failure run budgets.
 
+use std::collections::{BTreeMap, HashSet};
+
 use nirmata_core::bot::{
     BudgetsConfig, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_REFILLS, DEFAULT_MAX_STEPS_PER_RUN,
 };
+use serde_json::Value;
 
 /// Default consecutive identical failures required to trigger an "Attack the premise" check.
 pub const DEFAULT_PREMISE_CHECK_THRESHOLD: u32 = 2;
@@ -15,6 +18,15 @@ pub struct FailureSignature {
     pub tool_name: String,
     /// Deterministic normalized fingerprint of the error message.
     pub error_fingerprint: String,
+}
+
+/// Normalized signature identifying a successful tool call with canonicalized arguments.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct SuccessCallSignature {
+    /// Lowercased tool name that succeeded.
+    pub tool_name: String,
+    /// Canonical JSON representation of the arguments (sorted object keys).
+    pub args_fingerprint: String,
 }
 
 /// Control decision emitted by [`LoopBreaker`] after recording a step, refill, or tool failure.
@@ -56,6 +68,49 @@ pub enum LoopAction {
         /// Configured maximum consecutive failures.
         max_consecutive_failures: u32,
     },
+    /// Model proposed an identical tool call (same tool + canonical arguments) that already
+    /// succeeded earlier in this turn sequence. First repeat nudges the model to conclude
+    /// without issuing another approval prompt.
+    RepeatSuccessNudge {
+        /// Tool name being repeated.
+        tool_name: String,
+        /// Number of repeated proposals observed in this turn sequence.
+        repeat_count: u32,
+        /// Nudge text returned to the model telling it to conclude.
+        prompt_injection: String,
+    },
+    /// Model ignored the repeat-success nudge and proposed the identical successful tool call
+    /// again; hard-stop the turn cleanly to prevent approval fatigue and infinite loops.
+    HaltRepeatedSuccess {
+        /// Tool name being repeated.
+        tool_name: String,
+        /// Number of repeated proposals observed in this turn sequence.
+        repeat_count: u32,
+    },
+}
+
+/// Produces a deterministic canonical JSON string for tool arguments (recursively sorting
+/// object keys) so semantically identical JSON objects produce the same fingerprint.
+#[must_use]
+pub fn canonical_args_fingerprint(value: &Value) -> String {
+    fn canonicalize(v: &Value) -> Value {
+        match v {
+            Value::Object(map) => {
+                let sorted: BTreeMap<String, Value> = map
+                    .iter()
+                    .map(|(k, val)| (k.clone(), canonicalize(val)))
+                    .collect();
+                let mut out = serde_json::Map::new();
+                for (k, val) in sorted {
+                    out.insert(k, val);
+                }
+                Value::Object(out)
+            }
+            Value::Array(items) => Value::Array(items.iter().map(canonicalize).collect()),
+            other => other.clone(),
+        }
+    }
+    serde_json::to_string(&canonicalize(value)).unwrap_or_default()
 }
 
 /// Normalizes an error string into a stable fingerprint for duplicate-failure detection.
@@ -83,6 +138,8 @@ pub struct LoopBreaker {
     last_failure: Option<FailureSignature>,
     identical_failure_streak: u32,
     premise_checks_triggered: u32,
+    completed_success_calls: HashSet<SuccessCallSignature>,
+    repeated_success_count: u32,
 }
 
 impl Default for LoopBreaker {
@@ -106,6 +163,8 @@ impl LoopBreaker {
             last_failure: None,
             identical_failure_streak: 0,
             premise_checks_triggered: 0,
+            completed_success_calls: HashSet::new(),
+            repeated_success_count: 0,
         }
     }
 
@@ -123,6 +182,8 @@ impl LoopBreaker {
             last_failure: None,
             identical_failure_streak: 0,
             premise_checks_triggered: 0,
+            completed_success_calls: HashSet::new(),
+            repeated_success_count: 0,
         }
     }
 
@@ -162,6 +223,48 @@ impl LoopBreaker {
         self.consecutive_failures = 0;
         self.last_failure = None;
         self.identical_failure_streak = 0;
+    }
+
+    /// Records a successful tool call with its canonicalized arguments so identical repeats
+    /// within the same turn sequence can be intercepted before policy/approval prompts.
+    pub fn record_successful_call(&mut self, tool_name: &str, args: &Value) {
+        self.record_success();
+        let sig = SuccessCallSignature {
+            tool_name: tool_name.trim().to_ascii_lowercase(),
+            args_fingerprint: canonical_args_fingerprint(args),
+        };
+        self.completed_success_calls.insert(sig);
+    }
+
+    /// Checks whether a proposed `(tool_name, args)` call already succeeded earlier in this
+    /// turn sequence. Returns [`LoopAction::Continue`] for new calls,
+    /// [`LoopAction::RepeatSuccessNudge`] on the first identical repeat, and
+    /// [`LoopAction::HaltRepeatedSuccess`] if the model keeps repeating after the nudge.
+    pub fn check_repeated_success(&mut self, tool_name: &str, args: &Value) -> LoopAction {
+        let sig = SuccessCallSignature {
+            tool_name: tool_name.trim().to_ascii_lowercase(),
+            args_fingerprint: canonical_args_fingerprint(args),
+        };
+        if !self.completed_success_calls.contains(&sig) {
+            return LoopAction::Continue;
+        }
+        self.repeated_success_count = self.repeated_success_count.saturating_add(1);
+        if self.repeated_success_count == 1 {
+            LoopAction::RepeatSuccessNudge {
+                tool_name: tool_name.to_string(),
+                repeat_count: self.repeated_success_count,
+                prompt_injection: format!(
+                    "ALREADY COMPLETED: Tool '{tool_name}' with identical arguments already \
+                     succeeded earlier in this turn. Do NOT call it again; respond directly \
+                     to the user in plain text summarizing what was done."
+                ),
+            }
+        } else {
+            LoopAction::HaltRepeatedSuccess {
+                tool_name: tool_name.to_string(),
+                repeat_count: self.repeated_success_count,
+            }
+        }
     }
 
     /// Records a tool failure and returns the appropriate [`LoopAction`].
@@ -327,6 +430,48 @@ mod tests {
             LoopAction::HaltMaxRefills {
                 refills_used: 2,
                 max_refills: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn repeated_successful_call_nudges_once_then_halts_and_normalizes_json_key_order() {
+        let mut lb = LoopBreaker::new(10, 2);
+        let args_a = serde_json::json!({"path": "a.txt", "content": "hello"});
+        let args_b = serde_json::json!({"content": "hello", "path": "a.txt"});
+        let args_diff = serde_json::json!({"path": "a.txt", "content": "updated"});
+
+        // Before recording success -> Continue
+        assert_eq!(lb.check_repeated_success("file_write", &args_a), LoopAction::Continue);
+
+        lb.record_successful_call("file_write", &args_a);
+
+        // Different arguments -> Continue
+        assert_eq!(
+            lb.check_repeated_success("file_write", &args_diff),
+            LoopAction::Continue
+        );
+
+        // Identical call (different key order) #1 -> RepeatSuccessNudge
+        match lb.check_repeated_success("file_write", &args_b) {
+            LoopAction::RepeatSuccessNudge {
+                tool_name,
+                repeat_count,
+                prompt_injection,
+            } => {
+                assert_eq!(tool_name, "file_write");
+                assert_eq!(repeat_count, 1);
+                assert!(prompt_injection.contains("ALREADY COMPLETED"));
+            }
+            other => panic!("expected RepeatSuccessNudge, got {other:?}"),
+        }
+
+        // Identical call #2 -> HaltRepeatedSuccess
+        assert_eq!(
+            lb.check_repeated_success("file_write", &args_a),
+            LoopAction::HaltRepeatedSuccess {
+                tool_name: "file_write".to_string(),
+                repeat_count: 2,
             }
         );
     }

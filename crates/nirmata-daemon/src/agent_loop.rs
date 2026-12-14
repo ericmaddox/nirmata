@@ -1094,6 +1094,91 @@ async fn process_tool_calls(
             card: running_card,
         });
 
+        // 2a. Loop-breaker guard for repeated identical successful tool calls in the same turn
+        // sequence: intercept BEFORE policy/approval prompts to prevent approval fatigue.
+        let repeat_action = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.loop_breaker
+                .check_repeated_success(&tool_name, &parsed_args)
+        };
+        match repeat_action {
+            LoopAction::RepeatSuccessNudge {
+                prompt_injection, ..
+            } => {
+                let skipped_card = ToolCard {
+                    id: card_id.clone(),
+                    tool_name: tool_name.clone(),
+                    args: parsed_args.clone(),
+                    status: "completed".to_string(),
+                    output: Some(prompt_injection.clone()),
+                    exit_code: None,
+                    changed_files: Vec::new(),
+                    risk_class,
+                };
+                let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &prompt_injection);
+                {
+                    let mut bot = bot_arc
+                        .lock()
+                        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                    bot.upsert_tool_card(skipped_card.clone());
+                    bot.messages.push(tool_msg.clone());
+                    bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &[]);
+                }
+                state.emit(DaemonEvent::ToolCardUpdated {
+                    bot_id: bot_id.to_string(),
+                    card: skipped_card,
+                });
+                continue;
+            }
+            LoopAction::HaltRepeatedSuccess {
+                tool_name: repeated_tool,
+                repeat_count,
+            } => {
+                let summary = format!(
+                    "Completed: '{repeated_tool}' with identical arguments already succeeded earlier in this turn (stopped repeated call #{repeat_count})."
+                );
+                let halted_card = ToolCard {
+                    id: card_id.clone(),
+                    tool_name: tool_name.clone(),
+                    args: parsed_args.clone(),
+                    status: "completed".to_string(),
+                    output: Some(summary.clone()),
+                    exit_code: None,
+                    changed_files: Vec::new(),
+                    risk_class,
+                };
+                let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &summary);
+                let assistant_msg = ChatMessage::assistant(&summary);
+                let steps = {
+                    let mut bot = bot_arc
+                        .lock()
+                        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                    bot.upsert_tool_card(halted_card.clone());
+                    bot.messages.push(tool_msg);
+                    bot.messages.push(assistant_msg);
+                    bot.status = BotStatus::Idle;
+                    bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &[]);
+                    bot.loop_breaker.steps_taken()
+                };
+                state.emit(DaemonEvent::ToolCardUpdated {
+                    bot_id: bot_id.to_string(),
+                    card: halted_card,
+                });
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: BotStatus::Idle,
+                });
+                return Ok(Some(TurnResult::Completed {
+                    reply: summary,
+                    steps,
+                    changed_files: collected_changed_files.clone(),
+                }));
+            }
+            _ => {}
+        }
+
         // 2b. Overnight guardrail: ANY Destructive or External action immediately pauses
         // the bot (BotStatus::Paused), logs OvernightPaused, and records a PendingApproval
         // without executing the tool.
@@ -1729,9 +1814,10 @@ fn record_executed_output(
         bot.messages.push(tool_msg.clone());
         bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &[]);
 
-        // 4. LoopBreaker: reset on success; on failure #2 emit PremiseCheckTriggered.
+        // 4. LoopBreaker: record successful call signature (prevents identical repeats in same turn);
+        // on failure #2 emit PremiseCheckTriggered.
         if output.success {
-            bot.loop_breaker.record_success();
+            bot.loop_breaker.record_successful_call(tool_name, args);
         } else {
             match bot.loop_breaker.record_failure(tool_name, &output.output) {
                 LoopAction::AttackPremise {

@@ -3403,3 +3403,124 @@ async fn denied_write_creates_zero_snapshots_and_approved_write_creates_one() {
 
     server_handle.abort();
 }
+
+/// Verifies that when a model repeats an identical successful tool call with identical arguments
+/// in the same turn sequence, the loop-breaker intercepts it BEFORE policy/approval prompts:
+/// first repeat nudges the model to conclude, and a second repeat hard-stops cleanly with
+/// 0 redundant approval prompts and only 1 workspace snapshot.
+#[tokio::test]
+async fn repeated_identical_successful_write_is_nudged_and_halted_without_redundant_approval() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("seed.txt"), "seed\n").unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "repeat-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_write"],
+        &[],
+    );
+
+    // Repaired JSON forces initial approval; after approval succeeds, the mock model
+    // stubbornly repeats the exact same file_write twice (ignoring the first nudge).
+    // Both repeats must be intercepted without issuing another WaitingApproval.
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-1",
+            "file_write",
+            r#"{"path":"probe.txt","content":"hello-probe",}"#,
+        ),
+        ScriptedResponse::tool_call(
+            "tc-2",
+            "file_write",
+            r#"{"content":"hello-probe","path":"probe.txt",}"#,
+        ),
+        ScriptedResponse::tool_call(
+            "tc-3",
+            "file_write",
+            r#"{"path":"probe.txt","content":"hello-probe",}"#,
+        ),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Initial call pauses once for human approval.
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/repeat-bot/chat"))
+        .json(&json!({ "message": "Write probe.txt" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token = match turn1 {
+        TurnResult::WaitingApproval { token_id, .. } => token_id,
+        other => panic!("expected initial WaitingApproval, got {other:?}"),
+    };
+
+    // 2. Approving executes file_write once, nudges repeat #1, and hard-stops repeat #2
+    //    -> completes cleanly with ZERO redundant approval prompts.
+    let after_approve: TurnResult = http
+        .post(format!("{base}/api/approvals/{token}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    match after_approve {
+        TurnResult::Completed { reply, .. } => {
+            assert!(
+                reply.contains("already succeeded earlier in this turn"),
+                "expected repeat-success halt summary, got: {reply}"
+            );
+        }
+        other => panic!(
+            "expected TurnResult::Completed (no redundant approval prompt), got {other:?}"
+        ),
+    }
+
+    assert_eq!(
+        fs::read_to_string(ws.join("probe.txt")).unwrap(),
+        "hello-probe"
+    );
+
+    // Exactly 1 snapshot was created (for the single actual execution).
+    let snaps: ListSnapshotsResponse = http
+        .get(format!("{base}/api/bots/repeat-bot/snapshots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(snaps.snapshots.len(), 1, "expected exactly 1 snapshot");
+
+    // No pending approvals left dangling.
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/repeat-bot/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(session.pending_approvals.is_empty());
+
+    server_handle.abort();
+}
