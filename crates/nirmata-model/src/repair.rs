@@ -100,32 +100,63 @@ pub fn extract_content_tool_call(
 ) -> Option<crate::types::ToolCall> {
     let (val, _) = repair_tool_call_json(content).ok()?;
     let obj = val.as_object()?;
-    let name = obj.get("name")?.as_str()?.trim();
-    if validate_tool_exists(name, registered_tools).is_err() {
-        return None;
+
+    if let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim) {
+        if validate_tool_exists(name, registered_tools).is_err() {
+            return None;
+        }
+
+        let args_val = match obj.get("arguments") {
+            Some(Value::Object(map)) => Value::Object(map.clone()),
+            Some(Value::String(raw_args)) => {
+                let (parsed, _) = repair_tool_call_json(raw_args).ok()?;
+                if !parsed.is_object() {
+                    return None;
+                }
+                parsed
+            }
+            _ => return None,
+        };
+
+        let serialized_args = serde_json::to_string(&args_val).ok()?;
+        return Some(crate::types::ToolCall {
+            id: format!("{CONTENT_REPAIRED_CALL_PREFIX}{name}"),
+            call_type: "function".to_string(),
+            function: crate::types::FunctionCall {
+                name: name.to_string(),
+                arguments: serialized_args,
+            },
+        });
     }
 
-    let args_val = match obj.get("arguments") {
-        Some(Value::Object(map)) => Value::Object(map.clone()),
-        Some(Value::String(raw_args)) => {
-            let (parsed, _) = repair_tool_call_json(raw_args).ok()?;
-            if !parsed.is_object() {
-                return None;
-            }
-            parsed
+    // Bare handoff recovery: local Lead models sometimes emit the handoff arguments object
+    // directly (`{"to_bot": "...", "assignment": "...", ...}`) without the outer
+    // `{"name": "handoff", "arguments": ...}` wrapper. Recover ONLY when `handoff` is
+    // registered and both `to_bot` and `assignment` are non-empty strings, always flagging
+    // `CONTENT_REPAIRED_CALL_PREFIX` so `is_repaired = true` and approval binding stays intact.
+    if validate_tool_exists("handoff", registered_tools).is_ok() {
+        let to_bot_ok = obj
+            .get("to_bot")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        let assignment_ok = obj
+            .get("assignment")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty());
+        if to_bot_ok && assignment_ok {
+            let serialized_args = serde_json::to_string(&val).ok()?;
+            return Some(crate::types::ToolCall {
+                id: format!("{CONTENT_REPAIRED_CALL_PREFIX}handoff"),
+                call_type: "function".to_string(),
+                function: crate::types::FunctionCall {
+                    name: "handoff".to_string(),
+                    arguments: serialized_args,
+                },
+            });
         }
-        _ => return None,
-    };
+    }
 
-    let serialized_args = serde_json::to_string(&args_val).ok()?;
-    Some(crate::types::ToolCall {
-        id: format!("{CONTENT_REPAIRED_CALL_PREFIX}{name}"),
-        call_type: "function".to_string(),
-        function: crate::types::FunctionCall {
-            name: name.to_string(),
-            arguments: serialized_args,
-        },
-    })
+    None
 }
 
 /// Strips a markdown fenced code block (e.g. ```` ```json ... ``` ````), including any
@@ -526,5 +557,29 @@ mod tests {
 
         let tc = extract_content_tool_call(raw, &registered).expect("should extract file_write");
         assert_eq!(tc.function.name, "file_write");
+    }
+
+    #[test]
+    fn recovers_bare_handoff_arguments_object_only_when_handoff_is_registered() {
+        let lead_tools = vec!["file_read".to_string(), "handoff".to_string()];
+        let worker_tools = vec!["file_read".to_string(), "file_write".to_string()];
+
+        let bare_fenced = "```json\n{\n  \"to_bot\": \"forge\",\n  \"assignment\": \"Inspect README.md\",\n  \"allowed_paths\": [\"workspace\"],\n  \"tool_scope\": [\"file_read\"]\n}\n```";
+
+        // Lead bot with `handoff` registered recovers it with CONTENT_REPAIRED_CALL_PREFIX (is_repaired=true).
+        let tc = extract_content_tool_call(bare_fenced, &lead_tools)
+            .expect("should recover bare handoff object for lead bot");
+        assert!(tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+        assert_eq!(tc.function.name, "handoff");
+        let parsed: Value = serde_json::from_str(&tc.function.arguments).unwrap();
+        assert_eq!(parsed["to_bot"], "forge");
+        assert_eq!(parsed["assignment"], "Inspect README.md");
+
+        // Worker bot without `handoff` registered must NOT recover it (fail-closed).
+        assert!(extract_content_tool_call(bare_fenced, &worker_tools).is_none());
+
+        // Missing or empty required fields must NOT recover.
+        let missing_assignment = r#"{"to_bot": "forge", "assignment": "   "}"#;
+        assert!(extract_content_tool_call(missing_assignment, &lead_tools).is_none());
     }
 }
