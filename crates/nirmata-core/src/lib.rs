@@ -14,7 +14,10 @@ pub use bot::{
 };
 pub use error::CoreError;
 pub use handoff::{ChangedFile, HandoffRequest, HandoffResult, HandoffStatus};
-pub use memory::{MemoryEntry, MemoryProvenance, PrivateMemoryStore, TrustLevel};
+pub use memory::{
+    cosine_similarity, sanitize_fts5_query, MemoryEntry, MemoryKind, MemoryProvenance,
+    MemorySearchHit, MemoryTrust, PrivateMemoryStore, SqliteMemoryStore, TrustLevel,
+};
 pub use risk::{PermissionProfile, PolicyDecision, RiskClass, TaintSource, TaintState};
 pub use tape::{
     compute_event_hash, redact_secrets, NewTapeEvent, TapeEvent, TapeEventType, TapeLog,

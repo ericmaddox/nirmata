@@ -258,7 +258,7 @@ pub struct BotRuntime {
     pub folder: BotFolder,
     /// Current lifecycle status.
     pub status: BotStatus,
-    /// Per-bot private JSONL memory store with fail-closed provenance/trust levels.
+    /// Per-bot private SQLite FTS5 memory store with fail-closed provenance/trust levels.
     pub memory: PrivateMemoryStore,
     /// Per-bot tamper-evident hash-chained JSONL audit tape.
     pub tape: TapeLog,
@@ -298,11 +298,11 @@ pub struct BotRuntime {
 impl BotRuntime {
     /// Initializes a [`BotRuntime`] from a validated [`BotFolder`] and `workspace_root`.
     ///
-    /// Opens or creates the bot's private `memory/memory.jsonl` and `memory/tape.jsonl`,
-    /// verifies any existing tape hash chain (fail-closed), and logs `SessionStarted`
-    /// when starting a fresh tape.
+    /// Opens or creates the bot's private `memory/memory.db` (auto-migrating any legacy
+    /// `memory/memory.jsonl`) and `memory/tape.jsonl`, verifies any existing tape hash
+    /// chain (fail-closed), and logs `SessionStarted` when starting a fresh tape.
     pub fn from_folder(folder: BotFolder, workspace_root: PathBuf) -> Result<Self, DaemonError> {
-        let memory_path = folder.memory_dir.join("memory.jsonl");
+        let memory_path = folder.memory_dir.join("memory.db");
         let tape_path = folder.memory_dir.join("tape.jsonl");
 
         let memory = PrivateMemoryStore::open(&memory_path)?;

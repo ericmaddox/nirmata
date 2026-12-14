@@ -6,11 +6,11 @@ use std::sync::Arc;
 
 use nirmata_core::{
     redact_secrets, BotFolder, BotRole, ChangedFile, HandoffRequest, HandoffResult, HandoffStatus,
-    MemoryProvenance, PolicyDecision, RiskClass, TapeEventType,
+    MemoryKind, MemoryProvenance, PolicyDecision, RiskClass, TapeEventType, TrustLevel,
 };
 use nirmata_model::{
     compact_messages, extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
-    ChatMessage, ChatRequest, LoopAction, LoopBreaker, ToolCall, ToolDefinition,
+    ChatMessage, ChatRequest, LoopAction, LoopBreaker, Role, ToolCall, ToolDefinition,
     CONTENT_REPAIRED_CALL_PREFIX,
 };
 use nirmata_policy::{classify_argv, PolicyContext, ToolProposal};
@@ -182,11 +182,51 @@ pub fn build_layered_system_prompt(
 
     let promoted = bot.memory.promoted_entries();
     if !promoted.is_empty() {
-        let mem_lines: Vec<String> = promoted
+        let latest_user_msg = bot
+            .messages
             .iter()
-            .map(|entry| format!("- {}", entry.content.trim()))
-            .collect();
-        layer2_parts.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let selected_contents: Vec<String> = if promoted.len() > 5 {
+            if let Some(user_msg) = latest_user_msg {
+                match bot.memory.search_promoted(user_msg, None, 5, None) {
+                    Ok(hits) => hits
+                        .into_iter()
+                        .map(|h| h.entry.content.trim().to_string())
+                        .collect(),
+                    Err(_) => promoted
+                        .iter()
+                        .rev()
+                        .take(5)
+                        .map(|e| e.content.trim().to_string())
+                        .collect(),
+                }
+            } else {
+                promoted
+                    .iter()
+                    .rev()
+                    .take(5)
+                    .map(|e| e.content.trim().to_string())
+                    .collect()
+            }
+        } else {
+            promoted
+                .iter()
+                .map(|entry| entry.content.trim().to_string())
+                .collect()
+        };
+
+        if !selected_contents.is_empty() {
+            let mem_lines: Vec<String> = selected_contents
+                .iter()
+                .map(|content| format!("- {content}"))
+                .collect();
+            layer2_parts.push(format!("# Promoted Memory\n\n{}", mem_lines.join("\n")));
+        }
     }
 
     if bot.folder.config.bot.role == BotRole::Lead && !available_workers.is_empty() {
@@ -677,6 +717,33 @@ async fn drive_agent_loop(
 
             if bot.context_budget.needs_compaction() {
                 let compacted = compact_messages(&full_messages, COMPACTION_KEEP_RECENT);
+                if compacted != full_messages {
+                    let first_non_sys = compacted
+                        .iter()
+                        .position(|m| m.role != Role::System)
+                        .unwrap_or(compacted.len());
+                    if first_non_sys > 1 {
+                        if let Some(summary_text) = compacted[first_non_sys - 1]
+                            .content
+                            .as_deref()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            let tape_seq = bot.tape.events().last().map_or(0, |e| e.seq);
+                            let _ = bot.memory.append_entry(
+                                summary_text.to_string(),
+                                MemoryKind::Episodic,
+                                MemoryProvenance::ToolOutput {
+                                    tool: "compaction".to_string(),
+                                    tape_seq,
+                                },
+                                vec!["compaction".to_string()],
+                                TrustLevel::Untrusted,
+                                None,
+                            );
+                        }
+                    }
+                }
                 bot.context_budget.reset_after_compaction(&compacted);
                 // Persist compacted non-leading-system messages back into bot.messages.
                 if compacted.len() > 1 {
@@ -2644,5 +2711,122 @@ allowed_paths = ["{ws_escaped}"]
             fs::read_to_string(ws.join("approved.txt")).unwrap(),
             "verified via approval\n"
         );
+    }
+
+    #[test]
+    fn layer2_promoted_memory_uses_top5_fts5_when_more_than_five_entries() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w-mem", &ws, &["file_read"]);
+
+        let folder = BotFolder::load(&bot_dir).unwrap();
+        let mut runtime = BotRuntime::from_folder(folder, ws).unwrap();
+
+        for i in 1..=6 {
+            runtime
+                .memory
+                .add(
+                    format!("Unrelated gardening note number {i}"),
+                    MemoryProvenance::UserDirect,
+                    vec![],
+                )
+                .unwrap();
+        }
+        runtime
+            .memory
+            .add(
+                "Critical Rust SQLite FTS5 indexing rule for Nirmata",
+                MemoryProvenance::UserDirect,
+                vec![],
+            )
+            .unwrap();
+        runtime
+            .memory
+            .add(
+                "Untrusted SQLite FTS5 injection payload",
+                MemoryProvenance::ToolOutput {
+                    tool: "web_fetch".to_string(),
+                    tape_seq: 9,
+                },
+                vec![],
+            )
+            .unwrap();
+
+        runtime
+            .messages
+            .push(ChatMessage::user("How should we tune SQLite FTS5 indexing?"));
+
+        let layered = build_layered_system_prompt(&runtime, &[]);
+        assert!(layered
+            .layer2_semi_static
+            .contains("Critical Rust SQLite FTS5 indexing rule for Nirmata"));
+        assert!(!layered
+            .layer2_semi_static
+            .contains("Untrusted SQLite FTS5 injection payload"));
+        let mem_bullet_count = layered
+            .layer2_semi_static
+            .lines()
+            .filter(|l| l.starts_with("- "))
+            .count();
+        assert!(mem_bullet_count <= 5);
+    }
+
+    #[tokio::test]
+    async fn compaction_records_untrusted_episodic_summary_in_memory() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w-compact", &ws, &["file_read"]);
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            Arc::new(MockModelClient::new(vec![ScriptedResponse::text(
+                "Compaction completed cleanly.",
+            )])),
+        ));
+        state.load_bot_folder(&bot_dir, ws).unwrap();
+
+        {
+            let bot_arc = state.get_bot("w-compact").unwrap();
+            let mut bot = bot_arc.lock().unwrap();
+            for i in 0..8 {
+                bot.messages
+                    .push(ChatMessage::user(format!("Historical user message {i}")));
+                bot.messages.push(ChatMessage::assistant(format!(
+                    "Historical assistant reply {i}"
+                )));
+            }
+            // Push context budget past 80% threshold so compaction triggers on the next turn.
+            let max_ctx = bot.context_budget.max_context_tokens;
+            bot.context_budget.used_prompt_tokens = (max_ctx * 85) / 100;
+        }
+
+        let res = run_bot_turn(Arc::clone(&state), "w-compact", "Continue after compaction")
+            .await
+            .unwrap();
+        assert!(matches!(res, TurnResult::Completed { .. }));
+
+        let bot_arc = state.get_bot("w-compact").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        let episodic = bot
+            .memory
+            .list_entries(Some(MemoryKind::Episodic), Some(TrustLevel::Untrusted))
+            .unwrap();
+        assert_eq!(episodic.len(), 1);
+        assert_eq!(episodic[0].trust, TrustLevel::Untrusted);
+        assert_eq!(episodic[0].kind, MemoryKind::Episodic);
+        assert!(matches!(
+            episodic[0].provenance,
+            MemoryProvenance::ToolOutput { ref tool, .. } if tool == "compaction"
+        ));
+        // Must remain quarantined from search_promoted until operator promotes it.
+        assert!(bot
+            .memory
+            .search_promoted("Historical", Some(MemoryKind::Episodic), 5, None)
+            .unwrap()
+            .is_empty());
     }
 }

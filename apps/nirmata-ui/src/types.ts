@@ -236,6 +236,8 @@ export type TapeEventType =
   | "kill_switch_triggered"
   | "overnight_paused"
   | "premise_check_triggered"
+  | "memory_promoted"
+  | "memory_deleted"
   | string;
 
 export interface TapeEvent {
@@ -379,3 +381,48 @@ export type DaemonEvent =
     };
 
 export type ConnectionState = "connected" | "connecting" | "disconnected";
+
+export type MemoryKind = "semantic" | "episodic";
+
+export type MemoryTrust = "untrusted" | "promoted";
+
+export interface MemoryProvenance {
+  kind: string;
+  tool?: string;
+  tape_seq?: number;
+  handoff_id?: string;
+}
+
+export interface MemoryEntry {
+  id: string;
+  created_at: string;
+  promoted_at?: string | null;
+  content: string;
+  kind: MemoryKind;
+  trust: MemoryTrust;
+  provenance: MemoryProvenance;
+  tags: string[];
+}
+
+export interface BotMemoryResponse {
+  entries: MemoryEntry[];
+  promoted_count: number;
+  untrusted_count: number;
+}
+
+export interface MemorySearchHit {
+  entry: MemoryEntry;
+  score: number;
+}
+
+export interface MemorySearchResponse {
+  hits: MemorySearchHit[];
+}
+
+export interface PromoteMemoryResponse {
+  entry: MemoryEntry;
+}
+
+export interface DeleteMemoryResponse {
+  deleted: string;
+}

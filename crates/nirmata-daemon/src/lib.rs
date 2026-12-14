@@ -18,11 +18,13 @@ pub use agent_loop::{
     resolve_approval, run_bot_turn, LayeredSystemPrompt, TurnResult,
 };
 pub use api::{
-    build_router, serve, serve_with_listener, BotKillResponse, BotResetResponse,
+    build_router, serve, serve_with_listener, BotKillResponse, BotMemoryResponse, BotResetResponse,
     BotSessionResponse, BotSummary, BotTapeResponse, ChatTurnRequest, ClearTaintResponse,
-    CreateBotRequest, CreateScheduleRequest, DeleteScheduleResponse, GlobalKillResponse,
-    GlobalResetResponse, HealthResponse, KillRequest, ListSchedulesQuery, OvernightRunRequest,
-    ReplayRequest, ToggleScheduleRequest, ToggleSkillRequest, ToggleSkillResponse,
+    CreateBotRequest, CreateScheduleRequest, DeleteMemoryResponse, DeleteScheduleResponse,
+    GlobalKillResponse, GlobalResetResponse, HealthResponse, KillRequest, ListMemoryQuery,
+    ListSchedulesQuery, MemorySearchResponse, OvernightRunRequest, PromoteMemoryResponse,
+    ReplayRequest, SearchMemoryQuery, ToggleScheduleRequest, ToggleSkillRequest,
+    ToggleSkillResponse,
 };
 pub use error::DaemonError;
 pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};

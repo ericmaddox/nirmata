@@ -6,12 +6,16 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use nirmata_core::{HandoffRequest, HandoffStatus, TaintState, TapeEventType, TapeLog};
+use nirmata_core::{
+    HandoffRequest, HandoffStatus, MemoryKind, MemoryProvenance, TaintState, TapeEventType,
+    TapeLog, TrustLevel,
+};
 use nirmata_daemon::{
-    serve, BotKillResponse, BotResetResponse, BotSchedule, BotSessionResponse, BotStatus,
-    BotSummary, BotTapeResponse, ClearTaintResponse, DaemonEvent, DaemonState,
-    DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse, GoldenCase, HealthResponse,
-    MorningReport, ReplayReport, ToggleSkillResponse, TurnResult,
+    serve, BotKillResponse, BotMemoryResponse, BotResetResponse, BotSchedule, BotSessionResponse,
+    BotStatus, BotSummary, BotTapeResponse, ClearTaintResponse, DaemonEvent, DaemonState,
+    DeleteMemoryResponse, DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse,
+    GoldenCase, HealthResponse, MemorySearchResponse, MorningReport, PromoteMemoryResponse,
+    ReplayReport, ToggleSkillResponse, TurnResult,
 };
 use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
 use nirmata_policy::{PolicyEngine, ToolProposal};
@@ -2143,6 +2147,191 @@ async fn progressive_skill_disclosure_load_skill_updates_session_workbench() {
     assert!(after_reset.workbench.prompt_layers.skills_loaded.is_empty());
     assert!(after_reset.workbench.prompt_layers.prefix_tokens > 0);
     assert_eq!(after_reset.workbench.prompt_layers.skills_available, 1);
+
+    server_handle.abort();
+}
+
+/// Test: Local Hybrid Memory (SQLite FTS5) HTTP lifecycle — untrusted quarantine,
+/// kind filtering, operator promote + audit tape logging, FTS5 search ranking, and delete.
+#[tokio::test]
+async fn memory_api_quarantines_untrusted_then_promotes_searches_and_deletes() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "mem-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new(vec![])),
+    ));
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    // Verify SQLite memory.db is created under <bot_dir>/memory/memory.db.
+    assert!(bot_dir.join("memory").join("memory.db").is_file());
+
+    // Insert one untrusted semantic entry and one untrusted episodic entry.
+    let (semantic_id, episodic_id) = {
+        let bot_arc = state.get_bot("mem-bot").unwrap();
+        let mut bot = bot_arc.lock().unwrap();
+        let sem = bot
+            .memory
+            .append_entry(
+                "Use SQLite FTS5 BM25 hybrid retrieval for Nirmata memory search",
+                MemoryKind::Semantic,
+                MemoryProvenance::ToolOutput {
+                    tool: "file_read".to_string(),
+                    tape_seq: 1,
+                },
+                vec!["memory".to_string()],
+                TrustLevel::Promoted, // must remain Untrusted due to ToolOutput invariant
+                None,
+            )
+            .unwrap();
+        assert_eq!(sem.trust, TrustLevel::Untrusted);
+
+        let epi = bot
+            .memory
+            .append_entry(
+                "Compacted session summary: discussed SQLite FTS5 architecture",
+                MemoryKind::Episodic,
+                MemoryProvenance::ToolOutput {
+                    tool: "compaction".to_string(),
+                    tape_seq: 2,
+                },
+                vec!["compaction".to_string()],
+                TrustLevel::Untrusted,
+                None,
+            )
+            .unwrap();
+        (sem.id, epi.id)
+    };
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. GET /api/bots/{id}/memory returns both entries with counts.
+    let mem_all: BotMemoryResponse = http
+        .get(format!("{base}/api/bots/mem-bot/memory"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_all.entries.len(), 2);
+    assert_eq!(mem_all.promoted_count, 0);
+    assert_eq!(mem_all.untrusted_count, 2);
+
+    // Optional ?kind=episodic filter returns only the episodic entry.
+    let mem_episodic: BotMemoryResponse = http
+        .get(format!("{base}/api/bots/mem-bot/memory?kind=episodic"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_episodic.entries.len(), 1);
+    assert_eq!(mem_episodic.entries[0].id, episodic_id);
+    assert_eq!(mem_episodic.entries[0].kind, MemoryKind::Episodic);
+
+    // 2. GET /api/bots/{id}/memory/search returns 0 hits while entries are untrusted.
+    let search_before: MemorySearchResponse = http
+        .get(format!("{base}/api/bots/mem-bot/memory/search?q=SQLite+FTS5"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        search_before.hits.is_empty(),
+        "untrusted entries must never appear in memory search"
+    );
+
+    // 3. Promote the semantic entry via POST /api/bots/{id}/memory/{entry_id}/promote.
+    let promoted: PromoteMemoryResponse = http
+        .post(format!(
+            "{base}/api/bots/mem-bot/memory/{semantic_id}/promote"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(promoted.entry.id, semantic_id);
+    assert_eq!(promoted.entry.trust, TrustLevel::Promoted);
+    assert!(promoted.entry.promoted_at.is_some());
+
+    // 4. Search now returns the promoted semantic entry ranked at top (and still excludes untrusted episodic).
+    let search_after: MemorySearchResponse = http
+        .get(format!(
+            "{base}/api/bots/mem-bot/memory/search?q=SQLite+FTS5+BM25&limit=5"
+        ))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(search_after.hits.len(), 1);
+    assert_eq!(search_after.hits[0].entry.id, semantic_id);
+    assert!(search_after.hits[0].score > 0.0);
+
+    // 5. Delete the untrusted episodic entry via DELETE /api/bots/{id}/memory/{entry_id}.
+    let deleted: DeleteMemoryResponse = http
+        .delete(format!("{base}/api/bots/mem-bot/memory/{episodic_id}"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(deleted.deleted, episodic_id.to_string());
+
+    // 6. Verify final memory list counts and verified audit tape events.
+    let mem_final: BotMemoryResponse = http
+        .get(format!("{base}/api/bots/mem-bot/memory"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mem_final.entries.len(), 1);
+    assert_eq!(mem_final.promoted_count, 1);
+    assert_eq!(mem_final.untrusted_count, 0);
+
+    let tape: BotTapeResponse = http
+        .get(format!("{base}/api/bots/mem-bot/tape"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(tape.chain_valid);
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::MemoryPromoted));
+    assert!(tape
+        .events
+        .iter()
+        .any(|e| e.event_type == TapeEventType::MemoryDeleted));
 
     server_handle.abort();
 }

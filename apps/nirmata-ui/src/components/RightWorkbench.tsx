@@ -1,20 +1,34 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  ArrowUpRight,
   Check,
   ChevronDown,
   ChevronRight,
   Copy,
+  Database,
   ExternalLink,
   FileDiff,
   Globe,
   Layers,
   RefreshCw,
   ScrollText,
+  Search,
   ShieldAlert,
   ShieldCheck,
   Terminal,
+  Trash2,
+  X,
 } from "lucide-react";
-import type { BotTapeResponse, TapeEvent, WorkbenchState } from "../types";
+import type {
+  BotMemoryResponse,
+  BotTapeResponse,
+  MemoryEntry,
+  MemoryKind,
+  MemorySearchHit,
+  MemorySearchResponse,
+  TapeEvent,
+  WorkbenchState,
+} from "../types";
 import { copyToClipboard, formatDisplayPath } from "../utils";
 
 interface RightWorkbenchProps {
@@ -23,10 +37,23 @@ interface RightWorkbenchProps {
   tape: BotTapeResponse | null;
   tapeLoading: boolean;
   tapeError: string | null;
+  memory: BotMemoryResponse | null;
+  memoryLoading: boolean;
+  memoryError: string | null;
   onRefreshTape: () => void;
+  onRefreshMemory: () => void;
+  onSearchMemory: (
+    botId: string,
+    query: string,
+    kind?: MemoryKind,
+    limit?: number,
+  ) => Promise<MemorySearchResponse>;
+  onPromoteMemory: (botId: string, entryId: string) => Promise<void>;
+  onDeleteMemory: (botId: string, entryId: string) => Promise<void>;
 }
 
-type WorkbenchTab = "diffs" | "terminal" | "browser" | "tape";
+type WorkbenchTab = "diffs" | "terminal" | "browser" | "memory" | "tape";
+type MemoryKindFilter = "all" | MemoryKind;
 
 function formatNumber(n: number): string {
   return n.toLocaleString();
@@ -134,16 +161,205 @@ function TapeEventRow({ event }: { event: TapeEvent }) {
   );
 }
 
+function formatProvenance(entry: MemoryEntry): string {
+  const parts: string[] = [];
+  if (entry.provenance.kind) {
+    parts.push(entry.provenance.kind);
+  }
+  if (entry.provenance.tool) {
+    parts.push(entry.provenance.tool);
+  }
+  if (entry.provenance.tape_seq !== undefined) {
+    parts.push(`tape #${entry.provenance.tape_seq}`);
+  }
+  if (entry.provenance.handoff_id) {
+    parts.push(`handoff ${entry.provenance.handoff_id.slice(0, 8)}`);
+  }
+  return parts.join(" · ");
+}
+
+function MemoryEntryCard({
+  entry,
+  score,
+  mutating,
+  onPromote,
+  onDelete,
+}: {
+  entry: MemoryEntry;
+  score?: number;
+  mutating: boolean;
+  onPromote: (entryId: string) => void;
+  onDelete: (entryId: string) => void;
+}) {
+  const isUntrusted = entry.trust === "untrusted";
+  const provenanceLabel = formatProvenance(entry);
+
+  return (
+    <article
+      className={`memory-card ${isUntrusted ? "memory-card-untrusted" : ""}`}
+    >
+      <div className="memory-card-header">
+        <div className="memory-card-badges">
+          <span
+            className={
+              isUntrusted ? "memory-pill-untrusted" : "memory-pill-promoted"
+            }
+            title={
+              isUntrusted
+                ? "Untrusted memory quarantined from FTS5 search to prevent prompt injection until promoted"
+                : "Promoted memory indexed in SQLite FTS5"
+            }
+          >
+            <span
+              className={`memory-pill-dot ${
+                isUntrusted ? "memory-dot-amber" : "memory-dot-emerald"
+              }`}
+              aria-hidden="true"
+            />
+            <span>{isUntrusted ? "Untrusted" : "Promoted"}</span>
+          </span>
+          <span className="memory-kind-tag mono">{entry.kind}</span>
+          {score !== undefined && (
+            <span
+              className="memory-score-badge mono tabular"
+              title="FTS5 relevance score"
+            >
+              {score.toFixed(2)}
+            </span>
+          )}
+        </div>
+        <div className="memory-card-actions">
+          {isUntrusted && (
+            <button
+              type="button"
+              className="memory-promote-btn"
+              disabled={mutating}
+              onClick={() => onPromote(entry.id)}
+              title="Promote untrusted memory into indexed FTS5 recall"
+              aria-label={`Promote memory entry ${entry.id}`}
+            >
+              <ArrowUpRight size={12} strokeWidth={1.7} aria-hidden="true" />
+              <span>Promote</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="memory-delete-btn"
+            disabled={mutating}
+            onClick={() => onDelete(entry.id)}
+            title="Delete memory entry"
+            aria-label={`Delete memory entry ${entry.id}`}
+          >
+            <Trash2 size={12} strokeWidth={1.6} aria-hidden="true" />
+          </button>
+        </div>
+      </div>
+
+      <div className="memory-content">{entry.content}</div>
+
+      <div className="memory-meta">
+        <span className="memory-meta-left mono">
+          {provenanceLabel || "recorded"}
+        </span>
+        <span
+          className="memory-meta-time mono tabular"
+          title={entry.created_at}
+        >
+          {formatTapeTimestamp(entry.created_at)}
+        </span>
+      </div>
+
+      {entry.tags.length > 0 && (
+        <div className="memory-tags mono">
+          {entry.tags.map((tag) => (
+            <span key={tag} className="memory-tag">
+              #{tag}
+            </span>
+          ))}
+        </div>
+      )}
+    </article>
+  );
+}
+
 export function RightWorkbench({
   botId,
   workbench,
   tape,
   tapeLoading,
   tapeError,
+  memory,
+  memoryLoading,
+  memoryError,
   onRefreshTape,
+  onRefreshMemory,
+  onSearchMemory,
+  onPromoteMemory,
+  onDeleteMemory,
 }: RightWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("diffs");
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
+  const [memoryQuery, setMemoryQuery] = useState("");
+  const [memoryKindFilter, setMemoryKindFilter] =
+    useState<MemoryKindFilter>("all");
+  const [searchHits, setSearchHits] = useState<MemorySearchHit[] | null>(null);
+  const [searchingMemory, setSearchingMemory] = useState(false);
+  const [memoryActionError, setMemoryActionError] = useState<string | null>(
+    null,
+  );
+  const [mutatingMemoryId, setMutatingMemoryId] = useState<string | null>(null);
+  const [searchVersion, setSearchVersion] = useState(0);
+
+  // Reset search input & transient results when switching bots.
+  useEffect(() => {
+    setMemoryQuery("");
+    setSearchHits(null);
+    setMemoryActionError(null);
+  }, [botId]);
+
+  const trimmedQuery = memoryQuery.trim();
+
+  // Execute FTS5 search against promoted entries whenever query or kind filter changes.
+  useEffect(() => {
+    if (!botId || !trimmedQuery) {
+      setSearchHits(null);
+      setSearchingMemory(false);
+      return;
+    }
+
+    let cancelled = false;
+    setSearchingMemory(true);
+    setMemoryActionError(null);
+
+    const timer = window.setTimeout(() => {
+      const kindParam =
+        memoryKindFilter === "all" ? undefined : memoryKindFilter;
+      void onSearchMemory(botId, trimmedQuery, kindParam, 20)
+        .then((res) => {
+          if (!cancelled) {
+            setSearchHits(res.hits);
+          }
+        })
+        .catch((err) => {
+          if (!cancelled) {
+            setSearchHits([]);
+            setMemoryActionError(
+              `Memory search failed: ${err instanceof Error ? err.message : String(err)}`,
+            );
+          }
+        })
+        .finally(() => {
+          if (!cancelled) {
+            setSearchingMemory(false);
+          }
+        });
+    }, 180);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [botId, trimmedQuery, memoryKindFilter, onSearchMemory, searchVersion]);
 
   const promptTokens = workbench?.prompt_tokens ?? 0;
   const completionTokens = workbench?.completion_tokens ?? 0;
@@ -175,6 +391,50 @@ export function RightWorkbench({
   const screenshot = workbench?.browser_screenshot_b64 ?? null;
   const tapeEvents = tape?.events ?? [];
   const reversedTapeEvents = [...tapeEvents].reverse();
+  const memoryEntries = memory?.entries ?? [];
+  const promotedCount = memory?.promoted_count ?? 0;
+  const untrustedCount = memory?.untrusted_count ?? 0;
+  const filteredMemoryEntries = [...memoryEntries]
+    .reverse()
+    .filter((entry) =>
+      memoryKindFilter === "all" ? true : entry.kind === memoryKindFilter,
+    );
+
+  const handlePromoteEntry = async (entryId: string) => {
+    if (!botId) return;
+    setMutatingMemoryId(entryId);
+    setMemoryActionError(null);
+    try {
+      await onPromoteMemory(botId, entryId);
+      if (trimmedQuery) {
+        setSearchVersion((v) => v + 1);
+      }
+    } catch (err) {
+      setMemoryActionError(
+        `Failed to promote memory: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setMutatingMemoryId(null);
+    }
+  };
+
+  const handleDeleteEntry = async (entryId: string) => {
+    if (!botId) return;
+    setMutatingMemoryId(entryId);
+    setMemoryActionError(null);
+    try {
+      await onDeleteMemory(botId, entryId);
+      if (trimmedQuery) {
+        setSearchVersion((v) => v + 1);
+      }
+    } catch (err) {
+      setMemoryActionError(
+        `Failed to delete memory: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setMutatingMemoryId(null);
+    }
+  };
 
   const handleCopySha = async (sha: string) => {
     const ok = await copyToClipboard(sha);
@@ -310,6 +570,22 @@ export function RightWorkbench({
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "memory"}
+          className={`wb-tab ${activeTab === "memory" ? "wb-tab-active" : ""}`}
+          title="Local Hybrid Memory (FTS5)"
+          onClick={() => {
+            setActiveTab("memory");
+            if (botId) {
+              onRefreshMemory();
+            }
+          }}
+        >
+          <span>Memory</span>
+          <span className="tab-count tabular">{memoryEntries.length}</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "tape"}
           className={`wb-tab ${activeTab === "tape" ? "wb-tab-active" : ""}`}
           title="Audit Tape"
@@ -440,6 +716,183 @@ export function RightWorkbench({
                   Screenshots emitted by browser tools appear here live.
                 </div>
               </>
+            )}
+          </div>
+        )}
+
+        {activeTab === "memory" && (
+          <div className="memory-view">
+            <div className="memory-toolbar">
+              <div className="memory-summary-meta tabular">
+                <span className="memory-summary-item">
+                  <span
+                    className="memory-pill-dot memory-dot-emerald"
+                    aria-hidden="true"
+                  />
+                  <span>{promotedCount} promoted</span>
+                </span>
+                <span className="memory-summary-sep" aria-hidden="true" />
+                <span className="memory-summary-item">
+                  <span
+                    className="memory-pill-dot memory-dot-amber"
+                    aria-hidden="true"
+                  />
+                  <span>{untrustedCount} untrusted</span>
+                </span>
+              </div>
+              <button
+                type="button"
+                className="icon-btn-subtle"
+                disabled={!botId || memoryLoading}
+                onClick={() => {
+                  onRefreshMemory();
+                  if (trimmedQuery) {
+                    setSearchVersion((v) => v + 1);
+                  }
+                }}
+                title="Refresh local memory"
+                aria-label="Refresh local memory"
+              >
+                <RefreshCw
+                  size={13}
+                  strokeWidth={1.6}
+                  className={memoryLoading ? "spin-icon" : undefined}
+                />
+              </button>
+            </div>
+
+            <div className="memory-controls">
+              <div className="memory-search-wrap">
+                <Search
+                  size={13}
+                  strokeWidth={1.6}
+                  className="memory-search-icon"
+                  aria-hidden="true"
+                />
+                <input
+                  type="text"
+                  className="memory-search-input"
+                  value={memoryQuery}
+                  onChange={(e) => setMemoryQuery(e.target.value)}
+                  placeholder="Search promoted memory (FTS5)..."
+                  aria-label="Search promoted memory (FTS5)"
+                  disabled={!botId}
+                />
+                {memoryQuery.length > 0 && (
+                  <button
+                    type="button"
+                    className="memory-search-clear"
+                    onClick={() => setMemoryQuery("")}
+                    aria-label="Clear memory search"
+                    title="Clear search"
+                  >
+                    <X size={12} strokeWidth={1.6} />
+                  </button>
+                )}
+              </div>
+
+              <div
+                className="memory-filters"
+                role="group"
+                aria-label="Filter memory by kind"
+              >
+                {(
+                  [
+                    { id: "all", label: "All" },
+                    { id: "semantic", label: "Semantic" },
+                    { id: "episodic", label: "Episodic" },
+                  ] as const
+                ).map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    className={`memory-filter-btn ${
+                      memoryKindFilter === item.id ? "memory-filter-active" : ""
+                    }`}
+                    aria-pressed={memoryKindFilter === item.id}
+                    onClick={() => setMemoryKindFilter(item.id)}
+                  >
+                    {item.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {(memoryError || memoryActionError) && (
+              <div className="tape-error-banner mono">
+                {memoryActionError ?? memoryError}
+              </div>
+            )}
+
+            {trimmedQuery ? (
+              <div className="memory-list-wrap">
+                <div className="memory-search-status tabular">
+                  {searchingMemory
+                    ? "Searching promoted memory…"
+                    : `FTS5 · ${(searchHits ?? []).length} promoted ${
+                        (searchHits ?? []).length === 1 ? "match" : "matches"
+                      }`}
+                </div>
+                {!searchingMemory && (searchHits ?? []).length === 0 ? (
+                  <div className="wb-empty-state">
+                    <Search
+                      size={20}
+                      strokeWidth={1.5}
+                      className="wb-empty-icon"
+                    />
+                    <div className="wb-empty-title">No promoted matches</div>
+                    <div className="wb-empty-sub">
+                      FTS5 search indexes promoted entries only. Promote
+                      untrusted items to include them in recall.
+                    </div>
+                  </div>
+                ) : (
+                  <div className="memory-list">
+                    {(searchHits ?? []).map((hit) => (
+                      <MemoryEntryCard
+                        key={hit.entry.id}
+                        entry={hit.entry}
+                        score={hit.score}
+                        mutating={mutatingMemoryId === hit.entry.id}
+                        onPromote={(id) => void handlePromoteEntry(id)}
+                        onDelete={(id) => void handleDeleteEntry(id)}
+                      />
+                    ))}
+                  </div>
+                )}
+              </div>
+            ) : filteredMemoryEntries.length === 0 ? (
+              <div className="wb-empty-state">
+                <Database
+                  size={20}
+                  strokeWidth={1.5}
+                  className="wb-empty-icon"
+                />
+                <div className="wb-empty-title">
+                  {memoryEntries.length === 0
+                    ? "No memories recorded"
+                    : `No ${memoryKindFilter} memories`}
+                </div>
+                <div className="wb-empty-sub">
+                  {memoryEntries.length === 0
+                    ? "Semantic facts and episodic notes captured by this bot appear here."
+                    : "Switch the filter to All to inspect other memory tiers."}
+                </div>
+              </div>
+            ) : (
+              <div className="memory-list-wrap">
+                <div className="memory-list">
+                  {filteredMemoryEntries.map((entry) => (
+                    <MemoryEntryCard
+                      key={entry.id}
+                      entry={entry}
+                      mutating={mutatingMemoryId === entry.id}
+                      onPromote={(id) => void handlePromoteEntry(id)}
+                      onDelete={(id) => void handleDeleteEntry(id)}
+                    />
+                  ))}
+                </div>
+              </div>
             )}
           </div>
         )}

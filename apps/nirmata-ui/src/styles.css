@@ -2252,25 +2252,31 @@ button:disabled {
   flex-shrink: 0;
   display: flex;
   align-items: stretch;
-  padding: 0 8px;
+  padding: 0 6px;
   border-bottom: 1px solid var(--border-hairline);
   gap: 2px;
+  overflow-x: auto;
+  scrollbar-width: none;
+}
+
+.workbench-tabs::-webkit-scrollbar {
+  display: none;
 }
 
 .wb-tab {
   position: relative;
-  flex: 1 1 0;
+  flex: 1 0 auto;
   min-width: 0;
   height: 36px;
-  padding: 0 4px;
+  padding: 0 5px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 5px;
+  gap: 4px;
   background: transparent;
   border: none;
   color: var(--text-muted);
-  font-size: 12px;
+  font-size: 11.5px;
   font-weight: 500;
   white-space: nowrap;
   transition: color var(--transition-fast);
@@ -2510,6 +2516,363 @@ button:disabled {
   display: block;
   width: 100%;
   height: auto;
+}
+
+/* Local Hybrid Memory Tab (SQLite FTS5) */
+
+.memory-view {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+}
+
+.memory-toolbar {
+  flex-shrink: 0;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.memory-summary-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 11.5px;
+  color: var(--text-secondary);
+  min-width: 0;
+}
+
+.memory-summary-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+
+.memory-summary-sep {
+  width: 1px;
+  height: 10px;
+  background: var(--border-default);
+  flex-shrink: 0;
+}
+
+.memory-controls {
+  flex-shrink: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 12px;
+  border-bottom: 1px solid var(--border-hairline);
+}
+
+.memory-search-wrap {
+  position: relative;
+  display: flex;
+  align-items: center;
+}
+
+.memory-search-icon {
+  position: absolute;
+  left: 9px;
+  color: var(--text-muted);
+  pointer-events: none;
+}
+
+.memory-search-input {
+  width: 100%;
+  height: 28px;
+  padding: 0 26px 0 28px;
+  background: var(--bg-code);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-sm);
+  color: var(--text-primary);
+  font-size: 12px;
+  outline: none;
+  transition: border-color var(--transition-fast);
+}
+
+.memory-search-input:focus {
+  border-color: var(--border-focus);
+}
+
+.memory-search-input:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.memory-search-clear {
+  position: absolute;
+  right: 4px;
+  width: 20px;
+  height: 20px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: none;
+  border-radius: 4px;
+  color: var(--text-muted);
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.memory-search-clear:hover {
+  background: var(--bg-hover);
+  color: var(--text-primary);
+}
+
+.memory-filters {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.memory-filter-btn {
+  height: 24px;
+  padding: 0 9px;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  font-size: 11.5px;
+  font-weight: 500;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.memory-filter-btn:hover {
+  background: var(--bg-hover);
+  color: var(--text-secondary);
+}
+
+.memory-filter-active {
+  background: var(--bg-elevated);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.memory-list-wrap {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+}
+
+.memory-search-status {
+  flex-shrink: 0;
+  padding: 7px 12px 2px;
+  font-size: 11px;
+  color: var(--text-muted);
+}
+
+.memory-list {
+  padding: 10px 12px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.memory-card {
+  background: var(--bg-card);
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  padding: 9px 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  transition: border-color var(--transition-fast);
+}
+
+.memory-card:hover {
+  border-color: var(--border-default);
+}
+
+.memory-card-untrusted {
+  border-color: rgba(245, 158, 11, 0.2);
+}
+
+.memory-card-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.memory-card-badges {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 5px;
+  min-width: 0;
+}
+
+.memory-pill-promoted,
+.memory-pill-untrusted {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  height: 20px;
+  padding: 0 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 500;
+  line-height: 1;
+}
+
+.memory-pill-promoted {
+  background: rgba(52, 211, 153, 0.09);
+  border: 1px solid rgba(52, 211, 153, 0.22);
+  color: var(--semantic-emerald);
+}
+
+.memory-pill-untrusted {
+  background: rgba(245, 158, 11, 0.09);
+  border: 1px solid rgba(245, 158, 11, 0.24);
+  color: var(--semantic-amber);
+}
+
+.memory-pill-dot {
+  width: 5px;
+  height: 5px;
+  border-radius: 999px;
+  flex-shrink: 0;
+}
+
+.memory-dot-emerald {
+  background: var(--semantic-emerald);
+}
+
+.memory-dot-amber {
+  background: var(--semantic-amber);
+}
+
+.memory-kind-tag {
+  font-size: 10.5px;
+  color: var(--text-muted);
+  padding: 1px 6px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+}
+
+.memory-score-badge {
+  font-size: 10.5px;
+  color: var(--text-secondary);
+  padding: 1px 5px;
+  background: rgba(255, 255, 255, 0.05);
+  border: 1px solid var(--border-hairline);
+  border-radius: 4px;
+}
+
+.memory-card-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.memory-promote-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  height: 22px;
+  padding: 0 7px;
+  background: rgba(52, 211, 153, 0.09);
+  border: 1px solid rgba(52, 211, 153, 0.26);
+  border-radius: var(--radius-sm);
+  color: var(--semantic-emerald);
+  font-size: 11px;
+  font-weight: 500;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.memory-promote-btn:hover:not(:disabled) {
+  background: rgba(52, 211, 153, 0.16);
+  border-color: rgba(52, 211, 153, 0.4);
+}
+
+.memory-promote-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.memory-delete-btn {
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: var(--radius-sm);
+  color: var(--text-muted);
+  transition:
+    background var(--transition-fast),
+    color var(--transition-fast),
+    border-color var(--transition-fast);
+}
+
+.memory-delete-btn:hover:not(:disabled) {
+  background: rgba(248, 113, 113, 0.1);
+  border-color: rgba(248, 113, 113, 0.22);
+  color: var(--semantic-red);
+}
+
+.memory-delete-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.memory-content {
+  font-size: 12.5px;
+  line-height: 1.5;
+  color: var(--text-prose);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.memory-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.memory-meta-left {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.memory-meta-time {
+  flex-shrink: 0;
+}
+
+.memory-tags {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  font-size: 10.5px;
+  color: var(--text-muted);
+}
+
+.memory-tag {
+  color: var(--text-secondary);
 }
 
 /* Audit Tape Tab */

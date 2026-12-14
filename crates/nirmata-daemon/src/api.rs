@@ -18,15 +18,18 @@ use nirmata_core::bot::{
     DEFAULT_MAX_REFILLS, DEFAULT_MAX_STEPS_PER_RUN,
 };
 use nirmata_core::{
-    BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, ModelConfig, PermissionProfile,
-    PermissionsConfig, TaintState, TapeEvent, TapeLog, ToolsConfig,
+    BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, MemoryEntry, MemoryKind,
+    MemorySearchHit, ModelConfig, PermissionProfile, PermissionsConfig, TaintState, TapeEvent,
+    TapeEventType, TapeLog, ToolsConfig, TrustLevel,
 };
 use nirmata_model::ChatMessage;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
 use tower_http::cors::CorsLayer;
+use uuid::Uuid;
 
 use crate::agent_loop::{execute_handoff, resolve_approval, run_bot_turn, TurnResult};
 use crate::error::DaemonError;
@@ -249,6 +252,60 @@ pub struct GlobalResetResponse {
     pub global_killed: bool,
 }
 
+/// Optional query parameters for `GET /api/bots/{id}/memory`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ListMemoryQuery {
+    /// Optional memory kind filter (`semantic` or `episodic`).
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
+}
+
+/// Response returned by `GET /api/bots/{id}/memory`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotMemoryResponse {
+    /// Matching memory entries ordered chronologically.
+    pub entries: Vec<MemoryEntry>,
+    /// Number of `promoted` entries in `entries`.
+    pub promoted_count: usize,
+    /// Number of `untrusted` entries in `entries`.
+    pub untrusted_count: usize,
+}
+
+/// Query parameters for `GET /api/bots/{id}/memory/search`.
+#[derive(Debug, Default, Deserialize)]
+pub struct SearchMemoryQuery {
+    /// Search query string (punctuation-safe; empty returns most recent promoted entries).
+    #[serde(default)]
+    pub q: Option<String>,
+    /// Optional memory kind filter (`semantic` or `episodic`).
+    #[serde(default)]
+    pub kind: Option<MemoryKind>,
+    /// Maximum number of hits to return (defaults to `10`, capped at `100`).
+    #[serde(default)]
+    pub limit: Option<usize>,
+}
+
+/// Response returned by `GET /api/bots/{id}/memory/search`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemorySearchResponse {
+    /// Ranked promoted memory search hits (NEVER contains `untrusted` entries).
+    pub hits: Vec<MemorySearchHit>,
+}
+
+/// Response returned by `POST /api/bots/{id}/memory/{entry_id}/promote`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PromoteMemoryResponse {
+    /// The promoted memory entry.
+    pub entry: MemoryEntry,
+}
+
+/// Response returned by `DELETE /api/bots/{id}/memory/{entry_id}`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteMemoryResponse {
+    /// UUID of the rejected/deleted memory entry.
+    pub deleted: String,
+}
+
 /// Verified audit tape response returned by `GET /api/bots/{id}/tape`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BotTapeResponse {
@@ -334,6 +391,16 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/kill-all", post(kill_all_handler))
         .route("/api/reset-all", post(reset_all_handler))
         .route("/api/bots/{id}/tape", get(tape_handler))
+        .route("/api/bots/{id}/memory", get(list_memory_handler))
+        .route("/api/bots/{id}/memory/search", get(search_memory_handler))
+        .route(
+            "/api/bots/{id}/memory/{entry_id}/promote",
+            post(promote_memory_handler),
+        )
+        .route(
+            "/api/bots/{id}/memory/{entry_id}",
+            delete(delete_memory_handler),
+        )
         .route("/api/handoffs", post(handoff_handler))
         .route(
             "/api/schedules",
@@ -773,6 +840,110 @@ async fn tape_handler(
         verified_count,
         chain_valid: true,
         events,
+    }))
+}
+
+async fn list_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<ListMemoryQuery>,
+) -> Result<Json<BotMemoryResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let entries = {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.memory.list_entries(query.kind, None)?
+    };
+    let promoted_count = entries
+        .iter()
+        .filter(|e| e.trust == TrustLevel::Promoted)
+        .count();
+    let untrusted_count = entries
+        .iter()
+        .filter(|e| e.trust == TrustLevel::Untrusted)
+        .count();
+
+    Ok(Json(BotMemoryResponse {
+        entries,
+        promoted_count,
+        untrusted_count,
+    }))
+}
+
+async fn search_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<SearchMemoryQuery>,
+) -> Result<Json<MemorySearchResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let q = query.q.unwrap_or_default();
+    let limit = query.limit.unwrap_or(10).min(100);
+    let hits = {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.memory.search_promoted(&q, query.kind, limit, None)?
+    };
+    Ok(Json(MemorySearchResponse { hits }))
+}
+
+async fn promote_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, entry_id)): Path<(String, String)>,
+) -> Result<Json<PromoteMemoryResponse>, DaemonError> {
+    let uuid = Uuid::parse_str(entry_id.trim())
+        .map_err(|e| DaemonError::InvalidRequest(format!("invalid memory entry_id '{entry_id}': {e}")))?;
+    let bot_arc = state.get_bot(&id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    let entry = {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let promoted = bot.memory.promote(uuid)?.clone();
+        bot.log_tape(
+            TapeEventType::MemoryPromoted,
+            json!({
+                "entry_id": uuid.to_string(),
+                "kind": promoted.kind,
+                "provenance": promoted.provenance,
+            }),
+            &secret_refs,
+        )?;
+        promoted
+    };
+
+    Ok(Json(PromoteMemoryResponse { entry }))
+}
+
+async fn delete_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path((id, entry_id)): Path<(String, String)>,
+) -> Result<Json<DeleteMemoryResponse>, DaemonError> {
+    let uuid = Uuid::parse_str(entry_id.trim())
+        .map_err(|e| DaemonError::InvalidRequest(format!("invalid memory entry_id '{entry_id}': {e}")))?;
+    let bot_arc = state.get_bot(&id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.memory.reject_or_delete(uuid)?;
+        bot.log_tape(
+            TapeEventType::MemoryDeleted,
+            json!({
+                "entry_id": uuid.to_string(),
+            }),
+            &secret_refs,
+        )?;
+    }
+
+    Ok(Json(DeleteMemoryResponse {
+        deleted: uuid.to_string(),
     }))
 }
 

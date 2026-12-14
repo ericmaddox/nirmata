@@ -50,6 +50,10 @@ pub enum TapeEventType {
     SessionTainted,
     /// Session taint was explicitly cleared by the operator.
     SessionTaintCleared,
+    /// An untrusted memory entry was promoted by the operator.
+    MemoryPromoted,
+    /// A memory entry was rejected or deleted by the operator.
+    MemoryDeleted,
 }
 
 /// Single immutable, hash-chained record in the JSONL audit tape.

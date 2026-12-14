@@ -10,6 +10,7 @@ import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
 import { TopBar } from "./components/TopBar";
 import type {
+  BotMemoryResponse,
   BotSchedule,
   BotSessionResponse,
   BotSummary,
@@ -21,6 +22,8 @@ import type {
   DeleteScheduleResponse,
   HandoffRequest,
   HealthResponse,
+  MemoryKind,
+  MemorySearchResponse,
   MorningReport,
 } from "./types";
 
@@ -49,6 +52,11 @@ export function App() {
   const [tapes, setTapes] = useState<Record<string, BotTapeResponse>>({});
   const [tapeLoading, setTapeLoading] = useState(false);
   const [tapeError, setTapeError] = useState<string | null>(null);
+  const [memories, setMemories] = useState<Record<string, BotMemoryResponse>>(
+    {},
+  );
+  const [memoryLoading, setMemoryLoading] = useState(false);
+  const [memoryError, setMemoryError] = useState<string | null>(null);
 
   const [sending, setSending] = useState(false);
   const [resolvingToken, setResolvingToken] = useState<string | null>(null);
@@ -111,6 +119,24 @@ export function App() {
     [api],
   );
 
+  const fetchMemory = useCallback(
+    async (botId: string) => {
+      setMemoryLoading(true);
+      setMemoryError(null);
+      try {
+        const memory = await api.getBotMemory(botId);
+        setMemories((prev) => ({ ...prev, [botId]: memory }));
+      } catch (err) {
+        setMemoryError(
+          `Failed to load memory for ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+        );
+      } finally {
+        setMemoryLoading(false);
+      }
+    },
+    [api],
+  );
+
   const refreshAll = useCallback(async () => {
     if (refreshInFlightRef.current) {
       return refreshInFlightRef.current;
@@ -132,7 +158,11 @@ export function App() {
         if (nextSelected !== currentSelected) {
           setSelectedBotId(nextSelected);
         } else if (nextSelected) {
-          await Promise.all([fetchSession(nextSelected), fetchTape(nextSelected)]);
+          await Promise.all([
+            fetchSession(nextSelected),
+            fetchTape(nextSelected),
+            fetchMemory(nextSelected),
+          ]);
         }
       } catch (err) {
         setHealth(null);
@@ -146,7 +176,7 @@ export function App() {
 
     refreshInFlightRef.current = work;
     return work;
-  }, [api, daemonUrl, fetchSession, fetchTape]);
+  }, [api, daemonUrl, fetchSession, fetchTape, fetchMemory]);
 
   const handleDaemonEvent = useCallback(
     (event: DaemonEvent) => {
@@ -359,13 +389,14 @@ export function App() {
     };
   }, [daemonUrl, handleDaemonEvent, refreshAll]);
 
-  // Load session & audit tape whenever user switches selected bot.
+  // Load session, audit tape & memory whenever user switches selected bot.
   useEffect(() => {
     if (selectedBotId) {
       void fetchSession(selectedBotId);
       void fetchTape(selectedBotId);
+      void fetchMemory(selectedBotId);
     }
-  }, [selectedBotId, fetchSession, fetchTape]);
+  }, [selectedBotId, fetchSession, fetchTape, fetchMemory]);
 
   const handleChangeDaemonUrl = (rawUrl: string) => {
     const normalized = normalizeBaseUrl(rawUrl);
@@ -422,13 +453,18 @@ export function App() {
       await Promise.all([
         fetchSession(selectedBotId),
         fetchTape(selectedBotId),
+        fetchMemory(selectedBotId),
         api.listBots().then(setBots),
       ]);
     } catch (err) {
       setErrorMessage(
         `Chat turn failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      await Promise.all([fetchSession(selectedBotId), fetchTape(selectedBotId)]);
+      await Promise.all([
+        fetchSession(selectedBotId),
+        fetchTape(selectedBotId),
+        fetchMemory(selectedBotId),
+      ]);
     } finally {
       setSending(false);
     }
@@ -440,7 +476,11 @@ export function App() {
     try {
       await api.approveToken(tokenId);
       if (selectedBotId) {
-        await Promise.all([fetchSession(selectedBotId), fetchTape(selectedBotId)]);
+        await Promise.all([
+          fetchSession(selectedBotId),
+          fetchTape(selectedBotId),
+          fetchMemory(selectedBotId),
+        ]);
       }
       const updatedBots = await api.listBots();
       setBots(updatedBots);
@@ -576,13 +616,18 @@ export function App() {
       await Promise.all([
         fetchSession(botId),
         fetchTape(botId),
+        fetchMemory(botId),
         api.listBots().then(setBots),
       ]);
     } catch (err) {
       setErrorMessage(
         `Overnight run failed: ${err instanceof Error ? err.message : String(err)}`,
       );
-      await Promise.all([fetchSession(botId), fetchTape(botId)]);
+      await Promise.all([
+        fetchSession(botId),
+        fetchTape(botId),
+        fetchMemory(botId),
+      ]);
     } finally {
       setRunningOvernight(false);
     }
@@ -651,9 +696,37 @@ export function App() {
     [api],
   );
 
+  const handleSearchMemory = useCallback(
+    (
+      botId: string,
+      query: string,
+      kind?: MemoryKind,
+      limit?: number,
+    ): Promise<MemorySearchResponse> =>
+      api.searchBotMemory(botId, query, kind, limit),
+    [api],
+  );
+
+  const handlePromoteMemory = useCallback(
+    async (botId: string, entryId: string): Promise<void> => {
+      await api.promoteBotMemory(botId, entryId);
+      await Promise.all([fetchMemory(botId), fetchTape(botId)]);
+    },
+    [api, fetchMemory, fetchTape],
+  );
+
+  const handleDeleteMemory = useCallback(
+    async (botId: string, entryId: string): Promise<void> => {
+      await api.deleteBotMemory(botId, entryId);
+      await Promise.all([fetchMemory(botId), fetchTape(botId)]);
+    },
+    [api, fetchMemory, fetchTape],
+  );
+
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
   const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
+  const activeMemory = selectedBotId ? memories[selectedBotId] ?? null : null;
 
   return (
     <div className="app-shell">
@@ -727,11 +800,22 @@ export function App() {
           tape={activeTape}
           tapeLoading={tapeLoading}
           tapeError={tapeError}
+          memory={activeMemory}
+          memoryLoading={memoryLoading}
+          memoryError={memoryError}
           onRefreshTape={() => {
             if (selectedBotId) {
               void fetchTape(selectedBotId);
             }
           }}
+          onRefreshMemory={() => {
+            if (selectedBotId) {
+              void fetchMemory(selectedBotId);
+            }
+          }}
+          onSearchMemory={handleSearchMemory}
+          onPromoteMemory={handlePromoteMemory}
+          onDeleteMemory={handleDeleteMemory}
         />
       </div>
     </div>

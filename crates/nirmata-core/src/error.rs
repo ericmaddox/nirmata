@@ -37,4 +37,8 @@ pub enum CoreError {
     /// Requested resource or record was not found.
     #[error("not found: {0}")]
     NotFound(String),
+
+    /// SQLite database error.
+    #[error("SQLite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
 }

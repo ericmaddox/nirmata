@@ -1,5 +1,6 @@
 import type {
   BotKillResponse,
+  BotMemoryResponse,
   BotResetResponse,
   BotSchedule,
   BotSessionResponse,
@@ -10,12 +11,16 @@ import type {
   CreateBotRequest,
   CreateScheduleRequest,
   DaemonEvent,
+  DeleteMemoryResponse,
   DeleteScheduleResponse,
   GlobalKillResponse,
   GlobalResetResponse,
   HandoffRequest,
   HealthResponse,
+  MemoryKind,
+  MemorySearchResponse,
   MorningReport,
+  PromoteMemoryResponse,
   ToggleSkillResponse,
   TurnResult,
 } from "./types";
@@ -203,6 +208,60 @@ export class DaemonApiClient {
     return requestJson<BotTapeResponse>(
       this.baseUrl,
       `/api/bots/${encodeURIComponent(botId)}/tape`,
+    );
+  }
+
+  getBotMemory(botId: string, kind?: MemoryKind): Promise<BotMemoryResponse> {
+    const query = kind ? `?kind=${encodeURIComponent(kind)}` : "";
+    return requestJson<BotMemoryResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/memory${query}`,
+    );
+  }
+
+  searchBotMemory(
+    botId: string,
+    query: string,
+    kind?: MemoryKind,
+    limit?: number,
+  ): Promise<MemorySearchResponse> {
+    const params = new URLSearchParams();
+    params.set("q", query);
+    if (kind) {
+      params.set("kind", kind);
+    }
+    if (limit !== undefined) {
+      params.set("limit", String(limit));
+    }
+    return requestJson<MemorySearchResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/memory/search?${params.toString()}`,
+    );
+  }
+
+  promoteBotMemory(
+    botId: string,
+    entryId: string,
+  ): Promise<PromoteMemoryResponse> {
+    return requestJson<PromoteMemoryResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/memory/${encodeURIComponent(entryId)}/promote`,
+      {
+        method: "POST",
+      },
+    );
+  }
+
+  deleteBotMemory(
+    botId: string,
+    entryId: string,
+  ): Promise<DeleteMemoryResponse> {
+    return requestJson<DeleteMemoryResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/memory/${encodeURIComponent(entryId)}`,
+      {
+        method: "DELETE",
+      },
     );
   }
 
