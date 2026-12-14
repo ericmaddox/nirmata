@@ -28,7 +28,12 @@ import type {
   MemoryKind,
   MemorySearchResponse,
   MorningReport,
+  ProviderKeyResponse,
+  ProviderKind,
+  ProvidersStatusResponse,
   RollbackSnapshotResponse,
+  UpdateBotModelRequest,
+  UpdateBotModelResponse,
 } from "./types";
 
 const STORAGE_URL_KEY = "nirmata.daemonUrl";
@@ -83,6 +88,7 @@ export function App() {
   const [handoffResult, setHandoffResult] = useState<HandoffRequest | null>(null);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
+  const [modelDrawerOpen, setModelDrawerOpen] = useState(false);
   const [composerDraft, setComposerDraft] = useState<{
     text: string;
     seq: number;
@@ -791,6 +797,36 @@ export function App() {
     [api, fetchTape],
   );
 
+  const handleGetProvidersStatus = useCallback(
+    (): Promise<ProvidersStatusResponse> => api.getProvidersStatus(),
+    [api],
+  );
+
+  const handleSetProviderKey = useCallback(
+    (provider: ProviderKind, apiKey: string): Promise<ProviderKeyResponse> =>
+      api.setProviderKey(provider, apiKey),
+    [api],
+  );
+
+  const handleDeleteProviderKey = useCallback(
+    (provider: ProviderKind): Promise<ProviderKeyResponse> =>
+      api.deleteProviderKey(provider),
+    [api],
+  );
+
+  const handleUpdateBotModel = useCallback(
+    async (
+      botId: string,
+      payload: UpdateBotModelRequest,
+    ): Promise<UpdateBotModelResponse> => {
+      const res = await api.updateBotModel(botId, payload);
+      const updatedBots = await api.listBots();
+      setBots(updatedBots);
+      return res;
+    },
+    [api],
+  );
+
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
   const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
@@ -808,6 +844,14 @@ export function App() {
         health={health}
         activeBot={activeBot}
         tokensPerSec={activeSession?.workbench.tokens_per_sec ?? 0}
+        modelDrawerOpen={modelDrawerOpen}
+        onToggleModelDrawer={() => {
+          setModelDrawerOpen((prev) => {
+            const next = !prev;
+            if (next) setCreateDrawerOpen(false);
+            return next;
+          });
+        }}
         killingAll={killingAll}
         revivingAll={revivingAll}
         onKillAll={handleKillAll}
@@ -821,7 +865,13 @@ export function App() {
           workbench={activeSession?.workbench ?? null}
           createDrawerOpen={createDrawerOpen}
           onSelectBot={setSelectedBotId}
-          onToggleCreateDrawer={() => setCreateDrawerOpen((prev) => !prev)}
+          onToggleCreateDrawer={() => {
+            setCreateDrawerOpen((prev) => {
+              const next = !prev;
+              if (next) setModelDrawerOpen(false);
+              return next;
+            });
+          }}
           onKillBot={handleKillBot}
           onReviveBot={handleResetBot}
           onToggleSkill={handleToggleSkill}
@@ -835,6 +885,7 @@ export function App() {
           bots={bots}
           session={activeSession}
           createDrawerOpen={createDrawerOpen}
+          modelDrawerOpen={modelDrawerOpen}
           composerDraft={composerDraft}
           sending={sending}
           resolvingToken={resolvingToken}
@@ -846,8 +897,13 @@ export function App() {
           handoffResult={handoffResult}
           errorMessage={errorMessage}
           onCloseCreateDrawer={() => setCreateDrawerOpen(false)}
+          onCloseModelDrawer={() => setModelDrawerOpen(false)}
           onCreateBot={handleCreateBot}
           onDraftWithLoom={handleDraftWithLoom}
+          onGetProvidersStatus={handleGetProvidersStatus}
+          onSetProviderKey={handleSetProviderKey}
+          onDeleteProviderKey={handleDeleteProviderKey}
+          onUpdateBotModel={handleUpdateBotModel}
           onListSchedules={handleListSchedules}
           onCreateSchedule={handleCreateSchedule}
           onToggleSchedule={handleToggleSchedule}

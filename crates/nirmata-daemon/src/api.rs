@@ -11,7 +11,7 @@ use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, post};
+use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
 use nirmata_core::bot::{
     DEFAULT_DAILY_ACTION_CAP, DEFAULT_MAX_CONSECUTIVE_FAILURES, DEFAULT_MAX_CONTEXT_TOKENS,
@@ -19,8 +19,8 @@ use nirmata_core::bot::{
 };
 use nirmata_core::{
     BotConfig, BotMetadata, BotRole, BudgetsConfig, HandoffRequest, MemoryEntry, MemoryKind,
-    MemorySearchHit, ModelConfig, PermissionProfile, PermissionsConfig, TaintState, TapeEvent,
-    TapeEventType, TapeLog, ToolsConfig, TrustLevel,
+    MemorySearchHit, ModelBudgetConfig, ModelConfig, PermissionProfile, PermissionsConfig,
+    ProviderKind, TaintState, TapeEvent, TapeEventType, TapeLog, ToolsConfig, TrustLevel,
 };
 use nirmata_model::ChatMessage;
 use serde::{Deserialize, Serialize};
@@ -73,8 +73,12 @@ pub struct BotSummary {
     pub description: String,
     /// Current lifecycle status.
     pub status: BotStatus,
+    /// Active model provider backend (`ollama`, `openai`, `anthropic`, `gemini`).
+    pub provider: ProviderKind,
     /// Effective model identifier for this platform.
     pub model: String,
+    /// Daily token/USD spend caps and cloud escalation routing configuration.
+    pub budget: ModelBudgetConfig,
     /// Configured permission profile.
     pub profile: PermissionProfile,
     /// Current skill enable/disable toggles.
@@ -392,6 +396,93 @@ fn default_max_failures() -> u32 {
     DEFAULT_SCHED_MAX_FAILURES
 }
 
+/// Per-provider status and daily usage entry returned by `GET /api/providers/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderStatusEntry {
+    /// Model provider backend.
+    pub provider: ProviderKind,
+    /// Whether this provider is ready to serve requests (always `true` for Ollama; requires a stored key for cloud providers).
+    pub configured: bool,
+    /// Whether this provider requires an API key.
+    pub requires_key: bool,
+    /// Default endpoint URL for this provider.
+    pub endpoint: String,
+    /// Total tokens recorded today (UTC) for this provider.
+    pub daily_tokens: u64,
+    /// Estimated USD spend recorded today (UTC) for this provider.
+    pub daily_usd: f64,
+}
+
+/// Response returned by `GET /api/providers/status`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProvidersStatusResponse {
+    /// Current UTC calendar date (`YYYY-MM-DD`).
+    pub date_utc: String,
+    /// Total tokens recorded today across all providers.
+    pub total_tokens: u64,
+    /// Total estimated USD spend recorded today across all providers.
+    pub total_usd: f64,
+    /// Per-provider configuration status and daily spend breakdown.
+    pub providers: Vec<ProviderStatusEntry>,
+}
+
+/// Request body for `POST /api/providers/{provider}/key`.
+#[derive(Debug, Deserialize)]
+pub struct SetProviderKeyRequest {
+    /// Secret API key to store in the vault (never echoed back in responses or logs).
+    pub api_key: String,
+}
+
+/// Response returned by `POST /api/providers/{provider}/key` and `DELETE /api/providers/{provider}/key`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProviderKeyResponse {
+    /// Confirms the vault operation succeeded.
+    pub ok: bool,
+    /// Target cloud provider.
+    pub provider: ProviderKind,
+    /// Resulting configured state (`true` after set, `false` after delete).
+    pub configured: bool,
+}
+
+/// Request body for `PATCH /api/bots/{id}/model`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateBotModelRequest {
+    /// Target model provider backend.
+    pub provider: ProviderKind,
+    /// Target model identifier.
+    pub model: String,
+    /// Optional explicit endpoint URL override (defaults to the provider's standard endpoint when switching providers).
+    #[serde(default)]
+    pub endpoint: Option<String>,
+    /// Optional daily total token cap.
+    #[serde(default)]
+    pub daily_token_cap: Option<u64>,
+    /// Optional daily estimated USD spend cap.
+    #[serde(default)]
+    pub daily_usd_cap: Option<f64>,
+    /// Optional cloud escalation provider.
+    #[serde(default)]
+    pub escalation_provider: Option<ProviderKind>,
+    /// Optional cloud escalation model identifier.
+    #[serde(default)]
+    pub escalation_model: Option<String>,
+}
+
+/// Response returned by `PATCH /api/bots/{id}/model`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateBotModelResponse {
+    /// Confirms the model configuration was validated and persisted to `bot.toml`.
+    pub ok: bool,
+    /// Target bot identifier.
+    pub bot_id: String,
+    /// Updated model provider.
+    pub provider: ProviderKind,
+    /// Updated effective model identifier.
+    pub model: String,
+    /// Updated spend/token budget and escalation routing config.
+    pub budget: ModelBudgetConfig,
+}
+
 /// Request body for `POST /api/replay`.
 #[derive(Debug, Deserialize)]
 pub struct ReplayRequest {
@@ -452,6 +543,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/schedules/{id}", delete(delete_schedule_handler))
         .route("/api/schedules/{id}/toggle", post(toggle_schedule_handler))
         .route("/api/schedules/{id}/reset", post(reset_schedule_handler))
+        .route("/api/bots/{id}/model", patch(update_bot_model_handler))
+        .route("/api/providers/status", get(providers_status_handler))
+        .route(
+            "/api/providers/{provider}/key",
+            post(set_provider_key_handler).delete(delete_provider_key_handler),
+        )
         .route("/api/replay", post(replay_handler))
         .route("/api/ws", get(ws_handler))
         .layer(CorsLayer::permissive())
@@ -521,7 +618,9 @@ async fn list_bots_handler(
             role: bot.folder.config.bot.role,
             description: bot.folder.config.bot.description.clone(),
             status: bot.status,
+            provider: bot.folder.config.model.provider,
             model: bot.folder.config.effective_model().to_string(),
+            budget: bot.folder.config.model.budget.clone(),
             profile: bot.folder.config.permissions.profile,
             skills: bot.skill_toggles.clone(),
             daily_actions: bot.daily_actions,
@@ -647,7 +746,7 @@ async fn create_bot_handler(
             description: req.description.trim().to_string(),
         },
         model: ModelConfig {
-            provider: "ollama".to_string(),
+            provider: ProviderKind::Ollama,
             endpoint: DEFAULT_BOT_MODEL_ENDPOINT.to_string(),
             model: req.model.trim().to_string(),
             windows_override: req
@@ -656,6 +755,7 @@ async fn create_bot_handler(
                 .filter(|s| !s.is_empty()),
             pinned_digest: None,
             max_context_tokens: DEFAULT_MAX_CONTEXT_TOKENS,
+            budget: ModelBudgetConfig::default(),
         },
         tools: ToolsConfig {
             enabled: req
@@ -722,7 +822,9 @@ async fn create_bot_handler(
             role: bot.folder.config.bot.role,
             description: bot.folder.config.bot.description.clone(),
             status: bot.status,
+            provider: bot.folder.config.model.provider,
             model: bot.folder.config.effective_model().to_string(),
+            budget: bot.folder.config.model.budget.clone(),
             profile: bot.folder.config.permissions.profile,
             skills: bot.skill_toggles.clone(),
             daily_actions: bot.daily_actions,
@@ -1174,6 +1276,97 @@ async fn create_schedule_handler(
     };
     let created = state.scheduler.add_schedule(schedule)?;
     Ok(Json(created))
+}
+
+async fn providers_status_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<ProvidersStatusResponse>, DaemonError> {
+    let snapshot = state.spend_tracker.snapshot();
+    let providers = ProviderKind::ALL
+        .into_iter()
+        .map(|provider| {
+            let spend = snapshot.per_provider.get(&provider);
+            ProviderStatusEntry {
+                provider,
+                configured: state.is_provider_configured(provider),
+                requires_key: provider.requires_key(),
+                endpoint: provider.default_endpoint().to_string(),
+                daily_tokens: spend.map_or(0, |s| s.total_tokens),
+                daily_usd: spend.map_or(0.0, |s| s.usd),
+            }
+        })
+        .collect();
+
+    Ok(Json(ProvidersStatusResponse {
+        date_utc: snapshot.date_utc,
+        total_tokens: snapshot.total_tokens,
+        total_usd: snapshot.total_usd,
+        providers,
+    }))
+}
+
+fn parse_cloud_provider_path(raw: &str) -> Result<ProviderKind, DaemonError> {
+    let provider = ProviderKind::from_str_name(raw).ok_or_else(|| {
+        DaemonError::InvalidRequest(format!(
+            "unsupported provider '{raw}' (expected one of: openai, anthropic, gemini)"
+        ))
+    })?;
+    if !provider.requires_key() {
+        return Err(DaemonError::InvalidRequest(format!(
+            "provider '{}' does not require an API key",
+            provider.as_str()
+        )));
+    }
+    Ok(provider)
+}
+
+async fn set_provider_key_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(provider_raw): Path<String>,
+    Json(req): Json<SetProviderKeyRequest>,
+) -> Result<Json<ProviderKeyResponse>, DaemonError> {
+    let provider = parse_cloud_provider_path(&provider_raw)?;
+    state.set_provider_key(provider, &req.api_key)?;
+    Ok(Json(ProviderKeyResponse {
+        ok: true,
+        provider,
+        configured: true,
+    }))
+}
+
+async fn delete_provider_key_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(provider_raw): Path<String>,
+) -> Result<Json<ProviderKeyResponse>, DaemonError> {
+    let provider = parse_cloud_provider_path(&provider_raw)?;
+    state.delete_provider_key(provider)?;
+    Ok(Json(ProviderKeyResponse {
+        ok: true,
+        provider,
+        configured: false,
+    }))
+}
+
+async fn update_bot_model_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBotModelRequest>,
+) -> Result<Json<UpdateBotModelResponse>, DaemonError> {
+    let budget = ModelBudgetConfig {
+        daily_token_cap: req.daily_token_cap,
+        daily_usd_cap: req.daily_usd_cap,
+        escalation_provider: req.escalation_provider,
+        escalation_model: req.escalation_model,
+    };
+    let (provider, model, saved_budget) =
+        state.update_bot_model(&id, req.provider, &req.model, req.endpoint.as_deref(), budget)?;
+    Ok(Json(UpdateBotModelResponse {
+        ok: true,
+        bot_id: id,
+        provider,
+        model,
+        budget: saved_budget,
+    }))
 }
 
 async fn replay_handler(

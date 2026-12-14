@@ -49,13 +49,63 @@ export interface HealthResponse {
   sandbox_capability?: SandboxCapability | null;
 }
 
+export type ProviderKind = "ollama" | "openai" | "anthropic" | "gemini";
+
+export interface ModelBudgetConfig {
+  daily_token_cap?: number | null;
+  daily_usd_cap?: number | null;
+  escalation_provider?: ProviderKind | null;
+  escalation_model?: string | null;
+}
+
+export interface ProviderStatusItem {
+  provider: ProviderKind;
+  configured: boolean;
+  requires_key: boolean;
+  endpoint: string;
+  daily_tokens: number;
+  daily_usd: number;
+}
+
+export interface ProvidersStatusResponse {
+  date_utc: string;
+  total_tokens: number;
+  total_usd: number;
+  providers: ProviderStatusItem[];
+}
+
+export interface ProviderKeyResponse {
+  ok: boolean;
+  provider: string;
+  configured: boolean;
+}
+
+export interface UpdateBotModelRequest {
+  provider: ProviderKind;
+  model: string;
+  daily_token_cap?: number | null;
+  daily_usd_cap?: number | null;
+  escalation_provider?: ProviderKind | null;
+  escalation_model?: string | null;
+}
+
+export interface UpdateBotModelResponse {
+  ok: boolean;
+  bot_id: string;
+  provider: ProviderKind;
+  model: string;
+  budget: ModelBudgetConfig;
+}
+
 export interface BotSummary {
   id: string;
   name: string;
   role: BotRole;
   description: string;
   status: BotStatus;
+  provider: ProviderKind;
   model: string;
+  budget: ModelBudgetConfig;
   profile: PermissionProfile;
   skills: Record<string, boolean>;
   daily_actions: number;

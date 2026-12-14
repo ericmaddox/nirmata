@@ -19,7 +19,7 @@ use crate::error::DaemonError;
 use crate::state::PendingApproval;
 
 /// Single curated golden policy test case captured from an audit tape, held action, or override.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct GoldenCase {
     /// Unique identifier for this golden case.
     pub id: String,
@@ -103,7 +103,7 @@ pub struct ReplayReport {
 }
 
 /// Curated suite of [`GoldenCase`]s supporting JSON/JSONL persistence and replay.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct GoldenTapeSuite {
     /// Ordered golden test cases in this suite.
     pub cases: Vec<GoldenCase>,
@@ -602,12 +602,13 @@ mod tests {
                 description: "Test worker".to_string(),
             },
             model: ModelConfig {
-                provider: "ollama".to_string(),
+                provider: nirmata_core::ProviderKind::Ollama,
                 endpoint: "http://127.0.0.1:11434".to_string(),
                 model: "qwen2.5-coder:14b".to_string(),
                 windows_override: None,
                 pinned_digest: Some("sha256:golden123".to_string()),
                 max_context_tokens: 32_768,
+                budget: nirmata_core::ModelBudgetConfig::default(),
             },
             tools: ToolsConfig {
                 enabled: vec![

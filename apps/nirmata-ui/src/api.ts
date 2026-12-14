@@ -24,9 +24,14 @@ import type {
   MemorySearchResponse,
   MorningReport,
   PromoteMemoryResponse,
+  ProviderKeyResponse,
+  ProviderKind,
+  ProvidersStatusResponse,
   RollbackSnapshotResponse,
   ToggleSkillResponse,
   TurnResult,
+  UpdateBotModelRequest,
+  UpdateBotModelResponse,
 } from "./types";
 
 export const DEFAULT_DAEMON_URL = "http://127.0.0.1:7742";
@@ -370,6 +375,51 @@ export class DaemonApiClient {
       `/api/schedules/${encodeURIComponent(id)}`,
       {
         method: "DELETE",
+      },
+    );
+  }
+
+  getProvidersStatus(): Promise<ProvidersStatusResponse> {
+    return requestJson<ProvidersStatusResponse>(
+      this.baseUrl,
+      "/api/providers/status",
+    );
+  }
+
+  setProviderKey(
+    provider: ProviderKind,
+    apiKey: string,
+  ): Promise<ProviderKeyResponse> {
+    return requestJson<ProviderKeyResponse>(
+      this.baseUrl,
+      `/api/providers/${encodeURIComponent(provider)}/key`,
+      {
+        method: "POST",
+        body: JSON.stringify({ api_key: apiKey }),
+      },
+    );
+  }
+
+  deleteProviderKey(provider: ProviderKind): Promise<ProviderKeyResponse> {
+    return requestJson<ProviderKeyResponse>(
+      this.baseUrl,
+      `/api/providers/${encodeURIComponent(provider)}/key`,
+      {
+        method: "DELETE",
+      },
+    );
+  }
+
+  updateBotModel(
+    botId: string,
+    payload: UpdateBotModelRequest,
+  ): Promise<UpdateBotModelResponse> {
+    return requestJson<UpdateBotModelResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/model`,
+      {
+        method: "PATCH",
+        body: JSON.stringify(payload),
       },
     );
   }

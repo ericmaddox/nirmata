@@ -1805,12 +1805,13 @@ mod tests {
                 description: "test".to_string(),
             },
             model: ModelConfig {
-                provider: "ollama".to_string(),
+                provider: nirmata_core::ProviderKind::Ollama,
                 endpoint: "http://127.0.0.1:11434".to_string(),
                 model: "qwen2.5:14b".to_string(),
                 windows_override: None,
                 pinned_digest: None,
                 max_context_tokens: 32_768,
+                budget: nirmata_core::ModelBudgetConfig::default(),
             },
             tools: ToolsConfig {
                 enabled: vec!["browser_control".to_string()],

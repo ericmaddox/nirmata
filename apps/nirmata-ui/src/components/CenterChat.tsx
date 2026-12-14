@@ -23,11 +23,17 @@ import type {
   DeleteScheduleResponse,
   HandoffRequest,
   MorningReport,
+  ProviderKeyResponse,
+  ProviderKind,
+  ProvidersStatusResponse,
   TaintState,
+  UpdateBotModelRequest,
+  UpdateBotModelResponse,
 } from "../types";
 import { copyToClipboard, formatDisplayPath, generateUuid } from "../utils";
 import { ApprovalCard } from "./ApprovalCard";
 import { CreateAgentDrawer } from "./CreateAgentDrawer";
+import { ModelRoutingDrawer } from "./ModelRoutingDrawer";
 import { SchedulesDrawer } from "./SchedulesDrawer";
 import { ToolCardView } from "./ToolCardView";
 
@@ -36,6 +42,7 @@ interface CenterChatProps {
   bots: BotSummary[];
   session: BotSessionResponse | null;
   createDrawerOpen: boolean;
+  modelDrawerOpen: boolean;
   composerDraft: { text: string; seq: number } | null;
   sending: boolean;
   resolvingToken: string | null;
@@ -47,8 +54,19 @@ interface CenterChatProps {
   handoffResult: HandoffRequest | null;
   errorMessage: string | null;
   onCloseCreateDrawer: () => void;
+  onCloseModelDrawer: () => void;
   onCreateBot: (req: CreateBotRequest) => Promise<BotSummary>;
   onDraftWithLoom: () => void;
+  onGetProvidersStatus: () => Promise<ProvidersStatusResponse>;
+  onSetProviderKey: (
+    provider: ProviderKind,
+    apiKey: string,
+  ) => Promise<ProviderKeyResponse>;
+  onDeleteProviderKey: (provider: ProviderKind) => Promise<ProviderKeyResponse>;
+  onUpdateBotModel: (
+    botId: string,
+    payload: UpdateBotModelRequest,
+  ) => Promise<UpdateBotModelResponse>;
   onListSchedules: (botId: string) => Promise<BotSchedule[]>;
   onCreateSchedule: (req: CreateScheduleRequest) => Promise<BotSchedule>;
   onToggleSchedule: (id: string, enabled?: boolean) => Promise<BotSchedule>;
@@ -251,6 +269,7 @@ export function CenterChat({
   bots,
   session,
   createDrawerOpen,
+  modelDrawerOpen,
   composerDraft,
   sending,
   resolvingToken,
@@ -262,8 +281,13 @@ export function CenterChat({
   handoffResult,
   errorMessage,
   onCloseCreateDrawer,
+  onCloseModelDrawer,
   onCreateBot,
   onDraftWithLoom,
+  onGetProvidersStatus,
+  onSetProviderKey,
+  onDeleteProviderKey,
+  onUpdateBotModel,
   onListSchedules,
   onCreateSchedule,
   onToggleSchedule,
@@ -321,10 +345,10 @@ export function CenterChat({
   }, [bot?.id]);
 
   useEffect(() => {
-    if (createDrawerOpen) {
+    if (createDrawerOpen || modelDrawerOpen) {
       setActiveDrawer("none");
     }
-  }, [createDrawerOpen]);
+  }, [createDrawerOpen, modelDrawerOpen]);
 
   useEffect(() => {
     if (composerDraft) {
@@ -507,6 +531,7 @@ export function CenterChat({
                   }
                   onClick={() => {
                     if (createDrawerOpen) onCloseCreateDrawer();
+                    if (modelDrawerOpen) onCloseModelDrawer();
                     setActiveDrawer((prev) =>
                       prev === "handoff" ? "none" : "handoff",
                     );
@@ -524,6 +549,7 @@ export function CenterChat({
                 }`}
                 onClick={() => {
                   if (createDrawerOpen) onCloseCreateDrawer();
+                  if (modelDrawerOpen) onCloseModelDrawer();
                   setActiveDrawer((prev) =>
                     prev === "schedules" ? "none" : "schedules",
                   );
@@ -541,6 +567,7 @@ export function CenterChat({
                 disabled={isKilled || runningOvernight}
                 onClick={() => {
                   if (createDrawerOpen) onCloseCreateDrawer();
+                  if (modelDrawerOpen) onCloseModelDrawer();
                   setActiveDrawer((prev) =>
                     prev === "overnight" ? "none" : "overnight",
                   );
@@ -583,6 +610,17 @@ export function CenterChat({
           onCreateBot={onCreateBot}
           onDraftWithLoom={onDraftWithLoom}
           onClose={onCloseCreateDrawer}
+        />
+      )}
+
+      {modelDrawerOpen && (
+        <ModelRoutingDrawer
+          activeBot={bot}
+          onGetProvidersStatus={onGetProvidersStatus}
+          onSetProviderKey={onSetProviderKey}
+          onDeleteProviderKey={onDeleteProviderKey}
+          onUpdateBotModel={onUpdateBotModel}
+          onClose={onCloseModelDrawer}
         />
       )}
 

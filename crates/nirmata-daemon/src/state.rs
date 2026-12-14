@@ -6,11 +6,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 
 use nirmata_core::{
-    BotFolder, ChangedFile, HandoffRequest, NewTapeEvent, PrivateMemoryStore, RiskClass,
-    TaintState, TapeEventType, TapeLog,
+    BotFolder, ChangedFile, HandoffRequest, ModelBudgetConfig, NewTapeEvent, PrivateMemoryStore,
+    ProviderKind, RiskClass, TaintState, TapeEventType, TapeLog,
 };
-use nirmata_egress::{EgressClient, EgressProxy, HostAllowlist, SecretVault};
-use nirmata_model::{ChatMessage, ContextBudget, LoopBreaker, ModelClient, ToolCall};
+use nirmata_egress::{
+    EgressClient, EgressProxy, HostAllowlist, InMemoryKeychain, KeychainStore, SecretVault,
+};
+use nirmata_model::{
+    ChatMessage, ContextBudget, LoopBreaker, ModelClient, SpendTracker, ToolCall,
+};
 use nirmata_policy::{PolicyEngine, ToolProposal};
 use nirmata_sandbox::{KillHandle, SandboxBackend};
 use nirmata_tools::{ToolContext, ToolRegistry};
@@ -24,6 +28,31 @@ use crate::snapshots::{RollbackResult, WorkspaceSnapshotStore, WorkspaceSnapshot
 
 /// Default capacity of the WebSocket [`DaemonEvent`] broadcast channel.
 const EVENT_CHANNEL_CAPACITY: usize = 256;
+
+/// Keychain key prefix for cloud model provider API keys.
+const PROVIDER_KEY_PREFIX: &str = "provider_api_key:";
+
+fn provider_vault_key(provider: ProviderKind) -> String {
+    format!("{PROVIDER_KEY_PREFIX}{}", provider.as_str())
+}
+
+fn default_provider_key_store() -> Arc<dyn KeychainStore> {
+    #[cfg(test)]
+    {
+        Arc::new(InMemoryKeychain::new())
+    }
+    #[cfg(not(test))]
+    {
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            Arc::new(nirmata_egress::OsKeychain::new())
+        }
+        #[cfg(not(any(target_os = "macos", windows)))]
+        {
+            Arc::new(InMemoryKeychain::new())
+        }
+    }
+}
 
 /// Lifecycle state of a bot runtime.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -467,6 +496,10 @@ pub struct DaemonState {
     pub scheduler: Arc<Scheduler>,
     /// Optional root directory where bot folders are stored and newly created bots are scaffolded.
     pub bots_dir: RwLock<Option<PathBuf>>,
+    /// Daily UTC rolling spend and token usage tracker across all providers.
+    pub spend_tracker: SpendTracker,
+    /// Thread-safe secret store for cloud model provider API keys (never printed in `Debug`).
+    provider_key_store: Arc<dyn KeychainStore>,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -497,6 +530,7 @@ impl DaemonState {
         let (event_tx, _rx) = broadcast::channel(EVENT_CHANNEL_CAPACITY);
         let global_kill = KillHandle::new();
         let _global_kill_rx = global_kill.subscribe();
+        let provider_key_store = default_provider_key_store();
         Self {
             bots: RwLock::new(HashMap::new()),
             policy_engine,
@@ -513,7 +547,168 @@ impl DaemonState {
             event_tx,
             scheduler: Arc::new(Scheduler::new()),
             bots_dir: RwLock::new(None),
+            spend_tracker: SpendTracker::new(),
+            provider_key_store,
         }
+    }
+
+    /// Replaces the backing [`KeychainStore`] used for cloud model provider API keys.
+    #[must_use]
+    pub fn with_provider_key_store(mut self, store: Arc<dyn KeychainStore>) -> Self {
+        self.provider_key_store = store;
+        self
+    }
+
+    /// Configures an isolated [`InMemoryKeychain`] for provider API keys (recommended for tests
+    /// so the host OS keychain is never touched).
+    #[must_use]
+    pub fn with_in_memory_provider_keys(self) -> Self {
+        self.with_provider_key_store(Arc::new(InMemoryKeychain::new()))
+    }
+
+    /// Stores a cloud model provider API key in the secret vault (fail-closed against
+    /// `ProviderKind::Ollama` and empty/whitespace-only keys) and registers it for audit tape
+    /// redaction.
+    pub fn set_provider_key(
+        &self,
+        provider: ProviderKind,
+        api_key: &str,
+    ) -> Result<(), DaemonError> {
+        if !provider.requires_key() {
+            return Err(DaemonError::InvalidRequest(format!(
+                "provider '{}' does not accept an API key",
+                provider.as_str()
+            )));
+        }
+        let trimmed = api_key.trim();
+        if trimmed.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "api_key must not be empty".to_string(),
+            ));
+        }
+        let vault_key = provider_vault_key(provider);
+        self.provider_key_store
+            .set_secret(&vault_key, trimmed)
+            .map_err(|e| {
+                DaemonError::Internal(format!(
+                    "failed to store API key for provider '{}': {e}",
+                    provider.as_str()
+                ))
+            })?;
+        self.register_redaction_secret(trimmed)?;
+        Ok(())
+    }
+
+    /// Deletes a cloud model provider API key from the secret vault (idempotent).
+    pub fn delete_provider_key(&self, provider: ProviderKind) -> Result<(), DaemonError> {
+        if !provider.requires_key() {
+            return Err(DaemonError::InvalidRequest(format!(
+                "provider '{}' does not use an API key",
+                provider.as_str()
+            )));
+        }
+        let vault_key = provider_vault_key(provider);
+        self.provider_key_store
+            .delete_secret(&vault_key)
+            .map_err(|e| {
+                DaemonError::Internal(format!(
+                    "failed to delete API key for provider '{}': {e}",
+                    provider.as_str()
+                ))
+            })?;
+        Ok(())
+    }
+
+    /// Retrieves a stored cloud provider API key from the secret vault, if configured.
+    pub fn get_provider_key(&self, provider: ProviderKind) -> Result<Option<String>, DaemonError> {
+        if !provider.requires_key() {
+            return Ok(None);
+        }
+        let vault_key = provider_vault_key(provider);
+        self.provider_key_store
+            .get_secret(&vault_key)
+            .map_err(|e| {
+                DaemonError::Internal(format!(
+                    "failed to read API key for provider '{}': {e}",
+                    provider.as_str()
+                ))
+            })
+    }
+
+    /// Returns `true` if `provider` is configured (`Ollama` is always configured; cloud providers
+    /// require a non-empty key in the vault).
+    #[must_use]
+    pub fn is_provider_configured(&self, provider: ProviderKind) -> bool {
+        if !provider.requires_key() {
+            return true;
+        }
+        self.get_provider_key(provider)
+            .ok()
+            .flatten()
+            .is_some_and(|k| !k.trim().is_empty())
+    }
+
+    /// Validates and updates a bot's `[model]` configuration in memory and persists it to
+    /// `<bot_dir>/bot.toml` (fail-closed: validates before mutating state or disk).
+    pub fn update_bot_model(
+        &self,
+        bot_id: &str,
+        provider: ProviderKind,
+        model: &str,
+        endpoint: Option<&str>,
+        budget: ModelBudgetConfig,
+    ) -> Result<(ProviderKind, String, ModelBudgetConfig), DaemonError> {
+        let trimmed_model = model.trim();
+        if trimmed_model.is_empty() {
+            return Err(DaemonError::InvalidRequest(
+                "model must not be empty".to_string(),
+            ));
+        }
+
+        let bot_arc = self.get_bot(bot_id)?;
+        let (effective_model, updated_budget) = {
+            let mut bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+
+            let mut candidate = bot.folder.config.clone();
+            let provider_changed = candidate.model.provider != provider;
+            candidate.model.provider = provider;
+            candidate.model.model = trimmed_model.to_string();
+            candidate.model.windows_override = None;
+
+            if let Some(ep) = endpoint.map(str::trim).filter(|s| !s.is_empty()) {
+                candidate.model.endpoint = ep.to_string();
+            } else if provider_changed {
+                candidate.model.endpoint = provider.default_endpoint().to_string();
+            }
+
+            candidate.model.budget = ModelBudgetConfig {
+                daily_token_cap: budget.daily_token_cap,
+                daily_usd_cap: budget.daily_usd_cap,
+                escalation_provider: budget.escalation_provider,
+                escalation_model: budget
+                    .escalation_model
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            };
+
+            candidate.validate()?;
+
+            let toml_str = toml::to_string_pretty(&candidate).map_err(|e| {
+                DaemonError::Internal(format!("failed to serialize bot.toml: {e}"))
+            })?;
+            let config_path = bot.folder.root.join("bot.toml");
+            std::fs::write(&config_path, toml_str)?;
+
+            let effective = candidate.effective_model().to_string();
+            let saved_budget = candidate.model.budget.clone();
+            bot.folder.config = candidate;
+            (effective, saved_budget)
+        };
+
+        self.emit(DaemonEvent::BotsUpdated);
+        Ok((provider, effective_model, updated_budget))
     }
 
     /// Configures the root directory used when scaffolding and hot-loading new bots via `POST /api/bots`.

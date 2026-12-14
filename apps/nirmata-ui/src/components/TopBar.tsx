@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { OctagonX, RotateCcw, ShieldAlert, ShieldCheck } from "lucide-react";
+import {
+  OctagonX,
+  RotateCcw,
+  ShieldAlert,
+  ShieldCheck,
+  SlidersHorizontal,
+} from "lucide-react";
 import type {
   BotSummary,
   ConnectionState,
@@ -14,6 +20,8 @@ interface TopBarProps {
   health: HealthResponse | null;
   activeBot: BotSummary | null;
   tokensPerSec: number;
+  modelDrawerOpen: boolean;
+  onToggleModelDrawer: () => void;
   killingAll: boolean;
   revivingAll: boolean;
   onKillAll: () => void;
@@ -115,6 +123,8 @@ export function TopBar({
   connectionState,
   health,
   activeBot,
+  modelDrawerOpen,
+  onToggleModelDrawer,
   killingAll,
   revivingAll,
   onKillAll,
@@ -206,7 +216,7 @@ export function TopBar({
         {activeBot ? (
           <div
             className="topbar-active-context"
-            title={`${activeBot.name} · ${activeBot.model}`}
+            title={`${activeBot.name} · ${activeBot.provider ?? "ollama"}/${activeBot.model}`}
           >
             <span className="topbar-bot-name">{activeBot.name}</span>
             <span className="topbar-sep" aria-hidden="true">
@@ -220,6 +230,21 @@ export function TopBar({
       </div>
 
       <div className="topbar-right">
+        <button
+          type="button"
+          className={`topbar-models-btn ${
+            modelDrawerOpen ? "topbar-models-btn-active" : ""
+          }`}
+          onClick={onToggleModelDrawer}
+          aria-pressed={modelDrawerOpen}
+          title="Configure model providers, API key vault, and daily spend caps"
+        >
+          <SlidersHorizontal size={13} strokeWidth={1.6} aria-hidden="true" />
+          <span>Models</span>
+        </button>
+
+        <span className="topbar-divider" aria-hidden="true" />
+
         <div
           className={`sandbox-status ${sandbox.enforced ? "sandbox-enforced" : "sandbox-off"}`}
           title={sandbox.detail}

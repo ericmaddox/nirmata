@@ -24,8 +24,10 @@ pub use api::{
     CreateBotRequest, CreateScheduleRequest, CreateSnapshotResponse, DeleteMemoryResponse,
     DeleteScheduleResponse, GlobalKillResponse, GlobalResetResponse, HealthResponse, KillRequest,
     ListMemoryQuery, ListSchedulesQuery, ListSnapshotsResponse, MemorySearchResponse,
-    OvernightRunRequest, PromoteMemoryResponse, ReplayRequest, RollbackSnapshotResponse,
-    SearchMemoryQuery, ToggleScheduleRequest, ToggleSkillRequest, ToggleSkillResponse,
+    OvernightRunRequest, PromoteMemoryResponse, ProviderKeyResponse, ProviderStatusEntry,
+    ProvidersStatusResponse, ReplayRequest, RollbackSnapshotResponse, SearchMemoryQuery,
+    SetProviderKeyRequest, ToggleScheduleRequest, ToggleSkillRequest, ToggleSkillResponse,
+    UpdateBotModelRequest, UpdateBotModelResponse,
 };
 pub use error::DaemonError;
 pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};

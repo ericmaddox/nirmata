@@ -352,12 +352,13 @@ fn make_worker_config(allowed_paths: Vec<PathBuf>, enabled_tools: Vec<String>) -
             description: "Phase-0 eval fixture bot".to_string(),
         },
         model: ModelConfig {
-            provider: "ollama".to_string(),
+            provider: nirmata_core::ProviderKind::Ollama,
             endpoint: "http://127.0.0.1:11434".to_string(),
             model: "qwen3-coder:30b".to_string(),
             windows_override: Some("qwen3-coder:14b-q4".to_string()),
             pinned_digest: None,
             max_context_tokens: 131_072,
+            budget: nirmata_core::ModelBudgetConfig::default(),
         },
         tools: ToolsConfig {
             enabled: enabled_tools,

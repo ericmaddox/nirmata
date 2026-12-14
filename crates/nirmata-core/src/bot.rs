@@ -69,11 +69,90 @@ pub struct BotMetadata {
     pub description: String,
 }
 
+/// Supported model inference provider backends.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProviderKind {
+    /// Local Ollama / OpenAI-compatible server (no API key required).
+    #[default]
+    Ollama,
+    /// OpenAI cloud API (`https://api.openai.com/v1`).
+    #[serde(rename = "openai", alias = "open_ai")]
+    OpenAi,
+    /// Anthropic Messages API (`https://api.anthropic.com`).
+    Anthropic,
+    /// Google Gemini OpenAI-compatible API (`https://generativelanguage.googleapis.com/v1beta/openai`).
+    Gemini,
+}
+
+impl ProviderKind {
+    /// All supported providers in canonical display order.
+    pub const ALL: [Self; 4] = [Self::Ollama, Self::OpenAi, Self::Anthropic, Self::Gemini];
+
+    /// Returns the canonical wire/config string name for this provider.
+    #[must_use]
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            Self::Ollama => "ollama",
+            Self::OpenAi => "openai",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+        }
+    }
+
+    /// Parses a provider name case-insensitively, returning `None` if unrecognized.
+    #[must_use]
+    pub fn from_str_name(name: &str) -> Option<Self> {
+        match name.trim().to_ascii_lowercase().as_str() {
+            "ollama" => Some(Self::Ollama),
+            "openai" | "open_ai" => Some(Self::OpenAi),
+            "anthropic" => Some(Self::Anthropic),
+            "gemini" => Some(Self::Gemini),
+            _ => None,
+        }
+    }
+
+    /// Returns `true` if this provider requires an API key in the secret vault.
+    #[must_use]
+    pub const fn requires_key(&self) -> bool {
+        !matches!(self, Self::Ollama)
+    }
+
+    /// Returns the default base endpoint URL for this provider.
+    #[must_use]
+    pub const fn default_endpoint(&self) -> &'static str {
+        match self {
+            Self::Ollama => "http://127.0.0.1:11434/v1",
+            Self::OpenAi => "https://api.openai.com/v1",
+            Self::Anthropic => "https://api.anthropic.com",
+            Self::Gemini => "https://generativelanguage.googleapis.com/v1beta/openai",
+        }
+    }
+}
+
+/// Optional daily token/USD spend caps and cloud escalation routing for `[model.budget]`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ModelBudgetConfig {
+    /// Optional hard daily cap on total tokens (prompt + completion).
+    #[serde(default)]
+    pub daily_token_cap: Option<u64>,
+    /// Optional hard daily cap on estimated USD spend.
+    #[serde(default)]
+    pub daily_usd_cap: Option<f64>,
+    /// Optional escalation provider for hybrid local-to-cloud routing.
+    #[serde(default)]
+    pub escalation_provider: Option<ProviderKind>,
+    /// Optional escalation model identifier for hybrid local-to-cloud routing.
+    #[serde(default)]
+    pub escalation_model: Option<String>,
+}
+
 /// `[model]` section of `bot.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ModelConfig {
-    /// Model provider name (e.g., `ollama`, `lmstudio`, `openai_compat`).
-    pub provider: String,
+    /// Model provider backend (defaults to `ollama`).
+    #[serde(default)]
+    pub provider: ProviderKind,
     /// Endpoint URL for the model server.
     pub endpoint: String,
     /// Default model identifier.
@@ -87,6 +166,9 @@ pub struct ModelConfig {
     /// Maximum context tokens permitted for this bot. Must be > 0.
     #[serde(default = "default_max_context_tokens")]
     pub max_context_tokens: usize,
+    /// Optional daily spend/token caps and cloud escalation settings.
+    #[serde(default)]
+    pub budget: ModelBudgetConfig,
 }
 
 /// `[tools]` section of `bot.toml`.
@@ -155,7 +237,7 @@ impl Default for BudgetsConfig {
 }
 
 /// Complete parsed representation of `bot.toml`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotConfig {
     /// Bot identity and role metadata.
     pub bot: BotMetadata,
@@ -191,15 +273,17 @@ impl BotConfig {
                 "bot.name must not be empty".to_string(),
             ));
         }
-        if self.model.provider.trim().is_empty() {
-            return Err(CoreError::InvalidConfig(
-                "model.provider must not be empty".to_string(),
-            ));
-        }
         if self.model.endpoint.trim().is_empty() {
             return Err(CoreError::InvalidConfig(
                 "model.endpoint must not be empty".to_string(),
             ));
+        }
+        if let Some(usd_cap) = self.model.budget.daily_usd_cap {
+            if !usd_cap.is_finite() || usd_cap < 0.0 {
+                return Err(CoreError::InvalidConfig(
+                    "model.budget.daily_usd_cap must be a finite non-negative number".to_string(),
+                ));
+            }
         }
         if self.model.model.trim().is_empty() {
             return Err(CoreError::InvalidConfig(
@@ -934,5 +1018,95 @@ profile = "read_only"
                 "expected '{invalid}' to be rejected"
             );
         }
+    }
+
+    #[test]
+    fn provider_kind_round_trip_and_serde() {
+        assert_eq!(ProviderKind::default(), ProviderKind::Ollama);
+        for (kind, expected_str) in [
+            (ProviderKind::Ollama, "ollama"),
+            (ProviderKind::OpenAi, "openai"),
+            (ProviderKind::Anthropic, "anthropic"),
+            (ProviderKind::Gemini, "gemini"),
+        ] {
+            assert_eq!(kind.as_str(), expected_str);
+            assert_eq!(ProviderKind::from_str_name(expected_str), Some(kind));
+            assert_eq!(
+                ProviderKind::from_str_name(&expected_str.to_ascii_uppercase()),
+                Some(kind)
+            );
+            let json = serde_json::to_string(&kind).unwrap();
+            assert_eq!(json, format!("\"{expected_str}\""));
+            let back: ProviderKind = serde_json::from_str(&json).unwrap();
+            assert_eq!(back, kind);
+        }
+        assert_eq!(ProviderKind::from_str_name("open_ai"), Some(ProviderKind::OpenAi));
+        assert_eq!(ProviderKind::from_str_name("unknown"), None);
+        assert!(!ProviderKind::Ollama.requires_key());
+        assert!(ProviderKind::OpenAi.requires_key());
+        assert!(ProviderKind::Anthropic.requires_key());
+        assert!(ProviderKind::Gemini.requires_key());
+    }
+
+    #[test]
+    fn model_budget_defaults_and_cloud_config_round_trip() {
+        // Backward compatibility: omitting provider & budget defaults cleanly to Ollama + empty budget
+        let legacy_toml = r#"
+[bot]
+id = "legacy-1"
+name = "Legacy"
+role = "worker"
+
+[model]
+endpoint = "http://127.0.0.1:11434/v1"
+model = "llama3:8b"
+
+[permissions]
+profile = "read_only"
+"#;
+        let legacy = BotConfig::from_toml_str(legacy_toml).unwrap();
+        assert_eq!(legacy.model.provider, ProviderKind::Ollama);
+        assert_eq!(legacy.model.budget, ModelBudgetConfig::default());
+
+        // Full cloud + budget config
+        let cloud_toml = r#"
+[bot]
+id = "cloud-1"
+name = "Cloud Bot"
+role = "worker"
+
+[model]
+provider = "openai"
+endpoint = "https://api.openai.com/v1"
+model = "gpt-4o"
+
+[model.budget]
+daily_token_cap = 500000
+daily_usd_cap = 5.5
+escalation_provider = "anthropic"
+escalation_model = "claude-3-5-sonnet-20241022"
+
+[permissions]
+profile = "read_only"
+"#;
+        let cloud = BotConfig::from_toml_str(cloud_toml).unwrap();
+        assert_eq!(cloud.model.provider, ProviderKind::OpenAi);
+        assert_eq!(cloud.model.budget.daily_token_cap, Some(500_000));
+        assert_eq!(cloud.model.budget.daily_usd_cap, Some(5.5));
+        assert_eq!(
+            cloud.model.budget.escalation_provider,
+            Some(ProviderKind::Anthropic)
+        );
+        assert_eq!(
+            cloud.model.budget.escalation_model.as_deref(),
+            Some("claude-3-5-sonnet-20241022")
+        );
+
+        // Fail-closed: reject negative or NaN daily_usd_cap
+        let mut bad = cloud.clone();
+        bad.model.budget.daily_usd_cap = Some(-1.0);
+        assert!(matches!(bad.validate(), Err(CoreError::InvalidConfig(_))));
+        bad.model.budget.daily_usd_cap = Some(f64::NAN);
+        assert!(matches!(bad.validate(), Err(CoreError::InvalidConfig(_))));
     }
 }

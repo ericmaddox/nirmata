@@ -6,6 +6,7 @@ pub mod client;
 pub mod error;
 pub mod loop_breaker;
 pub mod mock;
+pub mod provider;
 pub mod repair;
 pub mod types;
 
@@ -19,6 +20,10 @@ pub use loop_breaker::{
     fingerprint_error, FailureSignature, LoopAction, LoopBreaker, DEFAULT_PREMISE_CHECK_THRESHOLD,
 };
 pub use mock::{MockModelClient, MockModelServer, ScriptedResponse};
+pub use provider::{
+    estimate_cost_usd, MultiProviderClient, ProviderEndpointConfig, ProviderSpend, SpendSnapshot,
+    SpendTracker, ANTHROPIC_VERSION,
+};
 pub use repair::{
     extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
     CONTENT_REPAIRED_CALL_PREFIX,

@@ -7,16 +7,17 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use nirmata_core::{
-    HandoffRequest, HandoffStatus, MemoryKind, MemoryProvenance, TaintState, TapeEventType,
-    TapeLog, TrustLevel,
+    BotConfig, HandoffRequest, HandoffStatus, MemoryKind, MemoryProvenance, ProviderKind,
+    TaintState, TapeEventType, TapeLog, TrustLevel,
 };
 use nirmata_daemon::{
     serve, BotKillResponse, BotMemoryResponse, BotResetResponse, BotSchedule, BotSessionResponse,
     BotStatus, BotSummary, BotTapeResponse, ClearTaintResponse, CreateSnapshotResponse,
     DaemonEvent, DaemonState, DeleteMemoryResponse, DeleteScheduleResponse, GlobalKillResponse,
     GlobalResetResponse, GoldenCase, HarvestedEvalResponse, HealthResponse, ListSnapshotsResponse,
-    MemorySearchResponse, MorningReport, PromoteMemoryResponse, ReplayReport,
-    RollbackSnapshotResponse, ToggleSkillResponse, TurnResult,
+    MemorySearchResponse, MorningReport, PromoteMemoryResponse, ProviderKeyResponse,
+    ProvidersStatusResponse, ReplayReport, RollbackSnapshotResponse, ToggleSkillResponse,
+    TurnResult, UpdateBotModelResponse,
 };
 use nirmata_model::{MockModelClient, MockModelServer, OpenAiLocalClient, ScriptedResponse, TokenUsage};
 use nirmata_policy::{PolicyEngine, ToolProposal};
@@ -2627,6 +2628,222 @@ async fn export_eval_harvests_tool_tape_event_and_passes_replay_suite_100_percen
         .filter(|e| e.event_type == TapeEventType::EvalCaseHarvested)
         .count();
     assert_eq!(harvested_events, 2);
+
+    server_handle.abort();
+}
+
+/// Phase 5: Hybrid local + cloud model routing, provider API key vault CRUD (without secret leak),
+/// and `PATCH /api/bots/{id}/model` persistence to `bot.toml`.
+#[tokio::test]
+async fn provider_keys_status_and_bot_model_routing_persist_without_secret_leak() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "router-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    let state = Arc::new(
+        DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(MockEnforcedSandbox),
+            Arc::new(MockModelClient::new(Vec::new())),
+        )
+        .with_in_memory_provider_keys(),
+    );
+    state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Initial GET /api/providers/status
+    let initial_status: ProvidersStatusResponse = http
+        .get(format!("{base}/api/providers/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial_status.total_tokens, 0);
+    assert_eq!(initial_status.total_usd, 0.0);
+    assert_eq!(initial_status.providers.len(), 4);
+    let ollama_entry = initial_status
+        .providers
+        .iter()
+        .find(|p| p.provider == ProviderKind::Ollama)
+        .unwrap();
+    assert!(ollama_entry.configured);
+    assert!(!ollama_entry.requires_key);
+    assert_eq!(ollama_entry.endpoint, "http://127.0.0.1:11434/v1");
+    let openai_entry = initial_status
+        .providers
+        .iter()
+        .find(|p| p.provider == ProviderKind::OpenAi)
+        .unwrap();
+    assert!(!openai_entry.configured);
+    assert!(openai_entry.requires_key);
+
+    // 2. Fail-closed rejections: ollama key and empty cloud key
+    let ollama_key_resp = http
+        .post(format!("{base}/api/providers/ollama/key"))
+        .json(&json!({ "api_key": "should-fail" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ollama_key_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    let empty_key_resp = http
+        .post(format!("{base}/api/providers/openai/key"))
+        .json(&json!({ "api_key": "   " }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(empty_key_resp.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // 3. POST /api/providers/openai/key stores key without echoing secret
+    let secret = "sk-test-openai-never-leak-987654321";
+    let set_resp = http
+        .post(format!("{base}/api/providers/openai/key"))
+        .json(&json!({ "api_key": secret }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(set_resp.status(), reqwest::StatusCode::OK);
+    let set_raw = set_resp.text().await.unwrap();
+    assert!(
+        !set_raw.contains(secret),
+        "POST /api/providers/openai/key must never echo secret"
+    );
+    let set_body: ProviderKeyResponse = serde_json::from_str(&set_raw).unwrap();
+    assert!(set_body.ok);
+    assert_eq!(set_body.provider, ProviderKind::OpenAi);
+    assert!(set_body.configured);
+
+    // 4. GET /api/providers/status shows configured: true with zero secret leak
+    let status_raw = http
+        .get(format!("{base}/api/providers/status"))
+        .send()
+        .await
+        .unwrap()
+        .text()
+        .await
+        .unwrap();
+    assert!(
+        !status_raw.contains(secret),
+        "GET /api/providers/status must never leak secret"
+    );
+    let status_after_set: ProvidersStatusResponse = serde_json::from_str(&status_raw).unwrap();
+    assert!(
+        status_after_set
+            .providers
+            .iter()
+            .find(|p| p.provider == ProviderKind::OpenAi)
+            .unwrap()
+            .configured
+    );
+
+    // 5. PATCH /api/bots/{id}/model updates provider/model/caps in memory and persists to bot.toml
+    let patch_resp = http
+        .patch(format!("{base}/api/bots/router-bot/model"))
+        .json(&json!({
+            "provider": "openai",
+            "model": "gpt-4o",
+            "daily_token_cap": 250000,
+            "daily_usd_cap": 12.5,
+            "escalation_provider": "anthropic",
+            "escalation_model": "claude-3-5-sonnet-20241022"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(patch_resp.status(), reqwest::StatusCode::OK);
+    let patched: UpdateBotModelResponse = patch_resp.json().await.unwrap();
+    assert!(patched.ok);
+    assert_eq!(patched.bot_id, "router-bot");
+    assert_eq!(patched.provider, ProviderKind::OpenAi);
+    assert_eq!(patched.model, "gpt-4o");
+    assert_eq!(patched.budget.daily_token_cap, Some(250_000));
+    assert_eq!(patched.budget.daily_usd_cap, Some(12.5));
+    assert_eq!(
+        patched.budget.escalation_provider,
+        Some(ProviderKind::Anthropic)
+    );
+    assert_eq!(
+        patched.budget.escalation_model.as_deref(),
+        Some("claude-3-5-sonnet-20241022")
+    );
+
+    // Verify GET /api/bots includes updated provider and budget
+    let bots: Vec<BotSummary> = http
+        .get(format!("{base}/api/bots"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let bot_summary = bots.iter().find(|b| b.id == "router-bot").unwrap();
+    assert_eq!(bot_summary.provider, ProviderKind::OpenAi);
+    assert_eq!(bot_summary.model, "gpt-4o");
+    assert_eq!(bot_summary.budget.daily_token_cap, Some(250_000));
+    assert_eq!(bot_summary.budget.daily_usd_cap, Some(12.5));
+
+    // Verify persistence to <bot_dir>/bot.toml on disk
+    let persisted_toml = fs::read_to_string(bot_dir.join("bot.toml")).unwrap();
+    let persisted_cfg = BotConfig::from_toml_str(&persisted_toml).unwrap();
+    assert_eq!(persisted_cfg.model.provider, ProviderKind::OpenAi);
+    assert_eq!(persisted_cfg.model.model, "gpt-4o");
+    assert_eq!(persisted_cfg.model.endpoint, "https://api.openai.com/v1");
+    assert_eq!(persisted_cfg.model.budget.daily_token_cap, Some(250_000));
+    assert_eq!(persisted_cfg.model.budget.daily_usd_cap, Some(12.5));
+    assert_eq!(
+        persisted_cfg.model.budget.escalation_provider,
+        Some(ProviderKind::Anthropic)
+    );
+    assert_eq!(
+        persisted_cfg.model.budget.escalation_model.as_deref(),
+        Some("claude-3-5-sonnet-20241022")
+    );
+
+    // 6. DELETE /api/providers/openai/key clears configured: false
+    let del_resp: ProviderKeyResponse = http
+        .delete(format!("{base}/api/providers/openai/key"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(del_resp.ok);
+    assert_eq!(del_resp.provider, ProviderKind::OpenAi);
+    assert!(!del_resp.configured);
+
+    let final_status: ProvidersStatusResponse = http
+        .get(format!("{base}/api/providers/status"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !final_status
+            .providers
+            .iter()
+            .find(|p| p.provider == ProviderKind::OpenAi)
+            .unwrap()
+            .configured
+    );
 
     server_handle.abort();
 }

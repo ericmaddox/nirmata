@@ -59,9 +59,24 @@ pub enum ModelError {
         actual: Option<String>,
     },
 
-    /// Context or execution budget exceeded.
-    #[error("budget exceeded: {0}")]
-    BudgetExceeded(String),
+    /// Daily token or USD spend budget exceeded (fail-closed).
+    #[error(
+        "model budget exceeded (spent_tokens={spent_tokens}, cap_tokens={cap_tokens:?}, spent_usd=${spent_usd:.6}, cap_usd={cap_usd:?})"
+    )]
+    BudgetExceeded {
+        /// Cumulative daily tokens spent so far.
+        spent_tokens: u64,
+        /// Configured daily token cap, if any.
+        cap_tokens: Option<u64>,
+        /// Cumulative daily estimated USD spent so far.
+        spent_usd: f64,
+        /// Configured daily USD cap, if any.
+        cap_usd: Option<f64>,
+    },
+
+    /// Required API key for a cloud model provider is missing from the secret vault.
+    #[error("missing API key for provider '{0}'")]
+    MissingProviderKey(String),
 
     /// Mock model server/client had no scripted responses left.
     #[error("mock model queue exhausted: {0}")]

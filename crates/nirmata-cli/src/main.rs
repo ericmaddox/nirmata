@@ -1090,12 +1090,13 @@ mod tests {
                 description: "Test".to_string(),
             },
             model: ModelConfig {
-                provider: "ollama".to_string(),
+                provider: nirmata_core::ProviderKind::Ollama,
                 endpoint: DEFAULT_MODEL_ENDPOINT.to_string(),
                 model: "qwen3-coder:30b".to_string(),
                 windows_override: None,
                 pinned_digest: Some("sha256:abc123".to_string()),
                 max_context_tokens: 32_768,
+                budget: nirmata_core::ModelBudgetConfig::default(),
             },
             tools: ToolsConfig {
                 enabled: vec!["file_read".to_string(), "shell".to_string()],
