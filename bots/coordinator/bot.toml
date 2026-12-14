@@ -16,13 +16,17 @@ enabled = [
     "file_read",
     "search_files",
     "handoff",
+    "web_search",
+    "web_fetch",
+    "browser_control",
     "tool_search",
 ]
 
 [permissions]
 profile = "lead_coordinator"
 allowed_paths = ["workspace"]
-network_allowlist = []
+allow_public_web = true
+network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org", "html.duckduckgo.com"]
 
 [budgets]
 max_steps_per_run = 30

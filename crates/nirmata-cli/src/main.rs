@@ -848,6 +848,13 @@ mod tests {
             .expect("workspace root");
         let bots_dir = workspace_root.join("bots");
 
+        let expected_allowlist = vec![
+            "docs.rs",
+            "crates.io",
+            "doc.rust-lang.org",
+            "html.duckduckgo.com",
+        ];
+
         let forge = BotFolder::load(bots_dir.join("forge"))
             .expect("starter bot bots/forge must load cleanly");
         assert_eq!(forge.config.bot.id, "forge");
@@ -864,8 +871,16 @@ mod tests {
                 "file_write",
                 "search_files",
                 "argv_exec",
+                "web_search",
+                "web_fetch",
+                "browser_control",
                 "tool_search",
             ]
+        );
+        assert!(forge.config.permissions.allow_public_web);
+        assert_eq!(
+            forge.config.permissions.network_allowlist,
+            expected_allowlist
         );
         assert!(forge
             .skills
@@ -887,7 +902,20 @@ mod tests {
         );
         assert_eq!(
             coordinator.config.tools.enabled,
-            vec!["file_read", "search_files", "handoff", "tool_search"]
+            vec![
+                "file_read",
+                "search_files",
+                "handoff",
+                "web_search",
+                "web_fetch",
+                "browser_control",
+                "tool_search",
+            ]
+        );
+        assert!(coordinator.config.permissions.allow_public_web);
+        assert_eq!(
+            coordinator.config.permissions.network_allowlist,
+            expected_allowlist
         );
         assert!(coordinator
             .skills
@@ -919,12 +947,7 @@ mod tests {
         assert!(scout.config.permissions.allow_public_web);
         assert_eq!(
             scout.config.permissions.network_allowlist,
-            vec![
-                "docs.rs",
-                "crates.io",
-                "doc.rust-lang.org",
-                "html.duckduckgo.com",
-            ]
+            expected_allowlist
         );
         assert!(scout
             .skills
@@ -952,10 +975,17 @@ mod tests {
                 "file_write",
                 "file_edit",
                 "search_files",
+                "web_search",
+                "web_fetch",
+                "browser_control",
                 "tool_search",
             ]
         );
-        assert!(loom.config.permissions.network_allowlist.is_empty());
+        assert!(loom.config.permissions.allow_public_web);
+        assert_eq!(
+            loom.config.permissions.network_allowlist,
+            expected_allowlist
+        );
         assert!(loom
             .skills
             .iter()

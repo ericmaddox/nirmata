@@ -1717,32 +1717,12 @@ async fn browser_tool_screenshot_streams_to_workbench_session_and_events() {
         .await
         .unwrap();
 
-    let token_id = match turn {
-        TurnResult::WaitingApproval {
-            token_id,
-            tool_name,
-            ..
-        } => {
-            assert_eq!(tool_name, "browser_control");
-            token_id
-        }
-        other => panic!("expected WaitingApproval for browser_control, got {other:?}"),
-    };
-
-    // Approve the tool execution -> executes MockBrowserDriver and completes the turn.
-    let approved_turn: TurnResult = http
-        .post(format!("{base}/api/approvals/{token_id}/approve"))
-        .send()
-        .await
-        .unwrap()
-        .json()
-        .await
-        .unwrap();
-    match approved_turn {
+    // Read-only `screenshot` is Tier-1 auto-allow (no approval fatigue), so it completes directly.
+    match turn {
         TurnResult::Completed { reply, .. } => {
             assert!(reply.contains("screenshot"));
         }
-        other => panic!("expected Completed after approval, got {other:?}"),
+        other => panic!("expected Tier-1 Completed for browser_control screenshot, got {other:?}"),
     }
 
     // 1. Verify GET /api/bots/web-scout/session exposes workbench.browser_screenshot_b64.

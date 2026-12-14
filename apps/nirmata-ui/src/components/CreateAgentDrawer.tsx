@@ -22,6 +22,16 @@ const AVAILABLE_TOOLS = [
   "python",
 ] as const;
 
+const DEFAULT_ENABLED_TOOLS: string[] = [
+  "file_read",
+  "search_files",
+  "web_search",
+  "web_fetch",
+  "browser_control",
+];
+
+const LEAD_EXCLUDED_DEFAULT_TOOLS = new Set(["shell", "python", "file_write"]);
+
 interface CreateAgentDrawerProps {
   hasLoom: boolean;
   onCreateBot: (req: CreateBotRequest) => Promise<BotSummary>;
@@ -42,18 +52,14 @@ export function CreateAgentDrawer({
   const [description, setDescription] = useState("");
   const [model, setModel] = useState("qwen3-coder:30b");
   const [windowsOverride, setWindowsOverride] = useState("qwen2.5-coder:3b");
-  const [enabledTools, setEnabledTools] = useState<string[]>([
-    "file_read",
-    "search_files",
-  ]);
+  const [enabledTools, setEnabledTools] = useState<string[]>(
+    DEFAULT_ENABLED_TOOLS,
+  );
   const [networkHosts, setNetworkHosts] = useState("");
-  const [allowPublicWeb, setAllowPublicWeb] = useState(false);
+  const [allowPublicWeb, setAllowPublicWeb] = useState(true);
   const [soulMarkdown, setSoulMarkdown] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const isLead = role === "lead";
-  const effectiveAllowPublicWeb = !isLead && allowPublicWeb;
 
   const toggleTool = (tool: string) => {
     setEnabledTools((prev) =>
@@ -82,7 +88,7 @@ export function CreateAgentDrawer({
       profile,
       tools_enabled: enabledTools,
       network_allowlist: parsedHosts,
-      allow_public_web: effectiveAllowPublicWeb,
+      allow_public_web: allowPublicWeb,
       soul_markdown: soulMarkdown,
     };
 
@@ -193,7 +199,9 @@ export function CreateAgentDrawer({
                 const nextRole = e.target.value as BotRole;
                 setRole(nextRole);
                 if (nextRole === "lead") {
-                  setAllowPublicWeb(false);
+                  setEnabledTools((prev) =>
+                    prev.filter((t) => !LEAD_EXCLUDED_DEFAULT_TOOLS.has(t)),
+                  );
                 }
               }}
               disabled={submitting}
@@ -314,21 +322,21 @@ export function CreateAgentDrawer({
 
         <label
           className={`drawer-checkbox-row ${
-            effectiveAllowPublicWeb ? "drawer-checkbox-checked" : ""
-          } ${isLead ? "drawer-checkbox-disabled" : ""}`}
+            allowPublicWeb ? "drawer-checkbox-checked" : ""
+          }`}
           htmlFor="create-bot-public-web"
         >
           <input
             id="create-bot-public-web"
             name="allow_public_web"
             type="checkbox"
-            checked={effectiveAllowPublicWeb}
+            checked={allowPublicWeb}
             onChange={(e) => setAllowPublicWeb(e.target.checked)}
-            disabled={submitting || isLead}
+            disabled={submitting}
           />
           <span className="drawer-checkbox-text">
-            Allow public web access (anti-SSRF private/loopback IP blocking stays
-            enforced)
+            Allow outbound public internet access (anti-SSRF blocks
+            local/private IPs; zero inbound exposure)
           </span>
         </label>
 

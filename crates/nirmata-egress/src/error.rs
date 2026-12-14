@@ -52,4 +52,18 @@ pub enum EgressError {
     /// OS keychain or secret store operation failed.
     #[error("keychain error: {0}")]
     Keychain(String),
+
+    /// Outbound egress request exceeded configured rate limits.
+    #[error("egress rate limited: {reason}")]
+    RateLimited {
+        /// Reason the request was rate limited.
+        reason: String,
+    },
+
+    /// Outbound egress request was blocked by data loss prevention (DLP) scanning.
+    #[error("outbound exfiltration blocked: {reason}")]
+    ExfiltrationBlocked {
+        /// Reason the request was blocked (never includes secret material).
+        reason: String,
+    },
 }

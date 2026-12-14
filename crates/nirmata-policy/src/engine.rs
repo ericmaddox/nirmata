@@ -188,22 +188,21 @@ impl PolicyEngine {
         let mut canonical_proposal = proposal.clone();
         canonical_proposal.resolved_paths = canonical_paths;
 
-        // 6. Enforce Lead bot role restrictions: read-only + handoff dispatch only.
-        if bot_config.bot.role == BotRole::Lead && risk != RiskClass::ReadOnly {
+        // 6. Enforce Lead bot role restrictions: read-only, handoff, and governed external research only.
+        if bot_config.bot.role == BotRole::Lead
+            && !matches!(risk, RiskClass::ReadOnly | RiskClass::External)
+        {
             return Ok(PolicyDecision::Deny {
                 reason: format!(
-                    "lead bot '{}' is denied {:?} tool '{}' (read-only and handoff only)",
+                    "lead bot '{}' is denied {:?} tool '{}' (read-only, handoff, and governed external research only)",
                     bot_config.bot.id, risk, proposal.tool_name
                 ),
             });
         }
 
         // 7. Evaluate PermissionProfile x RiskClass matrix.
-        enum BaseOutcome {
-            Allow,
-            Ask(String),
-            Deny(String),
-        }
+        let is_lead = bot_config.bot.role == BotRole::Lead
+            || bot_config.permissions.profile == PermissionProfile::LeadCoordinator;
 
         let base_outcome = match bot_config.permissions.profile {
             PermissionProfile::ReadOnly => match risk {
@@ -214,6 +213,13 @@ impl PolicyEngine {
             },
             PermissionProfile::LeadCoordinator => match risk {
                 RiskClass::ReadOnly => BaseOutcome::Allow,
+                RiskClass::External => evaluate_external_action(
+                    bot_config,
+                    &tool_norm,
+                    &canonical_proposal,
+                    true,
+                    false,
+                ),
                 other => BaseOutcome::Deny(format!(
                     "profile 'lead_coordinator' denies {other:?} action ({classification_reason})"
                 )),
@@ -223,82 +229,26 @@ impl PolicyEngine {
                 RiskClass::Destructive => BaseOutcome::Ask(format!(
                     "destructive action requires human approval: {classification_reason}"
                 )),
-                RiskClass::External => {
-                    if bot_config.permissions.allow_public_web {
-                        BaseOutcome::Ask(format!(
-                            "external web/browser action '{tool_norm}' (allow_public_web=true) requires human approval"
-                        ))
-                    } else if tool_norm == "web_search" {
-                        let search_provider_allowed = is_host_allowed(
-                            "html.duckduckgo.com",
-                            &bot_config.permissions.network_allowlist,
-                        ) || is_host_allowed(
-                            "html.duckduckgo.com:443",
-                            &bot_config.permissions.network_allowlist,
-                        ) || is_host_allowed(
-                            "api.search.brave.com",
-                            &bot_config.permissions.network_allowlist,
-                        ) || is_host_allowed(
-                            "api.search.brave.com:443",
-                            &bot_config.permissions.network_allowlist,
-                        );
-                        if search_provider_allowed {
-                            BaseOutcome::Ask(
-                                "external web_search via allowlisted search provider requires human approval"
-                                    .to_string(),
-                            )
-                        } else {
-                            BaseOutcome::Deny(
-                                "web_search denied: neither 'html.duckduckgo.com' nor 'api.search.brave.com' is in network_allowlist and allow_public_web is false"
-                                    .to_string(),
-                            )
-                        }
-                    } else if tool_norm == "browser_control"
-                        && is_browser_non_navigate_action(&canonical_proposal)
-                    {
-                        if !bot_config.permissions.network_allowlist.is_empty() {
-                            BaseOutcome::Ask(
-                                "browser_control interactive action requires human approval"
-                                    .to_string(),
-                            )
-                        } else {
-                            BaseOutcome::Deny(
-                                "browser_control denied: network_allowlist is empty and allow_public_web is false"
-                                    .to_string(),
-                            )
-                        }
-                    } else {
-                        let target_host = extract_target_host(&canonical_proposal);
-                        match target_host {
-                            Some(ref host)
-                                if is_host_allowed(
-                                    host,
-                                    &bot_config.permissions.network_allowlist,
-                                ) =>
-                            {
-                                BaseOutcome::Ask(format!(
-                                    "external access to allowlisted host '{host}' requires human approval"
-                                ))
-                            }
-                            Some(host) => BaseOutcome::Deny(format!(
-                                "external host '{host}' is not in network_allowlist"
-                            )),
-                            None => BaseOutcome::Deny(
-                                "external action without verifiable allowlisted host is denied (fail-closed)"
-                                    .to_string(),
-                            ),
-                        }
-                    }
-                }
+                RiskClass::External => evaluate_external_action(
+                    bot_config,
+                    &tool_norm,
+                    &canonical_proposal,
+                    is_lead,
+                    false,
+                ),
             },
             PermissionProfile::PowerUser => match risk {
                 RiskClass::ReadOnly | RiskClass::Write => BaseOutcome::Allow,
                 RiskClass::Destructive => BaseOutcome::Ask(format!(
                     "destructive action requires human approval: {classification_reason}"
                 )),
-                RiskClass::External => BaseOutcome::Ask(format!(
-                    "external action requires human approval: {classification_reason}"
-                )),
+                RiskClass::External => evaluate_external_action(
+                    bot_config,
+                    &tool_norm,
+                    &canonical_proposal,
+                    is_lead,
+                    true,
+                ),
             },
         };
 
@@ -430,6 +380,195 @@ fn classify_tool_proposal(
             format!("unrecognized tool '{other}' classified as destructive (fail-closed)"),
         )),
     }
+}
+
+/// Internal policy evaluation outcome prior to repaired-call re-approval and token handling.
+enum BaseOutcome {
+    Allow,
+    Ask(String),
+    Deny(String),
+}
+
+/// Evaluates `RiskClass::External` actions using Tier-1 (auto-allow) vs. Tier-2 (`Ask`) rules.
+fn evaluate_external_action(
+    bot_config: &BotConfig,
+    tool_norm: &str,
+    proposal: &ToolProposal,
+    is_lead: bool,
+    is_power_user: bool,
+) -> BaseOutcome {
+    let allow_public_web = bot_config.permissions.allow_public_web;
+    let allowlist = &bot_config.permissions.network_allowlist;
+
+    if tool_norm == "web_search" {
+        let search_provider_allowed = is_host_allowed("html.duckduckgo.com", allowlist)
+            || is_host_allowed("html.duckduckgo.com:443", allowlist)
+            || is_host_allowed("api.search.brave.com", allowlist)
+            || is_host_allowed("api.search.brave.com:443", allowlist);
+        if allow_public_web || search_provider_allowed {
+            return BaseOutcome::Allow;
+        }
+        if is_power_user {
+            return BaseOutcome::Ask(
+                "external web_search requires human approval (power_user)".to_string(),
+            );
+        }
+        return BaseOutcome::Deny(
+            "web_search denied: neither 'html.duckduckgo.com' nor 'api.search.brave.com' is in network_allowlist and allow_public_web is false"
+                .to_string(),
+        );
+    }
+
+    if tool_norm == "browser_control" {
+        if is_read_only_browser_action(proposal) {
+            if allow_public_web || !allowlist.is_empty() {
+                return BaseOutcome::Allow;
+            }
+            if is_power_user {
+                return BaseOutcome::Ask(
+                    "browser_control read-only action requires human approval (power_user)"
+                        .to_string(),
+                );
+            }
+            return BaseOutcome::Deny(
+                "browser_control denied: network_allowlist is empty and allow_public_web is false"
+                    .to_string(),
+            );
+        }
+
+        if is_browser_non_navigate_action(proposal) {
+            if allow_public_web || !allowlist.is_empty() || is_power_user {
+                return BaseOutcome::Ask(
+                    "browser_control state-changing action requires human approval".to_string(),
+                );
+            }
+            return BaseOutcome::Deny(
+                "browser_control denied: network_allowlist is empty and allow_public_web is false"
+                    .to_string(),
+            );
+        }
+
+        let target_host = extract_target_host(proposal);
+        return match target_host {
+            Some(ref host) if is_host_allowed(host, allowlist) => BaseOutcome::Ask(format!(
+                "browser_control navigate to allowlisted host '{host}' requires human approval"
+            )),
+            Some(ref host) if allow_public_web => BaseOutcome::Ask(format!(
+                "browser_control navigate to public-web host '{host}' requires human approval"
+            )),
+            None if allow_public_web => BaseOutcome::Ask(
+                "browser_control action (allow_public_web=true) requires human approval"
+                    .to_string(),
+            ),
+            _ if is_power_user => BaseOutcome::Ask(
+                "external browser_control action requires human approval".to_string(),
+            ),
+            Some(host) => BaseOutcome::Deny(format!(
+                "external host '{host}' is not in network_allowlist"
+            )),
+            None => BaseOutcome::Deny(
+                "external action without verifiable allowlisted host is denied (fail-closed)"
+                    .to_string(),
+            ),
+        };
+    }
+
+    let read_only_http = is_read_only_http_method(proposal);
+    if !read_only_http {
+        if is_lead {
+            return BaseOutcome::Deny(format!(
+                "lead coordinator denies non-GET HTTP write via '{tool_norm}'"
+            ));
+        }
+        let target_host = extract_target_host(proposal);
+        return match target_host {
+            Some(ref host) if is_host_allowed(host, allowlist) => BaseOutcome::Ask(format!(
+                "non-GET HTTP request to allowlisted host '{host}' requires human approval"
+            )),
+            Some(ref host) if allow_public_web => BaseOutcome::Ask(format!(
+                "non-GET HTTP request to public-web host '{host}' requires human approval"
+            )),
+            None if allow_public_web => BaseOutcome::Ask(format!(
+                "non-GET HTTP request via '{tool_norm}' (allow_public_web=true) requires human approval"
+            )),
+            _ if is_power_user => BaseOutcome::Ask(format!(
+                "non-GET HTTP request via '{tool_norm}' requires human approval"
+            )),
+            Some(host) => BaseOutcome::Deny(format!(
+                "external host '{host}' is not in network_allowlist"
+            )),
+            None => BaseOutcome::Deny(
+                "external action without verifiable allowlisted host is denied (fail-closed)"
+                    .to_string(),
+            ),
+        };
+    }
+
+    let target_host = extract_target_host(proposal);
+    match target_host {
+        Some(ref host) if is_host_allowed(host, allowlist) => {
+            if matches!(tool_norm, "web_fetch" | "http_get" | "fetch") {
+                BaseOutcome::Allow
+            } else {
+                BaseOutcome::Ask(format!(
+                    "external access to allowlisted host '{host}' requires human approval"
+                ))
+            }
+        }
+        Some(ref host) if allow_public_web => BaseOutcome::Ask(format!(
+            "external fetch to public-web host '{host}' (not in network_allowlist) requires human approval"
+        )),
+        None if allow_public_web => BaseOutcome::Ask(format!(
+            "external web action '{tool_norm}' (allow_public_web=true) requires human approval"
+        )),
+        _ if is_power_user => BaseOutcome::Ask(format!(
+            "external action '{tool_norm}' requires human approval"
+        )),
+        Some(host) => BaseOutcome::Deny(format!(
+            "external host '{host}' is not in network_allowlist"
+        )),
+        None => BaseOutcome::Deny(
+            "external action without verifiable allowlisted host is denied (fail-closed)"
+                .to_string(),
+        ),
+    }
+}
+
+/// Returns `true` if `raw_args.get("method")` is absent/null or `"GET"` / `"HEAD"` (case-insensitive),
+/// and the tool is not explicitly a mutating HTTP tool like `http_post`.
+fn is_read_only_http_method(proposal: &ToolProposal) -> bool {
+    if proposal.tool_name.trim().eq_ignore_ascii_case("http_post") {
+        return false;
+    }
+    match proposal
+        .raw_args
+        .as_object()
+        .and_then(|obj| obj.get("method"))
+    {
+        None | Some(serde_json::Value::Null) => true,
+        Some(serde_json::Value::String(method)) => {
+            let upper = method.trim().to_ascii_uppercase();
+            upper.is_empty() || upper == "GET" || upper == "HEAD"
+        }
+        Some(_) => false,
+    }
+}
+
+/// Returns `true` for read-only `browser_control` observation actions
+/// (`snapshot`, `get_text`, `scroll`, `screenshot`); `false` for `navigate`, `click`, `type_text`, or unknown actions.
+fn is_read_only_browser_action(proposal: &ToolProposal) -> bool {
+    proposal
+        .raw_args
+        .as_object()
+        .and_then(|obj| obj.get("action"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_ascii_lowercase())
+        .is_some_and(|action| {
+            matches!(
+                action.as_str(),
+                "snapshot" | "get_text" | "scroll" | "screenshot"
+            )
+        })
 }
 
 /// Returns `true` if `proposal` is a non-navigate `browser_control` action
@@ -831,13 +970,13 @@ mod tests {
             "w1",
             BotRole::Worker,
             PermissionProfile::WorkspaceWriter,
-            vec!["http_get"],
+            vec!["http_get", "web_fetch"],
             vec![workspace],
             vec!["docs.rs", "crates.io:443"],
         );
         let engine = PolicyEngine::new();
 
-        // Allowlisted host -> Ask
+        // Tier 1: read-only GET to allowlisted host -> Allow
         let allowed_req = ToolProposal {
             tool_name: "http_get".to_string(),
             argv: None,
@@ -845,9 +984,22 @@ mod tests {
             raw_args: json!({"url": "https://docs.rs/serde/latest"}),
             is_repaired: false,
         };
-        assert!(engine.evaluate(&cfg, &bot_dir, &allowed_req, true, None).is_ask());
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &allowed_req, true, None),
+            PolicyDecision::Allow
+        );
 
-        // Non-allowlisted host -> Deny
+        // Tier 2: non-GET (POST) to allowlisted host -> Ask
+        let post_req = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://docs.rs/api", "method": "POST"}),
+            is_repaired: false,
+        };
+        assert!(engine.evaluate(&cfg, &bot_dir, &post_req, true, None).is_ask());
+
+        // Non-allowlisted host (allow_public_web=false) -> Deny
         let denied_req = ToolProposal {
             tool_name: "http_get".to_string(),
             argv: None,
@@ -937,7 +1089,7 @@ mod tests {
     }
 
     #[test]
-    fn workspace_writer_allow_public_web_returns_ask_for_web_search_and_browser_control() {
+    fn workspace_writer_allow_public_web_tier1_auto_allow_vs_tier2_ask() {
         let (_tmp, workspace, bot_dir) = setup_dirs();
         let mut cfg = make_bot_config(
             "w1",
@@ -945,11 +1097,12 @@ mod tests {
             PermissionProfile::WorkspaceWriter,
             vec!["web_search", "browser_control", "web_fetch"],
             vec![workspace],
-            vec![],
+            vec!["docs.rs"],
         );
         cfg.permissions.allow_public_web = true;
         let engine = PolicyEngine::new();
 
+        // Tier 1: web_search with allow_public_web=true -> Allow
         let search_prop = ToolProposal {
             tool_name: "web_search".to_string(),
             argv: None,
@@ -957,12 +1110,71 @@ mod tests {
             raw_args: json!({"query": "rust tokio tutorial"}),
             is_repaired: false,
         };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &search_prop, true, None),
+            PolicyDecision::Allow
+        );
+
+        // Repaired Tier-1 call STILL re-triggers Ask!
+        let mut repaired_search = search_prop.clone();
+        repaired_search.is_repaired = true;
         assert!(
             engine
-                .evaluate(&cfg, &bot_dir, &search_prop, true, None)
+                .evaluate(&cfg, &bot_dir, &repaired_search, true, None)
                 .is_ask()
         );
 
+        // Tier 1: web_fetch GET/HEAD to allowlisted host -> Allow
+        for method in [None, Some("get"), Some("HEAD")] {
+            let raw_args = match method {
+                Some(m) => json!({"url": "https://docs.rs/tokio", "method": m}),
+                None => json!({"url": "https://docs.rs/tokio"}),
+            };
+            let fetch_allow = ToolProposal {
+                tool_name: "web_fetch".to_string(),
+                argv: None,
+                resolved_paths: vec![],
+                raw_args,
+                is_repaired: false,
+            };
+            assert_eq!(
+                engine.evaluate(&cfg, &bot_dir, &fetch_allow, true, None),
+                PolicyDecision::Allow
+            );
+        }
+
+        // Tier 2: web_fetch to public-web host NOT in network_allowlist -> Ask
+        let fetch_public = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://example.org/docs"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &fetch_public, true, None)
+                .is_ask()
+        );
+
+        // Tier 2: non-GET web_fetch (POST/PUT/PATCH/DELETE) -> Ask
+        for method in ["POST", "PUT", "PATCH", "DELETE"] {
+            let fetch_write = ToolProposal {
+                tool_name: "web_fetch".to_string(),
+                argv: None,
+                resolved_paths: vec![],
+                raw_args: json!({"url": "https://docs.rs/submit", "method": method}),
+                is_repaired: false,
+            };
+            assert!(
+                engine
+                    .evaluate(&cfg, &bot_dir, &fetch_write, true, None)
+                    .is_ask(),
+                "expected Ask for web_fetch method '{method}'"
+            );
+        }
+
+        // Tier 2: browser_control navigate (even to allowlisted host) -> Ask
         let nav_prop = ToolProposal {
             tool_name: "browser_control".to_string(),
             argv: None,
@@ -976,14 +1188,24 @@ mod tests {
                 .is_ask()
         );
 
-        for action in [
-            "snapshot",
-            "click",
-            "type_text",
-            "scroll",
-            "get_text",
-            "screenshot",
-        ] {
+        // Tier 1: read-only browser_control actions -> Allow
+        for action in ["snapshot", "get_text", "scroll", "screenshot"] {
+            let prop = ToolProposal {
+                tool_name: "browser_control".to_string(),
+                argv: None,
+                resolved_paths: vec![],
+                raw_args: json!({"action": action}),
+                is_repaired: false,
+            };
+            assert_eq!(
+                engine.evaluate(&cfg, &bot_dir, &prop, true, None),
+                PolicyDecision::Allow,
+                "expected Allow for read-only browser_control action '{action}'"
+            );
+        }
+
+        // Tier 2: state-changing browser_control actions -> Ask
+        for action in ["click", "type_text"] {
             let prop = ToolProposal {
                 tool_name: "browser_control".to_string(),
                 argv: None,
@@ -993,7 +1215,7 @@ mod tests {
             };
             assert!(
                 engine.evaluate(&cfg, &bot_dir, &prop, true, None).is_ask(),
-                "expected Ask for browser_control action '{action}' when allow_public_web=true"
+                "expected Ask for state-changing browser_control action '{action}'"
             );
         }
     }
@@ -1037,8 +1259,8 @@ mod tests {
                 .is_deny()
         );
 
-        // 2. Allowlist with docs.rs only -> non-navigate browser_control Ask, navigate to docs.rs Ask,
-        //    navigate to evil.com Deny, web_search Deny
+        // 2. Allowlist with docs.rs only -> read-only snapshot Allow, click Ask,
+        //    navigate to docs.rs Ask, navigate to evil.com Deny, web_search Deny
         let docs_cfg = make_bot_config(
             "w1",
             BotRole::Worker,
@@ -1047,9 +1269,20 @@ mod tests {
             vec![workspace.clone()],
             vec!["docs.rs"],
         );
+        assert_eq!(
+            engine.evaluate(&docs_cfg, &bot_dir, &snap_prop, true, None),
+            PolicyDecision::Allow
+        );
+        let click_prop = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "click", "selector": "#submit"}),
+            is_repaired: false,
+        };
         assert!(
             engine
-                .evaluate(&docs_cfg, &bot_dir, &snap_prop, true, None)
+                .evaluate(&docs_cfg, &bot_dir, &click_prop, true, None)
                 .is_ask()
         );
         let nav_ok = ToolProposal {
@@ -1082,7 +1315,7 @@ mod tests {
                 .is_deny()
         );
 
-        // 3. Allowlist with html.duckduckgo.com or api.search.brave.com -> web_search Ask
+        // 3. Allowlist with html.duckduckgo.com or api.search.brave.com -> Tier-1 web_search Allow
         for provider in ["html.duckduckgo.com", "api.search.brave.com"] {
             let search_cfg = make_bot_config(
                 "w1",
@@ -1092,12 +1325,235 @@ mod tests {
                 vec![workspace.clone()],
                 vec![provider],
             );
-            assert!(
-                engine
-                    .evaluate(&search_cfg, &bot_dir, &search_prop, true, None)
-                    .is_ask(),
-                "expected Ask for web_search with allowlisted provider '{provider}'"
+            assert_eq!(
+                engine.evaluate(&search_cfg, &bot_dir, &search_prop, true, None),
+                PolicyDecision::Allow,
+                "expected Allow for web_search with allowlisted provider '{provider}'"
             );
         }
+    }
+
+    #[test]
+    fn lead_bot_allows_governed_web_research_and_still_denies_write_shell_python_destructive() {
+        let (_tmp, workspace, bot_dir) = setup_dirs();
+        let mut cfg = make_bot_config(
+            "coordinator",
+            BotRole::Lead,
+            PermissionProfile::LeadCoordinator,
+            vec![
+                "file_read",
+                "handoff",
+                "web_search",
+                "web_fetch",
+                "browser_control",
+                "file_write",
+                "delete_file",
+            ],
+            vec![workspace.clone()],
+            vec!["docs.rs", "html.duckduckgo.com"],
+        );
+        cfg.permissions.allow_public_web = true;
+        let engine = PolicyEngine::new();
+
+        // Tier 1: web_search -> Allow
+        let search_prop = ToolProposal {
+            tool_name: "web_search".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"query": "rust async book"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &search_prop, true, None),
+            PolicyDecision::Allow
+        );
+
+        // Tier 1: web_fetch GET to allowlisted host -> Allow
+        let fetch_allow = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://docs.rs/serde"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &fetch_allow, true, None),
+            PolicyDecision::Allow
+        );
+
+        // Tier 2: web_fetch GET to public-web host -> Ask
+        let fetch_public = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://example.com/article"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &fetch_public, true, None)
+                .is_ask()
+        );
+
+        // LeadCoordinator strictly denies non-GET HTTP writes!
+        let fetch_post = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://docs.rs/api", "method": "POST"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &fetch_post, true, None)
+                .is_deny()
+        );
+
+        // Tier 1: read-only browser_control -> Allow; Tier 2: navigate / click -> Ask
+        let snap = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "snapshot"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &snap, true, None),
+            PolicyDecision::Allow
+        );
+        let nav = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "navigate", "url": "https://docs.rs/tokio"}),
+            is_repaired: false,
+        };
+        assert!(engine.evaluate(&cfg, &bot_dir, &nav, true, None).is_ask());
+        let click = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "click"}),
+            is_repaired: false,
+        };
+        assert!(engine.evaluate(&cfg, &bot_dir, &click, true, None).is_ask());
+
+        // Lead strictly denies file_write, delete_file, shell, python
+        let write_prop = ToolProposal {
+            tool_name: "file_write".to_string(),
+            argv: None,
+            resolved_paths: vec![workspace.join("main.rs")],
+            raw_args: json!({"path": "main.rs", "content": "x"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &write_prop, true, None)
+                .is_deny()
+        );
+
+        let del_prop = ToolProposal {
+            tool_name: "delete_file".to_string(),
+            argv: None,
+            resolved_paths: vec![workspace.join("main.rs")],
+            raw_args: json!({"path": "main.rs"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &del_prop, true, None)
+                .is_deny()
+        );
+
+        for forbidden in ["shell", "python"] {
+            let prop = ToolProposal {
+                tool_name: forbidden.to_string(),
+                argv: Some(vec!["ls".to_string()]),
+                resolved_paths: vec![workspace.clone()],
+                raw_args: json!({"cmd": "ls"}),
+                is_repaired: false,
+            };
+            assert!(
+                engine.evaluate(&cfg, &bot_dir, &prop, true, None).is_deny(),
+                "expected Deny for Lead bot calling '{forbidden}'"
+            );
+        }
+    }
+
+    #[test]
+    fn power_user_external_tier1_auto_allow_vs_tier2_ask() {
+        let (_tmp, workspace, bot_dir) = setup_dirs();
+        let mut cfg = make_bot_config(
+            "pu-1",
+            BotRole::Worker,
+            PermissionProfile::PowerUser,
+            vec!["web_search", "web_fetch", "browser_control"],
+            vec![workspace],
+            vec!["docs.rs"],
+        );
+        cfg.permissions.allow_public_web = true;
+        let engine = PolicyEngine::new();
+
+        let search_prop = ToolProposal {
+            tool_name: "web_search".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"query": "rust"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &search_prop, true, None),
+            PolicyDecision::Allow
+        );
+
+        let fetch_get = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://docs.rs/serde"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &fetch_get, true, None),
+            PolicyDecision::Allow
+        );
+
+        let fetch_post = ToolProposal {
+            tool_name: "web_fetch".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"url": "https://docs.rs/serde", "method": "POST"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &fetch_post, true, None)
+                .is_ask()
+        );
+
+        let snap = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "get_text"}),
+            is_repaired: false,
+        };
+        assert_eq!(
+            engine.evaluate(&cfg, &bot_dir, &snap, true, None),
+            PolicyDecision::Allow
+        );
+
+        let type_text = ToolProposal {
+            tool_name: "browser_control".to_string(),
+            argv: None,
+            resolved_paths: vec![],
+            raw_args: json!({"action": "type_text", "text": "hello"}),
+            is_repaired: false,
+        };
+        assert!(
+            engine
+                .evaluate(&cfg, &bot_dir, &type_text, true, None)
+                .is_ask()
+        );
     }
 }

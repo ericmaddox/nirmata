@@ -3,7 +3,7 @@
 
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
@@ -16,6 +16,7 @@ use tracing::{debug, info, warn};
 use url::Url;
 
 use crate::allowlist::{normalize_host, HostAllowlist};
+use crate::dlp::{scan_outbound_request, EgressRateLimiter, DEFAULT_MAX_OUTBOUND_BODY_BYTES};
 use crate::error::EgressError;
 use crate::vault::SecretVault;
 
@@ -62,7 +63,7 @@ impl EgressResponse {
 pub struct EgressClient {
     allowlist: Arc<HostAllowlist>,
     vault: Arc<SecretVault>,
-    http: reqwest::Client,
+    rate_limiter: Arc<EgressRateLimiter>,
 }
 
 impl EgressClient {
@@ -76,12 +77,18 @@ impl EgressClient {
         allowlist: Arc<HostAllowlist>,
         vault: Arc<SecretVault>,
     ) -> Result<Self, EgressError> {
-        let http = build_upstream_http_client()?;
         Ok(Self {
             allowlist,
             vault,
-            http,
+            rate_limiter: Arc::new(EgressRateLimiter::default()),
         })
+    }
+
+    /// Replaces the sliding-window rate limiter used by this client.
+    #[must_use]
+    pub fn with_rate_limiter(mut self, rate_limiter: Arc<EgressRateLimiter>) -> Self {
+        self.rate_limiter = rate_limiter;
+        self
     }
 
     /// Returns a reference to the underlying allowlist.
@@ -141,10 +148,43 @@ impl EgressClient {
             });
         }
 
+        if let Err(err) = self.rate_limiter.check_and_record(&target_host) {
+            warn!(
+                decision = "deny",
+                method = %parsed_method,
+                target_host = %target_host,
+                target_port = ?target_port,
+                reason = %err,
+                "egress client rate-limited outbound request"
+            );
+            return Err(err);
+        }
+
+        let vault_secrets = self.vault.all_secret_values();
+        if let Err(err) = scan_outbound_request(
+            method,
+            url,
+            headers,
+            body,
+            &vault_secrets,
+            DEFAULT_MAX_OUTBOUND_BODY_BYTES,
+        ) {
+            warn!(
+                decision = "deny",
+                method = %parsed_method,
+                target_host = %target_host,
+                target_port = ?target_port,
+                reason = %err,
+                "egress client blocked outbound request via DLP"
+            );
+            return Err(err);
+        }
+
         let effective_port = target_port.ok_or_else(|| {
             EgressError::InvalidUrl(format!("could not determine port for URL '{url}'"))
         })?;
-        resolve_and_validate_addrs(&self.allowlist, &target_host, effective_port).await?;
+        let validated_addrs =
+            resolve_and_validate_addrs(&self.allowlist, &target_host, effective_port).await?;
 
         let mut header_map = HeaderMap::new();
         for (name, value) in headers {
@@ -171,8 +211,8 @@ impl EgressClient {
             "egress client forwarding request"
         );
 
-        let mut req_builder = self
-            .http
+        let pinned_http = build_pinned_http_client(&target_host, &validated_addrs)?;
+        let mut req_builder = pinned_http
             .request(parsed_method, parsed_url)
             .headers(header_map);
         if let Some(body_bytes) = body {
@@ -201,21 +241,29 @@ impl EgressClient {
 }
 
 /// Local loopback HTTP/HTTPS (`CONNECT`) egress proxy enforcing a strict named-host
-/// allowlist and host-scoped secret vault injection.
+/// allowlist, sliding-window rate limits, outbound DLP scanning, and host-scoped secret
+/// vault injection.
 pub struct EgressProxy {
     local_addr: SocketAddr,
     allowlist: Arc<HostAllowlist>,
     vault: Arc<SecretVault>,
+    rate_limiter: Arc<RwLock<Arc<EgressRateLimiter>>>,
     shutdown_tx: watch::Sender<bool>,
     accept_task: Option<JoinHandle<()>>,
 }
 
 impl std::fmt::Debug for EgressProxy {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let limiter = self
+            .rate_limiter
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()));
         f.debug_struct("EgressProxy")
             .field("local_addr", &self.local_addr)
             .field("allowlist", &self.allowlist)
             .field("vault", &self.vault)
+            .field("rate_limiter", &limiter)
             .finish()
     }
 }
@@ -233,11 +281,12 @@ impl EgressProxy {
     ) -> Result<Self, EgressError> {
         let listener = TcpListener::bind("127.0.0.1:0").await?;
         let local_addr = listener.local_addr()?;
-        let http = build_upstream_http_client()?;
+        let rate_limiter = Arc::new(RwLock::new(Arc::new(EgressRateLimiter::default())));
         let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
         let allowlist_clone = Arc::clone(&allowlist);
         let vault_clone = Arc::clone(&vault);
+        let rate_limiter_clone = Arc::clone(&rate_limiter);
 
         let accept_task = tokio::spawn(async move {
             loop {
@@ -252,9 +301,12 @@ impl EgressProxy {
                             Ok((stream, peer_addr)) => {
                                 let allowlist = Arc::clone(&allowlist_clone);
                                 let vault = Arc::clone(&vault_clone);
-                                let http = http.clone();
+                                let limiter = rate_limiter_clone
+                                    .read()
+                                    .map(|g| Arc::clone(&g))
+                                    .unwrap_or_else(|e| Arc::clone(&e.into_inner()));
                                 tokio::spawn(async move {
-                                    if let Err(err) = handle_connection(stream, allowlist, vault, http).await {
+                                    if let Err(err) = handle_connection(stream, allowlist, vault, limiter).await {
                                         debug!(peer = %peer_addr, error = %err, "proxy connection ended with error");
                                     }
                                 });
@@ -274,9 +326,20 @@ impl EgressProxy {
             local_addr,
             allowlist,
             vault,
+            rate_limiter,
             shutdown_tx,
             accept_task: Some(accept_task),
         })
+    }
+
+    /// Replaces the sliding-window rate limiter used by this proxy for subsequent connections.
+    #[must_use]
+    pub fn with_rate_limiter(self, rate_limiter: Arc<EgressRateLimiter>) -> Self {
+        match self.rate_limiter.write() {
+            Ok(mut guard) => *guard = rate_limiter,
+            Err(poisoned) => *poisoned.into_inner() = rate_limiter,
+        }
+        self
     }
 
     /// Returns the loopback socket address the proxy is listening on.
@@ -291,9 +354,17 @@ impl EgressProxy {
         format!("http://{}", self.local_addr)
     }
 
-    /// Creates an [`EgressClient`] sharing this proxy's allowlist and secret vault.
+    /// Creates an [`EgressClient`] sharing this proxy's allowlist, secret vault, and rate limiter.
     pub fn client(&self) -> Result<EgressClient, EgressError> {
-        EgressClient::from_shared(Arc::clone(&self.allowlist), Arc::clone(&self.vault))
+        let limiter = self
+            .rate_limiter
+            .read()
+            .map(|g| Arc::clone(&g))
+            .unwrap_or_else(|e| Arc::clone(&e.into_inner()));
+        Ok(
+            EgressClient::from_shared(Arc::clone(&self.allowlist), Arc::clone(&self.vault))?
+                .with_rate_limiter(limiter),
+        )
     }
 
     /// Signals the proxy listener loop to stop accepting new connections.
@@ -311,10 +382,16 @@ impl Drop for EgressProxy {
     }
 }
 
-fn build_upstream_http_client() -> Result<reqwest::Client, EgressError> {
+/// Builds a `reqwest::Client` pinned strictly to the pre-validated DNS `SocketAddr`s so
+/// no second DNS lookup occurs (eliminating DNS rebinding TOCTOU).
+fn build_pinned_http_client(
+    host: &str,
+    validated_addrs: &[SocketAddr],
+) -> Result<reqwest::Client, EgressError> {
     reqwest::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
+        .resolve_to_addrs(host, validated_addrs)
         .build()
         .map_err(EgressError::HttpClient)
 }
@@ -330,7 +407,7 @@ async fn handle_connection(
     mut stream: TcpStream,
     allowlist: Arc<HostAllowlist>,
     vault: Arc<SecretVault>,
-    http: reqwest::Client,
+    rate_limiter: Arc<EgressRateLimiter>,
 ) -> Result<(), EgressError> {
     let Some((head_bytes, leftover)) = read_http_head(&mut stream).await? else {
         return Ok(());
@@ -404,6 +481,7 @@ async fn handle_connection(
             host_header.as_deref(),
             leftover,
             &allowlist,
+            &rate_limiter,
         )
         .await
     } else {
@@ -414,7 +492,7 @@ async fn handle_connection(
             leftover,
             &allowlist,
             &vault,
-            &http,
+            &rate_limiter,
         )
         .await
     }
@@ -426,6 +504,7 @@ async fn handle_connect(
     host_header: Option<&str>,
     leftover: Vec<u8>,
     allowlist: &HostAllowlist,
+    rate_limiter: &EgressRateLimiter,
 ) -> Result<(), EgressError> {
     let (target_host, target_port_opt) = match parse_host_port(&parsed.target) {
         Ok(pair) => pair,
@@ -498,6 +577,28 @@ async fn handle_connect(
             "Forbidden",
             "egress_denied",
             format!("CONNECT to '{target_host}:{target_port}' is denied by egress allowlist"),
+            Some(&target_host),
+            Some(target_port),
+        )
+        .await?;
+        return Ok(());
+    }
+
+    if let Err(err) = rate_limiter.check_and_record(&target_host) {
+        warn!(
+            decision = "deny",
+            method = "CONNECT",
+            target_host = %target_host,
+            target_port = target_port,
+            reason = %err,
+            "egress proxy rate-limited CONNECT tunnel"
+        );
+        write_json_error(
+            &mut client_stream,
+            429,
+            "Too Many Requests",
+            "rate_limited",
+            err.to_string(),
             Some(&target_host),
             Some(target_port),
         )
@@ -589,7 +690,7 @@ async fn handle_http_forward(
     leftover: Vec<u8>,
     allowlist: &HostAllowlist,
     vault: &SecretVault,
-    http: &reqwest::Client,
+    rate_limiter: &EgressRateLimiter,
 ) -> Result<(), EgressError> {
     let (parsed_url, target_host, target_port) = match parse_and_validate_url(&parsed.target) {
         Ok(v) => v,
@@ -655,42 +756,25 @@ async fn handle_http_forward(
         return Ok(());
     }
 
-    let effective_port = target_port.unwrap_or(80);
-    if let Err(err) = resolve_and_validate_addrs(allowlist, &target_host, effective_port).await {
-        match err {
-            EgressError::HostDenied { reason, .. } => {
-                warn!(
-                    decision = "deny",
-                    method = %parsed.method,
-                    target_host = %target_host,
-                    target_port = effective_port,
-                    reason = %reason,
-                    "egress proxy denied HTTP request due to blocked resolved IP"
-                );
-                write_json_error(
-                    &mut client_stream,
-                    403,
-                    "Forbidden",
-                    "egress_denied",
-                    reason,
-                    Some(&target_host),
-                    Some(effective_port),
-                )
-                .await?;
-            }
-            other => {
-                write_json_error(
-                    &mut client_stream,
-                    502,
-                    "Bad Gateway",
-                    "upstream_resolution_failed",
-                    other.to_string(),
-                    Some(&target_host),
-                    Some(effective_port),
-                )
-                .await?;
-            }
-        }
+    if let Err(err) = rate_limiter.check_and_record(&target_host) {
+        warn!(
+            decision = "deny",
+            method = %parsed.method,
+            target_host = %target_host,
+            target_port = ?target_port,
+            reason = %err,
+            "egress proxy rate-limited HTTP request"
+        );
+        write_json_error(
+            &mut client_stream,
+            429,
+            "Too Many Requests",
+            "rate_limited",
+            err.to_string(),
+            Some(&target_host),
+            target_port,
+        )
+        .await?;
         return Ok(());
     }
 
@@ -728,6 +812,77 @@ async fn handle_http_forward(
         }
     };
 
+    // Scan caller-supplied URL, headers, and body BEFORE vault secret injection.
+    let vault_secrets = vault.all_secret_values();
+    if let Err(err) = scan_outbound_request(
+        &parsed.method,
+        &parsed.target,
+        &parsed.headers,
+        (!body.is_empty()).then_some(body.as_slice()),
+        &vault_secrets,
+        DEFAULT_MAX_OUTBOUND_BODY_BYTES,
+    ) {
+        warn!(
+            decision = "deny",
+            method = %reqwest_method,
+            target_host = %target_host,
+            target_port = ?target_port,
+            reason = %err,
+            "egress proxy blocked HTTP request via DLP"
+        );
+        write_json_error(
+            &mut client_stream,
+            403,
+            "Forbidden",
+            "exfiltration_blocked",
+            err.to_string(),
+            Some(&target_host),
+            target_port,
+        )
+        .await?;
+        return Ok(());
+    }
+
+    let effective_port = target_port.unwrap_or(80);
+    let validated_addrs =
+        match resolve_and_validate_addrs(allowlist, &target_host, effective_port).await {
+            Ok(addrs) => addrs,
+            Err(EgressError::HostDenied { reason, .. }) => {
+                warn!(
+                    decision = "deny",
+                    method = %parsed.method,
+                    target_host = %target_host,
+                    target_port = effective_port,
+                    reason = %reason,
+                    "egress proxy denied HTTP request due to blocked resolved IP"
+                );
+                write_json_error(
+                    &mut client_stream,
+                    403,
+                    "Forbidden",
+                    "egress_denied",
+                    reason,
+                    Some(&target_host),
+                    Some(effective_port),
+                )
+                .await?;
+                return Ok(());
+            }
+            Err(other) => {
+                write_json_error(
+                    &mut client_stream,
+                    502,
+                    "Bad Gateway",
+                    "upstream_resolution_failed",
+                    other.to_string(),
+                    Some(&target_host),
+                    Some(effective_port),
+                )
+                .await?;
+                return Ok(());
+            }
+        };
+
     let mut header_map = HeaderMap::new();
     for (name, value) in &parsed.headers {
         if is_hop_by_hop_or_host_header(name) {
@@ -752,7 +907,26 @@ async fn handle_http_forward(
         "egress proxy forwarding HTTP request"
     );
 
-    let mut req_builder = http.request(reqwest_method, parsed_url).headers(header_map);
+    let pinned_http = match build_pinned_http_client(&target_host, &validated_addrs) {
+        Ok(client) => client,
+        Err(err) => {
+            write_json_error(
+                &mut client_stream,
+                502,
+                "Bad Gateway",
+                "upstream_client_error",
+                err.to_string(),
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
+
+    let mut req_builder = pinned_http
+        .request(reqwest_method, parsed_url)
+        .headers(header_map);
     if !body.is_empty() {
         req_builder = req_builder.body(body);
     }
@@ -1631,6 +1805,214 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, EgressError::HostDenied { .. }));
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_and_client_enforce_rate_limits_with_429_and_rate_limited_error() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        let allowlist = HostAllowlist::new(&[
+            format!("127.0.0.1:{}", target_addr.port()),
+            format!("localhost:{}", target_addr.port()),
+        ])
+        .unwrap();
+
+        // 1. Proxy HTTP forwarding: max 2 requests/min
+        let proxy = EgressProxy::start(allowlist.clone(), SecretVault::new())
+            .await
+            .unwrap()
+            .with_rate_limiter(Arc::new(EgressRateLimiter::new(2, 10)));
+
+        let req = format!(
+            "GET http://127.0.0.1:{}/ping HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        assert!(send_raw_http(proxy.local_addr(), &req)
+            .await
+            .starts_with("HTTP/1.1 200 OK\r\n"));
+        assert!(send_raw_http(proxy.local_addr(), &req)
+            .await
+            .starts_with("HTTP/1.1 200 OK\r\n"));
+
+        // Request #3 returns 429 Too Many Requests with JSON body
+        let resp3 = send_raw_http(proxy.local_addr(), &req).await;
+        assert!(
+            resp3.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "expected 429 on request #3, got: {resp3}"
+        );
+        let (_, body3) = resp3.split_once("\r\n\r\n").unwrap();
+        let json3: Value = serde_json::from_str(body3).unwrap();
+        assert_eq!(json3["error"], "rate_limited");
+
+        // 2. Proxy CONNECT rate limit: max 1 request/min
+        let connect_proxy = EgressProxy::start(allowlist.clone(), SecretVault::new())
+            .await
+            .unwrap()
+            .with_rate_limiter(Arc::new(EgressRateLimiter::new(1, 5)));
+        let connect_req = format!(
+            "CONNECT 127.0.0.1:{} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        {
+            let mut tunnel = TcpStream::connect(connect_proxy.local_addr())
+                .await
+                .unwrap();
+            tunnel.write_all(connect_req.as_bytes()).await.unwrap();
+            tunnel.flush().await.unwrap();
+            let mut head = [0u8; 64];
+            let n = tunnel.read(&mut head).await.unwrap();
+            assert!(std::str::from_utf8(&head[..n])
+                .unwrap()
+                .starts_with("HTTP/1.1 200 Connection Established"));
+        }
+        let connect_resp2 = send_raw_http(connect_proxy.local_addr(), &connect_req).await;
+        assert!(
+            connect_resp2.starts_with("HTTP/1.1 429 Too Many Requests\r\n"),
+            "expected 429 on CONNECT #2, got: {connect_resp2}"
+        );
+
+        // 3. EgressClient distinct-host cap: max 1 distinct host/min
+        let client = EgressClient::new(allowlist, SecretVault::new())
+            .unwrap()
+            .with_rate_limiter(Arc::new(EgressRateLimiter::new(10, 1)));
+        let url_ip = format!("http://127.0.0.1:{}/ok", target_addr.port());
+        let url_lh = format!("http://localhost:{}/blocked", target_addr.port());
+
+        assert_eq!(client.fetch("GET", &url_ip, &[], None).await.unwrap().status, 200);
+        let err = client.fetch("GET", &url_lh, &[], None).await.unwrap_err();
+        assert!(matches!(err, EgressError::RateLimited { .. }));
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn proxy_and_client_enforce_dlp_while_allowing_vault_injection() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", target_addr.port())]).unwrap();
+        let vault_secret = "Bearer ghp_vaultInjectedSecretToken1234567890";
+        let mut vault = SecretVault::new();
+        vault
+            .insert(
+                "github_token",
+                SecretRule::new("Authorization", vault_secret, vec!["127.0.0.1".to_string()]),
+            )
+            .unwrap();
+
+        let proxy = EgressProxy::start(allowlist.clone(), vault.clone())
+            .await
+            .unwrap();
+        let client = EgressClient::new(allowlist, vault).unwrap();
+
+        // Clean request succeeds and receives vault-injected header (even though it contains ghp_!)
+        let clean_req = format!(
+            "GET http://127.0.0.1:{}/clean HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let clean_resp = send_raw_http(proxy.local_addr(), &clean_req).await;
+        assert!(
+            clean_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "clean request should pass DLP and inject vault header: {clean_resp}"
+        );
+        let (_, clean_body) = clean_resp.split_once("\r\n\r\n").unwrap();
+        let clean_json: Value = serde_json::from_str(clean_body).unwrap();
+        assert_eq!(
+            clean_json["headers"]["authorization"],
+            Value::String(vault_secret.to_string())
+        );
+
+        // Proxy blocks raw vault secret in URL with 403 exfiltration_blocked
+        let leak_url_req = format!(
+            "GET http://127.0.0.1:{}/leak?t=ghp_vaultInjectedSecretToken1234567890 HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let leak_url_resp = send_raw_http(proxy.local_addr(), &leak_url_req).await;
+        assert!(leak_url_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"));
+        let (_, leak_url_body) = leak_url_resp.split_once("\r\n\r\n").unwrap();
+        let leak_url_json: Value = serde_json::from_str(leak_url_body).unwrap();
+        assert_eq!(leak_url_json["error"], "exfiltration_blocked");
+        assert!(!leak_url_body.contains("vaultInjectedSecretToken"));
+
+        // Proxy blocks >64 KiB POST body with 403 exfiltration_blocked
+        let big_body = "x".repeat(DEFAULT_MAX_OUTBOUND_BODY_BYTES + 1);
+        let big_post_req = format!(
+            "POST http://127.0.0.1:{}/upload HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nContent-Length: {}\r\n\r\n{big_body}",
+            target_addr.port(),
+            target_addr.port(),
+            big_body.len()
+        );
+        let big_post_resp = send_raw_http(proxy.local_addr(), &big_post_req).await;
+        assert!(
+            big_post_resp.starts_with("HTTP/1.1 403 Forbidden\r\n"),
+            "expected 403 for >64 KiB POST body, got: {big_post_resp}"
+        );
+        let (_, big_post_body) = big_post_resp.split_once("\r\n\r\n").unwrap();
+        let big_post_json: Value = serde_json::from_str(big_post_body).unwrap();
+        assert_eq!(big_post_json["error"], "exfiltration_blocked");
+
+        // EgressClient blocks base64-encoded vault secret, AWS key, ghp_, JWT, and >64 KiB POST
+        let base_url = format!("http://127.0.0.1:{}/submit", target_addr.port());
+        let b64_secret = crate::dlp::base64_encode(vault_secret.as_bytes());
+        let b64_body = format!("payload={b64_secret}");
+        for payload in [
+            b64_body.as_str(),
+            "aws=AKIAIOSFODNN7EXAMPLE",
+            "gh=ghp_1234567890abcdefghij123456",
+            "jwt=eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ] {
+            let err = client
+                .fetch("POST", &base_url, &[], Some(payload.as_bytes()))
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, EgressError::ExfiltrationBlocked { .. }),
+                "expected ExfiltrationBlocked for payload"
+            );
+            assert!(!err.to_string().contains(payload));
+        }
+
+        let err = client
+            .fetch("POST", &base_url, &[], Some(big_body.as_bytes()))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, EgressError::ExfiltrationBlocked { .. }));
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn pinned_http_client_round_trips_cleanly_over_loopback() {
+        let (target_addr, target_handle) = spawn_echo_http_server().await;
+
+        let allowlist =
+            HostAllowlist::new(&[format!("localhost:{}", target_addr.port())]).unwrap();
+        let client = EgressClient::new(allowlist.clone(), SecretVault::new()).unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        let url = format!("http://localhost:{}/pinned-check", target_addr.port());
+        let resp = client.fetch("GET", &url, &[], None).await.unwrap();
+        assert_eq!(resp.status, 200);
+        let json: Value = serde_json::from_str(&resp.text().unwrap()).unwrap();
+        assert_eq!(json["request_line"], "GET /pinned-check HTTP/1.1");
+
+        let proxy_req = format!(
+            "GET {url} HTTP/1.1\r\nHost: localhost:{}\r\n\r\n",
+            target_addr.port()
+        );
+        let proxy_resp = send_raw_http(proxy.local_addr(), &proxy_req).await;
+        assert!(
+            proxy_resp.starts_with("HTTP/1.1 200 OK\r\n"),
+            "pinned proxy request failed: {proxy_resp}"
+        );
 
         target_handle.abort();
     }

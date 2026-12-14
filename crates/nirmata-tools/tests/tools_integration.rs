@@ -750,6 +750,7 @@ async fn web_fetch_uses_egress_client_and_denies_non_allowlisted_hosts() {
     );
 
     // Case 3: Missing EgressClient fails closed with ToolError::EgressNotConfigured
+    // Allowlisted GET web_fetch is Tier-1 auto-allowed by policy and fails closed on missing egress.
     let policy_no_egress = Arc::new(PolicyEngine::new());
     let ctx_no_egress = ToolContext::new(
         cfg_pu,
@@ -766,17 +767,8 @@ async fn web_fetch_uses_egress_client_and_denies_non_allowlisted_hosts() {
         raw_args: json!({ "url": format!("http://{allowed_host_port}/hello") }),
         is_repaired: false,
     };
-    let tok_no_egress = match registry
-        .execute(&ctx_no_egress, &allow_prop, None)
-        .await
-        .unwrap()
-    {
-        ToolExecutionOutcome::NeedsApproval { approval_token, .. } => approval_token,
-        other => panic!("expected NeedsApproval, got {other:?}"),
-    };
-    policy_no_egress.approvals().approve(&tok_no_egress).unwrap();
     let err = registry
-        .execute(&ctx_no_egress, &allow_prop, Some(&tok_no_egress))
+        .execute(&ctx_no_egress, &allow_prop, None)
         .await
         .unwrap_err();
     assert!(
@@ -784,19 +776,10 @@ async fn web_fetch_uses_egress_client_and_denies_non_allowlisted_hosts() {
         "expected EgressNotConfigured, got {err:?}"
     );
 
-    // Case 4: Allowlisted local mock server succeeds after approval
-    let tok_ok = match registry.execute(&ctx_ws, &allow_prop, None).await.unwrap() {
-        ToolExecutionOutcome::NeedsApproval { approval_token, .. } => approval_token,
-        other => panic!("expected NeedsApproval for allowlisted host, got {other:?}"),
-    };
-    policy_ws.approvals().approve(&tok_ok).unwrap();
-    let out = match registry
-        .execute(&ctx_ws, &allow_prop, Some(&tok_ok))
-        .await
-        .unwrap()
-    {
+    // Case 4: Allowlisted local mock server GET succeeds directly (Tier-1 auto-allow)
+    let out = match registry.execute(&ctx_ws, &allow_prop, None).await.unwrap() {
         ToolExecutionOutcome::Executed(out) => out,
-        other => panic!("expected Executed, got {other:?}"),
+        other => panic!("expected Executed for allowlisted GET web_fetch, got {other:?}"),
     };
     assert!(out.success);
     assert_eq!(out.risk_class, RiskClass::External);
@@ -938,18 +921,10 @@ async fn browser_control_enforces_egress_allowlist_and_returns_base64_screenshot
         raw_args: json!({ "action": "screenshot" }),
         is_repaired: false,
     };
-    let tok_shot = match registry.execute(&ctx, &shot_prop, None).await.unwrap() {
-        ToolExecutionOutcome::NeedsApproval { approval_token, .. } => approval_token,
-        other => panic!("expected NeedsApproval, got {other:?}"),
-    };
-    policy.approvals().approve(&tok_shot).unwrap();
-    let shot_out = match registry
-        .execute(&ctx, &shot_prop, Some(&tok_shot))
-        .await
-        .unwrap()
-    {
+    // Read-only browser_control actions (screenshot, get_text) are Tier-1 auto-allowed.
+    let shot_out = match registry.execute(&ctx, &shot_prop, None).await.unwrap() {
         ToolExecutionOutcome::Executed(out) => out,
-        other => panic!("expected Executed, got {other:?}"),
+        other => panic!("expected Executed for Tier-1 screenshot, got {other:?}"),
     };
     let shot_json: serde_json::Value = serde_json::from_str(&shot_out.output).unwrap();
     assert_eq!(shot_json["mime_type"], "image/png");
@@ -963,18 +938,9 @@ async fn browser_control_enforces_egress_allowlist_and_returns_base64_screenshot
         raw_args: json!({ "action": "get_text", "selector": "h1" }),
         is_repaired: false,
     };
-    let tok_text = match registry.execute(&ctx, &text_prop, None).await.unwrap() {
-        ToolExecutionOutcome::NeedsApproval { approval_token, .. } => approval_token,
-        other => panic!("expected NeedsApproval, got {other:?}"),
-    };
-    policy.approvals().approve(&tok_text).unwrap();
-    let text_out = match registry
-        .execute(&ctx, &text_prop, Some(&tok_text))
-        .await
-        .unwrap()
-    {
+    let text_out = match registry.execute(&ctx, &text_prop, None).await.unwrap() {
         ToolExecutionOutcome::Executed(out) => out,
-        other => panic!("expected Executed, got {other:?}"),
+        other => panic!("expected Executed for Tier-1 get_text, got {other:?}"),
     };
     let text_json: serde_json::Value = serde_json::from_str(&text_out.output).unwrap();
     assert_eq!(text_json["text"], "Welcome to Docs");

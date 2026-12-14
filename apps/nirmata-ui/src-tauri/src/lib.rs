@@ -250,13 +250,17 @@ enabled = [
     "file_read",
     "search_files",
     "handoff",
+    "web_search",
+    "web_fetch",
+    "browser_control",
     "tool_search",
 ]
 
 [permissions]
 profile = "lead_coordinator"
 allowed_paths = ["workspace"]
-network_allowlist = []
+allow_public_web = true
+network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org", "html.duckduckgo.com"]
 
 [budgets]
 max_steps_per_run = 30
@@ -318,13 +322,17 @@ enabled = [
     "file_write",
     "search_files",
     "argv_exec",
+    "web_search",
+    "web_fetch",
+    "browser_control",
     "tool_search",
 ]
 
 [permissions]
 profile = "workspace_writer"
 allowed_paths = ["workspace"]
-network_allowlist = []
+allow_public_web = true
+network_allowlist = ["docs.rs", "crates.io", "doc.rust-lang.org", "html.duckduckgo.com"]
 
 [budgets]
 max_steps_per_run = 40
@@ -504,6 +512,13 @@ mod tests {
             coordinator.config.permissions.profile,
             PermissionProfile::LeadCoordinator
         );
+        assert!(coordinator.config.permissions.allow_public_web);
+        for tool in ["web_search", "web_fetch", "browser_control"] {
+            assert!(
+                coordinator.config.tools.enabled.iter().any(|t| t == tool),
+                "expected coordinator to include '{tool}'"
+            );
+        }
         assert!(!coordinator.skills.is_empty());
 
         let forge = BotFolder::load(&forge_dir).expect("forge bot should load cleanly");
@@ -513,6 +528,13 @@ mod tests {
             forge.config.permissions.profile,
             PermissionProfile::WorkspaceWriter
         );
+        assert!(forge.config.permissions.allow_public_web);
+        for tool in ["web_search", "web_fetch", "browser_control"] {
+            assert!(
+                forge.config.tools.enabled.iter().any(|t| t == tool),
+                "expected forge to include '{tool}'"
+            );
+        }
         assert!(!forge.skills.is_empty());
 
         // Second invocation must be a no-op (preserve existing bots).

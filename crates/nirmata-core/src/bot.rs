@@ -218,11 +218,6 @@ impl BotConfig {
                     "lead bot cannot use permission profile 'power_user'".to_string(),
                 ));
             }
-            if self.permissions.allow_public_web {
-                return Err(CoreError::InvalidConfig(
-                    "lead bot cannot enable 'allow_public_web'".to_string(),
-                ));
-            }
             for tool in &self.tools.enabled {
                 let normalized = tool.trim().to_ascii_lowercase();
                 if normalized == "shell" || normalized == "python" {
@@ -605,9 +600,13 @@ profile = "lead_coordinator"
         cfg.permissions.profile = PermissionProfile::PowerUser;
         assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
 
-        // Lead with allow_public_web = true fails
+        // Lead with allow_public_web = true is allowed for governed web research,
+        // while wildcards in network_allowlist remain strictly rejected.
         cfg.permissions.profile = PermissionProfile::LeadCoordinator;
         cfg.permissions.allow_public_web = true;
+        assert!(cfg.validate().is_ok());
+
+        cfg.permissions.network_allowlist = vec!["*".to_string()];
         assert!(matches!(cfg.validate(), Err(CoreError::InvalidConfig(_))));
     }
 
