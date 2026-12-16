@@ -1,0 +1,47 @@
+# Changelog
+
+All notable changes to Nirmata are documented in this file.
+
+## [0.3.2] - 2026-12-16
+
+### Fixed
+- **Schedule Persistence Across Restarts (`88be813`)**: Persist schedules atomically to `<bots_dir>/schedules.json` (schema v1, temp file + rename, corrupt-file recovery) and reload automatically in `DaemonState::set_bots_dir` for both the CLI daemon and Tauri desktop app.
+- **Live Background Scheduler Ticker (`affcf76`)**: Wire a 1-second background `Scheduler::tick_due` loop into `serve_with_listener` (tied to server shutdown and respecting the global kill switch) so schedules fire unattended.
+- **Read-Only Approval Friction With Lethal-Trifecta Guards (`d99dd7a`)**: Auto-allow structurally valid, pure-JSON `file_read` and `load_skill` calls inside allowed workspace paths when the session is clean, while strictly escalating all reads (`file_read`, `read_file`, `search_files`, `load_skill`) when `session_tainted == true` and denying reads outside workspace roots fail-closed.
+- **Bare Handoff Object Recovery (`a363de3`)**: Recover bare `{"to_bot": ..., "assignment": ...}` objects emitted by local Lead models into repaired `handoff` tool calls (`is_repaired = true`, approval binding intact) only when `handoff` is registered.
+- **Handoff Relative Path Normalization (`acd681a`)**: Normalize relative `allowed_paths` (`"workspace"`, `"./workspace"`, `"workspace/<subpath>"`) in 1-hop handoffs so they do not double-join `workspace/workspace`.
+- **JSON String Newline Repair (`77a38c2`)**: Escape unescaped literal newlines and tabs inside double-quoted JSON string literals during tool-call repair.
+- **Repeated Successful Tool-Call Loop-Breaker (`23b9f3f`)**: Extend `LoopBreaker` with canonical JSON argument fingerprinting to nudge once and then halt repeated identical successful tool calls before issuing redundant approval prompts.
+- **Post-Approval Pre-Write Snapshot Timing (`5798101`)**: Move pre-write workspace snapshots to a `ToolContext::pre_execute_hook` invoked only after `PolicyDecision::Allow` immediately before execution, preventing snapshots for denied or waiting-approval writes.
+- **Linux Compatibility & Clean Manifests (`f929d8f`, `b67e987`, `4d52b6e`, `a634153`)**: Mark live OS sandbox eval fixtures `P06`-`P08` as `[SKIP]` on unsupported OSes (keeping Windows and macOS strictly `25/25`), gate `wait_for_kill` to macOS/Windows, and remove unused `tracing`, `anyhow`, and `nirmata-core` dependencies.
+
+### Changed
+- **Documentation & Housekeeping**: Align README MCP `stdio` description with actual scrubbed-environment + `KillHandle` implementation (`9074861`), add standalone nested-crate `[workspace]` note to Forge's `rust-engineering` skill (`c9b46c4`), add root `LICENSE` (MIT) and `CHANGELOG.md`, and update CI eval step label to 25 fixtures.
+
+## [0.3.1] - 2026-12-14
+
+### Added
+- **Persistent Chat Sessions (`17ee1f6`)**: Atomic per-bot session persistence at `<bot_dir>/memory/session.json` with secret redaction, 2 MiB screenshot cap, and full restoration of messages, tool cards, workbench state, loaded progressive skills, and fail-closed `TaintState` across restarts.
+- **Tailored Progressive Engineering Skills (`17ee1f6`)**: Added `goal-decomposition.md` (Coordinator), `root-cause-verification.md` (Forge), `mistake-to-guardrail.md` (Loom), and `deep-explain.md` (Scout), mirrored in Tauri first-run scaffolding.
+
+## [0.3.0] - 2026-12-14
+
+### Added
+- **Session Taint Tracking (`b770947`)**: Lethal-trifecta defense marking sessions tainted after external data ingestion, escalating subsequent actions to human approval, with `P11` eval fixture and UI taint indicator + Clear Taint action.
+- **Progressive Skill Disclosure & Prefix-Cached Context (`3f93c2e`)**: On-demand `load_skill` tool, skill frontmatter indexing, 4-layer KV-cache-friendly system prompts, and Workbench cache/skill telemetry.
+- **Local Hybrid Memory (`43205ed`)**: Bundled SQLite FTS5 (`memory.db`) per-bot store with Semantic/Episodic tiers, optional local embedding similarity, strict untrusted quarantine, and Memory workbench search/promote UI.
+- **Workspace Snapshots & Trace-to-Eval Harvesting (`912933b`)**: Content-addressed SHA-256 workspace snapshots with two-step UI rollback and one-click Audit Tape export to `nirmata-cli replay` JSONL cases.
+- **Hybrid Local + Cloud Model Routing (`4d189ad`)**: Multi-provider routing (`ollama`, `openai`, `anthropic`, `gemini`) backed by the OS Keychain vault, daily token/USD spend caps, and Models drawer UI.
+- **Governed MCP Client Gateway (`6370aa5`)**: Pure-Rust JSON-RPC 2.0 MCP client (`stdio` and `http`), canonical SHA-256 tool schema-hash pinning, `P12` eval fixture, and MCP drawer UI.
+
+## [0.2.0] - 2026-12-14
+
+### Added
+- **Multi-Specialist Roster & Management UI**: Added `scout` (research specialist) and `loom` (bot/skill architect) alongside `coordinator` and `forge`, plus in-app Create Agent and Schedules drawers.
+- **Governed Outbound Public Internet & Chrome CDP Browser Control**: Added `web_search`, sanitized `web_fetch`, pure-Rust Chrome DevTools Protocol `browser_control` with live screenshot streaming, zero-TOCTOU DNS IP pinning, sliding-window rate limiting, outbound DLP scanner, and Tier-1/Tier-2 approval policy across all starter bots.
+
+## [0.1.0] - 2026-12-13
+
+### Added
+- Initial 8-crate Rust workspace (`nirmata-core`, `nirmata-policy`, `nirmata-sandbox`, `nirmata-egress`, `nirmata-model`, `nirmata-tools`, `nirmata-daemon`, `nirmata-cli`) and Tauri v2 + React 19 Graphite Precision desktop client with embedded daemon auto-start.
+- Live Windows AppContainer + Job Objects and macOS Seatbelt OS sandboxing, fail-closed argument-aware policy engine, single egress proxy with OS Keychain vault, hash-chained audit tape, 1-hop Lead-to-Worker handoffs, overnight mode, and 23-fixture Phase-0 evaluation suite.
