@@ -4,11 +4,11 @@
 [![Release](https://img.shields.io/github/v/release/ericmaddox/nirmata)](https://github.com/ericmaddox/nirmata/releases)
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-000000?logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![Tauri](https://img.shields.io/badge/Tauri-v2-24C8DB?logo=tauri&logoColor=white)](https://v2.tauri.app/)
-[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows-blue)](#cross-platform-os-sandboxing)
+[![Platforms](https://img.shields.io/badge/Platforms-macOS%20%7C%20Windows%20%7C%20Linux-blue)](#cross-platform-os-sandboxing)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![Local-First](https://img.shields.io/badge/Runtime-Local--First%20%7C%20Offline-4B5563)](#architecture)
 
-Nirmata is a local-first, offline-capable AI agent harness written in Rust for macOS and Windows. It pairs a headless Rust daemon and a Tauri v2 desktop client with fail-closed, argument-aware policy enforcement, OS-level command sandboxing, and tamper-evident audit tapes.
+Nirmata is a local-first, offline-capable AI agent harness written in Rust for macOS, Windows, and Linux. It pairs a headless Rust daemon and a Tauri v2 desktop client with fail-closed, argument-aware policy enforcement, OS-level command sandboxing, and tamper-evident audit tapes.
 
 ## Key Capabilities
 
@@ -17,6 +17,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 - **First-Class Cross-Platform OS Sandboxing**:
   - **Windows**: Per-run AppContainer isolation (zero network capabilities, scoped DACLs revoked on drop), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle hygiene, and Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for deterministic process-tree termination.
   - **macOS**: Per-invocation deny-by-default Seatbelt (`.sb`) profiles, inherited file descriptor scrubbing, loopback-only proxy networking, and process-group termination (`killpg`).
+  - **Linux**: Unprivileged Landlock LSM filesystem containment (with ABI v4 TCP port pinning when available), `seccomp-bpf` IPv4/IPv6 network blocking, `PR_SET_PDEATHSIG(SIGKILL)`, inherited FD scrubbing, and process-group termination (`killpg`).
   - **Zero Fallback**: If sandbox setup or wrapper launch fails, command execution is refused.
 - **Single Egress Proxy, Secret Vault & DLP**: Outbound HTTP and `CONNECT` traffic is gated through a local loopback proxy enforcing exact named-host allowlists (wildcards rejected), `Host` header parity, zero-TOCTOU DNS IP pinning, link-local/metadata IP blocking, sliding-window rate limiting, outbound DLP secret scanning, and OS Keychain host-scoped credential injection.
 - **Session Taint Tracking ("Lethal Trifecta" Defense)**: Ingesting untrusted external data (`web_search`, `web_fetch`, `browser_control`) automatically marks the active session tainted and escalates subsequent external, write, and sensitive-read tool calls to mandatory human approval until explicitly cleared by the operator.
@@ -62,7 +63,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 | :--- | :--- |
 | `crates/nirmata-core` | Domain types, `bot.toml` and `BotFolder` loader, 1-hop handoff schema, hash-chained tape log, session taint types, and SQLite FTS5 per-bot memory store (`untrusted` until promoted). |
 | `crates/nirmata-policy` | Fail-closed policy engine, Tier-1/Tier-2 external approval policy, taint-aware escalation, canonical path/symlink containment, restricted `argv` classifier, exact-argument SHA-256 approval store. |
-| `crates/nirmata-sandbox` | Cross-platform `SandboxBackend` trait, Windows AppContainer + Job Object backend, macOS Seatbelt profile generator and backend. |
+| `crates/nirmata-sandbox` | Cross-platform `SandboxBackend` trait, Windows AppContainer + Job Object backend, macOS Seatbelt backend, and Linux Landlock + seccomp-bpf backend. |
 | `crates/nirmata-egress` | Loopback HTTP/`CONNECT` proxy, named-host allowlist, zero-TOCTOU DNS pinning, rate limiter, outbound DLP scanner, metadata IP blocking, OS Keychain `SecretVault`. |
 | `crates/nirmata-model` | Hybrid local (Ollama) + cloud (OpenAI/Anthropic/Gemini) model client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
 | `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
@@ -76,7 +77,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 - **Rust**: 1.85+ (tested on `rustc 1.93.1`)
 - **Node.js**: 20+ and npm (for `apps/nirmata-ui`)
 - **Local Model Runtime**: [Ollama](https://ollama.com/) or `llama.cpp` exposing an OpenAI-compatible localhost endpoint (default `http://127.0.0.1:11434/v1`)
-- **OS**: Windows 10/11 (AppContainer + Job Objects) or macOS (Seatbelt `sandbox-exec`)
+- **OS**: Windows 10/11 (AppContainer + Job Objects), macOS (Seatbelt `sandbox-exec`), or Linux kernel 5.13+ (Landlock LSM + seccomp-bpf)
 
 ## Quick Start
 

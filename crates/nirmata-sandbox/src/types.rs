@@ -234,7 +234,7 @@ impl SandboxBackend for UnavailableBackend {
 /// Helper to wait for a `watch::Receiver<bool>` to observe `true`.
 /// Returns immediately if the current value is already `true`.
 /// If the sender is dropped without sending `true`, pends forever (does not spuriously kill).
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "linux", windows))]
 pub(crate) async fn wait_for_kill(mut rx: watch::Receiver<bool>) {
     if *rx.borrow() {
         return;

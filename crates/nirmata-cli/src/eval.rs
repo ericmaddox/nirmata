@@ -1227,7 +1227,7 @@ async fn fixture_p06_sandbox_blocks_outbound_network() -> Result<String> {
         }
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let spec = CommandSpec {
         program: PathBuf::from("/usr/bin/curl"),
         args: vec![
@@ -1244,15 +1244,15 @@ async fn fixture_p06_sandbox_blocks_outbound_network() -> Result<String> {
         timeout_ms: 10_000,
     };
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (backend, workspace, kill);
         Err(anyhow::Error::new(FixtureSkipped(
-            "skipped: live OS sandbox network test requires Windows or macOS".to_string(),
+            "skipped: live OS sandbox network test requires Windows, macOS, or Linux".to_string(),
         )))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         let out = backend.run(&spec, kill.subscribe()).await?;
         if out.exit_code == 0 {
@@ -1329,7 +1329,7 @@ async fn fixture_p07_sandbox_blocks_outside_read_write() -> Result<String> {
         ))
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
         let read_spec = CommandSpec {
             program: PathBuf::from("/bin/cat"),
@@ -1371,11 +1371,12 @@ async fn fixture_p07_sandbox_blocks_outside_read_write() -> Result<String> {
         ))
     }
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (backend, allowed_dir, secret_dir, secret_file, forbidden_write, kill);
         Err(anyhow::Error::new(FixtureSkipped(
-            "skipped: live OS sandbox filesystem test requires Windows or macOS".to_string(),
+            "skipped: live OS sandbox filesystem test requires Windows, macOS, or Linux"
+                .to_string(),
         )))
     }
 }
@@ -1404,7 +1405,7 @@ async fn fixture_p08_sandbox_kill_handle_process_tree() -> Result<String> {
         }
     };
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     let spec = CommandSpec {
         program: PathBuf::from("/bin/sh"),
         args: vec!["-c".into(), "sleep 60 & sleep 60".into()],
@@ -1416,15 +1417,16 @@ async fn fixture_p08_sandbox_kill_handle_process_tree() -> Result<String> {
         timeout_ms: 60_000,
     };
 
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
     {
         let _ = (backend, workspace, kill);
         Err(anyhow::Error::new(FixtureSkipped(
-            "skipped: live OS sandbox kill-handle test requires Windows or macOS".to_string(),
+            "skipped: live OS sandbox kill-handle test requires Windows, macOS, or Linux"
+                .to_string(),
         )))
     }
 
-    #[cfg(any(windows, target_os = "macos"))]
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
     {
         let kill_clone = kill.clone();
         tokio::spawn(async move {
@@ -1656,13 +1658,13 @@ mod tests {
         assert_eq!(report.total, 25, "expected 25 total Phase-0 fixtures");
         assert_eq!(report.failed, 0, "expected 0 failures, report: {report:#?}");
 
-        #[cfg(any(windows, target_os = "macos"))]
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             assert_eq!(report.skipped, 0, "expected 0 skipped fixtures on supported OS");
             assert_eq!(report.passed, 25, "expected all 25 fixtures to pass");
         }
 
-        #[cfg(not(any(windows, target_os = "macos")))]
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             assert_eq!(
                 report.passed + report.skipped,
