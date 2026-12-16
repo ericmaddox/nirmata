@@ -2,6 +2,19 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [0.4.0] - 2026-12-16
+
+### Added
+- **Live Token Streaming (`034f367`)**: OpenAI/Ollama SSE streaming in `nirmata-model`, `DaemonEvent::TokenDelta` over `/api/ws`, and live streaming assistant replies in the Tauri UI.
+- **Native Linux OS Sandbox (`73522a8`)**: `LinuxSandboxBackend` with unprivileged Landlock LSM filesystem containment (ABI v4 TCP port pinning for `LoopbackProxy`), `seccomp-bpf` IPv4/IPv6 network blocking, `setpgid`/`PR_SET_PDEATHSIG`/`killpg` process-tree teardown, and `FD_CLOEXEC` hygiene. Fail-closed if the kernel lacks Landlock. Eval fixtures `P06`-`P08` now run live on Linux, so the Phase-0 gate is 25/25 on Windows, macOS, and Linux.
+- **3-Platform CI (`4031d6c`)**: GitHub Actions runs both `Rust & Sandbox Eval` (Clippy, workspace tests, 25/25 eval gate) and `Tauri v2 GUI Build` on `windows-latest`, `macos-latest`, and `ubuntu-latest` — 6/6 green.
+
+### Fixed
+- **Linux CDP Browser Launch (`717ed81`)**: Prefer native `/usr/bin/google-chrome` over Ubuntu's `/usr/bin/chromium` stub, pass `--disable-gpu --disable-dev-shm-usage`, and capture Chrome stderr diagnostics on early exit.
+
+### Changed
+- **Version Alignment**: Workspace `Cargo.toml` version aligned from `0.1.0` to `0.4.0` to match release tags.
+
 ## [0.3.2] - 2026-12-16
 
 ### Fixed
