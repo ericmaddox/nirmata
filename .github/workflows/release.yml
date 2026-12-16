@@ -20,6 +20,8 @@ jobs:
             args: ""
           - platform: macos-latest
             args: ""
+          - platform: ubuntu-latest
+            args: "--bundles deb,appimage"
 
     steps:
       - name: Checkout repository
@@ -40,6 +42,12 @@ jobs:
         with:
           workspaces: apps/nirmata-ui/src-tauri -> target
 
+      - name: Install Linux Tauri system dependencies
+        if: matrix.platform == 'ubuntu-latest'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
       - name: Install frontend dependencies
         working-directory: apps/nirmata-ui
         run: npm ci
@@ -48,11 +56,12 @@ jobs:
         uses: tauri-apps/tauri-action@v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          NO_STRIP: true
         with:
           projectPath: apps/nirmata-ui
           tagName: ${{ github.ref_name }}
           releaseName: "Nirmata ${{ github.ref_name }}"
-          releaseBody: "Automated desktop release for Windows (.msi/.exe) and macOS (.dmg/.app)."
+          releaseBody: "Automated desktop release for Windows (.msi/.exe), macOS (.dmg/.app), and Linux (.deb/.AppImage)."
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
