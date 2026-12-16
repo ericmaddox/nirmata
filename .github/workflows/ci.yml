@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-latest]
 
     steps:
       - name: Checkout repository
@@ -45,7 +45,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, macos-latest]
+        os: [windows-latest, macos-latest, ubuntu-latest]
 
     steps:
       - name: Checkout repository
@@ -67,5 +67,13 @@ jobs:
           npm ci
           npm run build
 
-      - name: Check Tauri Rust Wrapper
-        run: cargo check --manifest-path apps/nirmata-ui/src-tauri/Cargo.toml
+      - name: Install Linux Tauri system dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+
+      - name: Check & Test Tauri Rust Wrapper
+        run: |
+          cargo check --manifest-path apps/nirmata-ui/src-tauri/Cargo.toml
+          cargo test --manifest-path apps/nirmata-ui/src-tauri/Cargo.toml
