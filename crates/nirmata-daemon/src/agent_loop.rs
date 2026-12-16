@@ -783,8 +783,28 @@ async fn drive_agent_loop(
             (req, bot.loop_breaker.steps_taken())
         };
 
-        // Call model client WITHOUT holding any bot lock.
-        let resp = state.model_client.chat(&chat_req).await?;
+        // Call model client WITHOUT holding any bot lock, streaming token deltas over /api/ws.
+        let stream_state = Arc::clone(&state);
+        let stream_bot_id = bot_id.to_string();
+        let resp = state
+            .model_client
+            .chat_stream(
+                &chat_req,
+                Box::new(move |delta| {
+                    stream_state.emit(DaemonEvent::TokenDelta {
+                        bot_id: stream_bot_id.clone(),
+                        delta,
+                        done: false,
+                    });
+                }),
+            )
+            .await;
+        state.emit(DaemonEvent::TokenDelta {
+            bot_id: bot_id.to_string(),
+            delta: String::new(),
+            done: true,
+        });
+        let resp = resp?;
 
         let (assistant_msg, workbench_snapshot, tool_calls) = {
             let mut bot = bot_arc

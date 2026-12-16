@@ -48,6 +48,7 @@ interface CenterChatProps {
   modelDrawerOpen: boolean;
   mcpDrawerOpen: boolean;
   composerDraft: { text: string; seq: number } | null;
+  streamingReply: string;
   sending: boolean;
   resolvingToken: string | null;
   resettingBotId: string | null;
@@ -293,6 +294,7 @@ export function CenterChat({
   morningReport,
   handoffResult,
   errorMessage,
+  streamingReply,
   onCloseCreateDrawer,
   onCloseModelDrawer,
   onCloseMcpDrawer,
@@ -1190,6 +1192,24 @@ export function CenterChat({
                   )}
                 </section>
               )}
+
+              {streamingReply &&
+                !streamingReply.trimStart().startsWith('{"name"') && (
+                  <article
+                    className="msg-row msg-assistant msg-streaming"
+                    aria-live="polite"
+                    aria-label="Streaming response"
+                  >
+                    <div className="msg-meta">
+                      <span className="msg-role">{bot.name}</span>
+                      <span className="msg-streaming-badge mono">live</span>
+                    </div>
+                    <div className="msg-body">
+                      <FormattedMessageContent content={streamingReply} />
+                      <span className="streaming-caret" aria-hidden="true" />
+                    </div>
+                  </article>
+                )}
 
               {(sending || runningOvernight || dispatchingHandoff) && (
                 <div className="working-indicator">

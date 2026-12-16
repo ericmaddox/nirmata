@@ -1,15 +1,19 @@
 //! Local OpenAI-compatible model client trait and HTTP implementation with
 //! Ollama manifest digest pinning and throughput measurement.
 
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
+use futures_util::StreamExt;
 use reqwest::Url;
 use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::ModelError;
-use crate::types::{ChatMessage, ChatRequest, ChatResponse, TokenUsage};
+use crate::types::{
+    ChatMessage, ChatRequest, ChatResponse, FunctionCall, Role, TokenUsage, ToolCall,
+};
 
 /// Default HTTP request timeout for local model completions (5 minutes).
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
@@ -19,6 +23,24 @@ const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 pub trait ModelClient: Send + Sync {
     /// Executes a chat completion request and returns the normalized response.
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ModelError>;
+
+    /// Executes a chat completion request while invoking `on_delta` for each streamed text chunk.
+    ///
+    /// Default implementation falls back to [`Self::chat`] and emits the full assistant content
+    /// once so mock/non-streaming clients remain 100% backward compatible.
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        mut on_delta: Box<dyn FnMut(String) + Send>,
+    ) -> Result<ChatResponse, ModelError> {
+        let resp = self.chat(req).await?;
+        if let Some(content) = resp.message.content.as_deref() {
+            if !content.is_empty() {
+                on_delta(content.to_string());
+            }
+        }
+        Ok(resp)
+    }
 
     /// Resolves the model manifest digest reported by the local server, if available.
     async fn resolve_digest(&self, model: &str) -> Result<Option<String>, ModelError>;
@@ -178,6 +200,54 @@ struct WireChoice {
 }
 
 #[derive(Debug, Deserialize)]
+struct WireStreamChunk {
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    choices: Vec<WireStreamChoice>,
+    #[serde(default)]
+    usage: Option<WireUsage>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStreamChoice {
+    #[serde(default)]
+    delta: WireStreamDelta,
+    #[serde(default)]
+    finish_reason: Option<String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireStreamDelta {
+    #[serde(default)]
+    content: Option<String>,
+    #[serde(default)]
+    tool_calls: Option<Vec<WireStreamToolCall>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct WireStreamToolCall {
+    #[serde(default)]
+    index: usize,
+    #[serde(default)]
+    id: Option<String>,
+    #[serde(default, rename = "type")]
+    call_type: Option<String>,
+    #[serde(default)]
+    function: Option<WireStreamFunction>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WireStreamFunction {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    arguments: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
 struct WireUsage {
     #[serde(default)]
     prompt_tokens: usize,
@@ -283,6 +353,191 @@ impl ModelClient for OpenAiLocalClient {
             model: wire.model.unwrap_or_else(|| req.model.clone()),
             message: choice.message,
             finish_reason: choice.finish_reason,
+            usage,
+            tokens_per_sec,
+            elapsed_ms,
+        })
+    }
+
+    async fn chat_stream(
+        &self,
+        req: &ChatRequest,
+        mut on_delta: Box<dyn FnMut(String) + Send>,
+    ) -> Result<ChatResponse, ModelError> {
+        let started = Instant::now();
+        let mut stream_req = req.clone();
+        stream_req.stream = true;
+
+        let mut builder = self.http.post(&self.chat_url).json(&stream_req);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+
+        let resp = builder.send().await?;
+        let status = resp.status();
+        if !status.is_success() {
+            let body = resp.text().await?;
+            return Err(ModelError::ApiError {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|ct| ct.to_ascii_lowercase().contains("text/event-stream"));
+
+        if !is_sse {
+            let body = resp.text().await?;
+            let elapsed = started.elapsed();
+            let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+            let wire: WireChatResponse = serde_json::from_str(&body)?;
+            let choice = wire.choices.into_iter().next().ok_or_else(|| {
+                ModelError::EmptyResponse("model response contained zero choices".to_string())
+            })?;
+            if let Some(content) = choice.message.content.as_deref() {
+                if !content.is_empty() {
+                    on_delta(content.to_string());
+                }
+            }
+            let usage: TokenUsage = wire.usage.map(Into::into).unwrap_or_default();
+            let output_tokens = usage.output_tokens();
+            let elapsed_secs = elapsed.as_secs_f64();
+            let tokens_per_sec = if output_tokens > 0 && elapsed_secs > 0.0 {
+                Some((output_tokens as f64) / elapsed_secs)
+            } else {
+                None
+            };
+            return Ok(ChatResponse {
+                id: wire.id,
+                model: wire.model.unwrap_or_else(|| req.model.clone()),
+                message: choice.message,
+                finish_reason: choice.finish_reason,
+                usage,
+                tokens_per_sec,
+                elapsed_ms,
+            });
+        }
+
+        let mut stream = resp.bytes_stream();
+        let mut buffer = String::new();
+        let mut resp_id: Option<String> = None;
+        let mut resp_model: Option<String> = None;
+        let mut finish_reason: Option<String> = None;
+        let mut usage = TokenUsage::default();
+        let mut content_buf = String::new();
+        let mut tool_acc: BTreeMap<usize, (String, String, String, String)> = BTreeMap::new();
+
+        while let Some(chunk_res) = stream.next().await {
+            let bytes = chunk_res?;
+            buffer.push_str(&String::from_utf8_lossy(&bytes));
+
+            while let Some(newline_pos) = buffer.find('\n') {
+                let raw_line = buffer[..newline_pos].trim_end_matches('\r').trim().to_string();
+                buffer.drain(..=newline_pos);
+
+                let Some(data) = raw_line.strip_prefix("data:") else {
+                    continue;
+                };
+                let data = data.trim();
+                if data.is_empty() || data == "[DONE]" {
+                    continue;
+                }
+                let Ok(parsed) = serde_json::from_str::<WireStreamChunk>(data) else {
+                    continue;
+                };
+                if parsed.id.is_some() {
+                    resp_id = parsed.id;
+                }
+                if parsed.model.is_some() {
+                    resp_model = parsed.model;
+                }
+                if let Some(u) = parsed.usage {
+                    usage = u.into();
+                }
+                if let Some(choice) = parsed.choices.into_iter().next() {
+                    if choice.finish_reason.is_some() {
+                        finish_reason = choice.finish_reason;
+                    }
+                    if let Some(delta) = choice.delta.content {
+                        if !delta.is_empty() {
+                            content_buf.push_str(&delta);
+                            on_delta(delta);
+                        }
+                    }
+                    if let Some(tcs) = choice.delta.tool_calls {
+                        for tc in tcs {
+                            let entry = tool_acc.entry(tc.index).or_insert_with(|| {
+                                (
+                                    format!("call_{}", tc.index),
+                                    "function".to_string(),
+                                    String::new(),
+                                    String::new(),
+                                )
+                            });
+                            if let Some(id) = tc.id.filter(|s| !s.is_empty()) {
+                                entry.0 = id;
+                            }
+                            if let Some(ct) = tc.call_type.filter(|s| !s.is_empty()) {
+                                entry.1 = ct;
+                            }
+                            if let Some(func) = tc.function {
+                                if let Some(name) = func.name {
+                                    entry.2.push_str(&name);
+                                }
+                                if let Some(args) = func.arguments {
+                                    entry.3.push_str(&args);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let elapsed = started.elapsed();
+        let elapsed_ms = elapsed.as_millis().min(u128::from(u64::MAX)) as u64;
+        let tool_calls: Vec<ToolCall> = tool_acc
+            .into_values()
+            .filter(|(_, _, name, _)| !name.is_empty())
+            .map(|(id, call_type, name, arguments)| ToolCall {
+                id,
+                call_type,
+                function: FunctionCall { name, arguments },
+            })
+            .collect();
+
+        let message = ChatMessage {
+            role: Role::Assistant,
+            content: if content_buf.is_empty() {
+                None
+            } else {
+                Some(content_buf)
+            },
+            name: None,
+            tool_calls: if tool_calls.is_empty() {
+                None
+            } else {
+                Some(tool_calls)
+            },
+            tool_call_id: None,
+        };
+
+        let output_tokens = usage.output_tokens();
+        let elapsed_secs = elapsed.as_secs_f64();
+        let tokens_per_sec = if output_tokens > 0 && elapsed_secs > 0.0 {
+            Some((output_tokens as f64) / elapsed_secs)
+        } else {
+            None
+        };
+
+        Ok(ChatResponse {
+            id: resp_id,
+            model: resp_model.unwrap_or_else(|| req.model.clone()),
+            message,
+            finish_reason,
             usage,
             tokens_per_sec,
             elapsed_ms,
@@ -401,5 +656,55 @@ mod tests {
             verify_digest_match("qwen2.5:14b", "sha256:expected", None),
             Err(ModelError::DigestMismatch { actual: None, .. })
         ));
+    }
+
+    #[tokio::test]
+    async fn openai_local_client_chat_stream_emits_sse_deltas_and_reassembles_response() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 4096];
+            let _ = sock.read(&mut buf).await;
+            let sse_body = concat!(
+                "data: {\"id\":\"cmpl-1\",\"model\":\"qwen2.5-coder:3b\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Hello \"}}]}\n\n",
+                "data: {\"id\":\"cmpl-1\",\"model\":\"qwen2.5-coder:3b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"streaming \"}}]}\n\n",
+                "data: {\"id\":\"cmpl-1\",\"model\":\"qwen2.5-coder:3b\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"world!\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":10,\"completion_tokens\":3,\"total_tokens\":13}}\n\n",
+                "data: [DONE]\n\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                sse_body.len(),
+                sse_body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = OpenAiLocalClient::new(format!("http://{addr}/v1")).unwrap();
+        let req = ChatRequest::new("qwen2.5-coder:3b", vec![ChatMessage::user("hi")]);
+        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let chunks_clone = std::sync::Arc::clone(&chunks);
+
+        let resp = client
+            .chat_stream(
+                &req,
+                Box::new(move |delta| {
+                    chunks_clone.lock().unwrap().push(delta);
+                }),
+            )
+            .await
+            .unwrap();
+
+        let received = chunks.lock().unwrap().clone();
+        assert_eq!(received, vec!["Hello ", "streaming ", "world!"]);
+        assert_eq!(resp.message.content.as_deref(), Some("Hello streaming world!"));
+        assert_eq!(resp.finish_reason.as_deref(), Some("stop"));
+        assert_eq!(resp.usage.completion_tokens, 3);
+
+        server.await.unwrap();
     }
 }

@@ -75,6 +75,9 @@ export function App() {
   const [snapshotsError, setSnapshotsError] = useState<string | null>(null);
 
   const [sending, setSending] = useState(false);
+  const [streamingReplies, setStreamingReplies] = useState<
+    Record<string, string>
+  >({});
   const [resolvingToken, setResolvingToken] = useState<string | null>(null);
   const [togglingSkillKey, setTogglingSkillKey] = useState<string | null>(null);
   const [killingBotId, setKillingBotId] = useState<string | null>(null);
@@ -235,6 +238,12 @@ export function App() {
           break;
         }
         case "chat_message_added": {
+          setStreamingReplies((prev) => {
+            if (!(event.bot_id in prev)) return prev;
+            const next = { ...prev };
+            delete next[event.bot_id];
+            return next;
+          });
           setSessions((prev) => {
             const existing = prev[event.bot_id];
             if (!existing) return prev;
@@ -244,6 +253,22 @@ export function App() {
                 ...existing,
                 messages: [...existing.messages, event.message],
               },
+            };
+          });
+          break;
+        }
+        case "token_delta": {
+          setStreamingReplies((prev) => {
+            if (event.done) {
+              if (!(event.bot_id in prev)) return prev;
+              const next = { ...prev };
+              delete next[event.bot_id];
+              return next;
+            }
+            if (!event.delta) return prev;
+            return {
+              ...prev,
+              [event.bot_id]: (prev[event.bot_id] ?? "") + event.delta,
             };
           });
           break;
@@ -928,6 +953,9 @@ export function App() {
           modelDrawerOpen={modelDrawerOpen}
           mcpDrawerOpen={mcpDrawerOpen}
           composerDraft={composerDraft}
+          streamingReply={
+            selectedBotId ? (streamingReplies[selectedBotId] ?? "") : ""
+          }
           sending={sending}
           resolvingToken={resolvingToken}
           resettingBotId={resettingBotId}

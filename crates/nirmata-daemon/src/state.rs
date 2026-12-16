@@ -230,6 +230,15 @@ pub enum DaemonEvent {
         /// Appended message.
         message: ChatMessage,
     },
+    /// A live token delta streamed from the model for a bot's active turn.
+    TokenDelta {
+        /// Bot identifier.
+        bot_id: String,
+        /// Incremental text delta (`""` when `done == true`).
+        delta: String,
+        /// `true` once the current model completion stream finishes.
+        done: bool,
+    },
     /// A tool card was created or updated.
     ToolCardUpdated {
         /// Bot identifier.

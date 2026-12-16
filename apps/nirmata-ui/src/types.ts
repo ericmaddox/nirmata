@@ -398,6 +398,12 @@ export type DaemonEvent =
       message: ChatMessage;
     }
   | {
+      type: "token_delta";
+      bot_id: string;
+      delta: string;
+      done: boolean;
+    }
+  | {
       type: "tool_card_updated";
       bot_id: string;
       card: ToolCard;

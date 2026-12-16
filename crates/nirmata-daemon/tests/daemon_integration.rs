@@ -3921,3 +3921,72 @@ async fn schedule_persists_across_daemon_restart_and_fires_unattended() {
     state_3.set_bots_dir(bots_dir);
     assert!(state_3.scheduler.list_schedules().unwrap().is_empty());
 }
+
+/// Verifies that live chat turns emit `DaemonEvent::TokenDelta` (`done: false` chunks followed
+/// by `done: true`) over the daemon event bus used by `/api/ws`.
+#[tokio::test]
+async fn chat_turn_streams_token_delta_events_over_event_bus() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "stream-bot",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([ScriptedResponse::text(
+        "Streamed reply from local model.",
+    )]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let mut rx = state.subscribe_events();
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/stream-bot/chat"))
+        .json(&json!({ "message": "Say hello" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    let mut deltas = Vec::new();
+    let mut saw_done = false;
+    while let Ok(evt) = rx.try_recv() {
+        if let DaemonEvent::TokenDelta {
+            bot_id,
+            delta,
+            done,
+        } = evt
+        {
+            assert_eq!(bot_id, "stream-bot");
+            if done {
+                saw_done = true;
+            } else {
+                deltas.push(delta);
+            }
+        }
+    }
+    assert_eq!(deltas.concat(), "Streamed reply from local model.");
+    assert!(saw_done, "expected final TokenDelta {{ done: true }} event");
+
+    server_handle.abort();
+}
