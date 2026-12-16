@@ -205,11 +205,13 @@ pub fn find_chrome_binary() -> Option<PathBuf> {
 
     #[cfg(all(unix, not(target_os = "macos")))]
     {
+        // Prefer native .deb Google Chrome before distro Chromium wrappers (Ubuntu's
+        // `/usr/bin/chromium` is often a Snap stub that rejects `/tmp` user-data-dir).
         for p in [
-            "/usr/bin/chromium",
-            "/usr/bin/chromium-browser",
             "/usr/bin/google-chrome",
             "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
             "/snap/bin/chromium",
         ] {
             candidates.push(PathBuf::from(p));
@@ -651,6 +653,8 @@ async fn launch_isolated_chrome(
         .arg("--disable-background-networking")
         .arg("--disable-sync")
         .arg("--disable-extensions")
+        .arg("--disable-gpu")
+        .arg("--disable-dev-shm-usage")
         .arg("--mute-audio")
         .arg("--window-size=1280,800");
 
@@ -684,19 +688,33 @@ async fn launch_isolated_chrome(
     let mut reader = BufReader::new(stderr);
     let ws_browser_url = tokio::time::timeout(timeout, async {
         let mut line = String::new();
+        let mut recent_stderr: Vec<String> = Vec::new();
         loop {
             line.clear();
             let n = reader.read_line(&mut line).await.map_err(|e| {
                 ToolError::ExecutionFailed(format!("failed reading Chrome stderr: {e}"))
             })?;
             if n == 0 {
-                return Err(ToolError::ExecutionFailed(
-                    "Chrome exited before reporting DevTools listening URL".into(),
-                ));
+                let tail = recent_stderr.join(" | ");
+                let suffix = if tail.is_empty() {
+                    String::new()
+                } else {
+                    format!(" (stderr: {tail})")
+                };
+                return Err(ToolError::ExecutionFailed(format!(
+                    "Chrome exited before reporting DevTools listening URL{suffix}"
+                )));
             }
             if let Some(idx) = line.find("DevTools listening on ") {
                 let raw = line[idx + "DevTools listening on ".len()..].trim();
                 return Ok(raw.to_string());
+            }
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                if recent_stderr.len() >= 5 {
+                    recent_stderr.remove(0);
+                }
+                recent_stderr.push(trimmed.to_string());
             }
         }
     })
