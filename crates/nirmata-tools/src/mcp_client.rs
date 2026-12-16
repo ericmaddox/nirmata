@@ -339,8 +339,8 @@ impl McpClient {
                     .stdout(Stdio::piped())
                     .stderr(Stdio::null())
                     .kill_on_drop(true);
-                if let Ok(path) = std::env::var("PATH") {
-                    cmd.env("PATH", path);
+                for (k, v) in minimal_stdio_env() {
+                    cmd.env(k, v);
                 }
 
                 let mut child = cmd.spawn().map_err(|e| {
@@ -740,6 +740,29 @@ impl Tool for McpCallTool {
     }
 }
 
+/// Minimal non-secret OS runtime environment variables forwarded to `stdio` MCP child
+/// processes after `env_clear()`. On Windows, omitting `SystemRoot` breaks Win32/Winsock
+/// and Node.js/Python runtime initialization; user credentials and API keys are never forwarded.
+fn minimal_stdio_env() -> Vec<(&'static str, String)> {
+    #[cfg(windows)]
+    const ALLOWED_KEYS: &[&str] = &[
+        "PATH",
+        "SystemRoot",
+        "SYSTEMDRIVE",
+        "COMSPEC",
+        "PATHEXT",
+        "TEMP",
+        "TMP",
+    ];
+    #[cfg(not(windows))]
+    const ALLOWED_KEYS: &[&str] = &["PATH", "TMPDIR"];
+
+    ALLOWED_KEYS
+        .iter()
+        .filter_map(|&k| std::env::var(k).ok().map(|v| (k, v)))
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1103,5 +1126,21 @@ mod tests {
         }
 
         server_task.abort();
+    }
+
+    #[test]
+    fn minimal_stdio_env_includes_os_runtime_vars_and_excludes_secrets() {
+        let env_map: BTreeMap<&'static str, String> = minimal_stdio_env().into_iter().collect();
+        assert!(env_map.contains_key("PATH"), "PATH must be forwarded");
+        #[cfg(windows)]
+        assert!(
+            env_map.contains_key("SystemRoot"),
+            "SystemRoot must be forwarded on Windows for Win32/Node.js/Python stdio MCP servers"
+        );
+        // Secret-bearing env vars are never in the static allowlist.
+        assert!(!env_map.contains_key("OPENAI_API_KEY"));
+        assert!(!env_map.contains_key("ANTHROPIC_API_KEY"));
+        assert!(!env_map.contains_key("GITHUB_TOKEN"));
+        assert!(!env_map.contains_key("AWS_SECRET_ACCESS_KEY"));
     }
 }
