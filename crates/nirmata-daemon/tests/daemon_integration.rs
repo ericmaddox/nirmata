@@ -3990,3 +3990,205 @@ async fn chat_turn_streams_token_delta_events_over_event_bus() {
 
     server_handle.abort();
 }
+
+/// Regression test: the daemon must pass each Ollama bot's configured `max_context_tokens`
+/// explicitly as `options.num_ctx` to Ollama's native `/api/chat` endpoint (never relying on
+/// Ollama's 4096 default), and must fail closed if `/api/ps` reports that Ollama loaded a
+/// smaller context window than the prompt requires.
+#[tokio::test]
+async fn daemon_passes_bot_max_context_tokens_as_ollama_num_ctx_and_guards_ps() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = tmp.path().join("ctx-bot");
+    fs::create_dir_all(bot_dir.join("skills")).unwrap();
+    let ws_escaped = ws.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        bot_dir.join("bot.toml"),
+        format!(
+            r#"
+[bot]
+id = "ctx-bot"
+name = "Context Bot"
+role = "worker"
+description = "Verifies num_ctx passthrough"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:3b"
+max_context_tokens = 24576
+
+[tools]
+enabled = ["file_read"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{ws_escaped}"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(bot_dir.join("SOUL.md"), "# Soul\nYou are ctx-bot.").unwrap();
+
+    let ollama_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ollama_addr = ollama_listener.local_addr().unwrap();
+
+    let captured_num_ctx = Arc::new(std::sync::Mutex::new(Vec::<serde_json::Value>::new()));
+    let captured_clone = Arc::clone(&captured_num_ctx);
+    let ps_context_length = Arc::new(AtomicUsize::new(24_576));
+    let ps_ctx_clone = Arc::clone(&ps_context_length);
+
+    let mock_ollama = tokio::spawn(async move {
+        loop {
+            let Ok((mut sock, _)) = ollama_listener.accept().await else {
+                break;
+            };
+            let captured = Arc::clone(&captured_clone);
+            let ps_ctx = Arc::clone(&ps_ctx_clone);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+                loop {
+                    let Ok(n) = sock.read(&mut chunk).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&chunk[..n]);
+                    if header_end.is_none() {
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            header_end = Some(pos + 4);
+                            let headers = String::from_utf8_lossy(&buf[..pos]);
+                            for line in headers.lines().skip(1) {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.eq_ignore_ascii_case("content-length") {
+                                        content_length = v.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end {
+                        if buf.len() >= end + content_length {
+                            break;
+                        }
+                    }
+                }
+
+                let Some(end) = header_end else {
+                    return;
+                };
+                let header_str = String::from_utf8_lossy(&buf[..end]);
+                let req_line = header_str.lines().next().unwrap_or("");
+                let mut parts = req_line.split_whitespace();
+                let method = parts.next().unwrap_or("");
+                let path = parts.next().unwrap_or("");
+                let body = &buf[end..buf.len().min(end + content_length)];
+
+                let (content_type, resp_body) = match (method, path) {
+                    ("POST", "/api/chat") => {
+                        let parsed: serde_json::Value = serde_json::from_slice(body).unwrap();
+                        captured
+                            .lock()
+                            .unwrap()
+                            .push(parsed["options"]["num_ctx"].clone());
+                        let ndjson = concat!(
+                            "{\"model\":\"qwen2.5-coder:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"Context ok.\"},\"done\":false}\n",
+                            "{\"model\":\"qwen2.5-coder:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":40,\"eval_count\":3}\n"
+                        );
+                        ("application/x-ndjson", ndjson.to_string())
+                    }
+                    ("GET", "/api/ps") => {
+                        let loaded = ps_ctx.load(Ordering::SeqCst);
+                        let ps = json!({
+                            "models": [{
+                                "name": "qwen2.5-coder:3b",
+                                "model": "qwen2.5-coder:3b",
+                                "context_length": loaded,
+                            }]
+                        })
+                        .to_string();
+                        ("application/json", ps)
+                    }
+                    _ => {
+                        let err = json!({"error": format!("unexpected {method} {path}")}).to_string();
+                        let resp = format!(
+                            "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            err.len(),
+                            err
+                        );
+                        let _ = sock.write_all(resp.as_bytes()).await;
+                        return;
+                    }
+                };
+
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_body.len(),
+                    resp_body
+                );
+                let _ = sock.write_all(resp.as_bytes()).await;
+            });
+        }
+    });
+
+    let model_client = Arc::new(OpenAiLocalClient::new(format!("http://{ollama_addr}/v1")).unwrap());
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(FailingTestBackend::default()),
+        model_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Happy path: daemon sends options.num_ctx = 24576 to /api/chat and /api/ps matches.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/ctx-bot/chat"))
+        .json(&json!({ "message": "Hello" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(turn, TurnResult::Completed { ref reply, .. } if reply == "Context ok."),
+        "expected Completed turn, got {turn:?}"
+    );
+    assert_eq!(*captured_num_ctx.lock().unwrap(), vec![json!(24_576)]);
+
+    // 2. Fail-closed guard: if Ollama silently clamped context_length below the prompt size,
+    //    the daemon must reject the turn instead of accepting a silently truncated response.
+    ps_context_length.store(16, Ordering::SeqCst);
+    let resp = http
+        .post(format!("{base}/api/bots/ctx-bot/chat"))
+        .json(&json!({ "message": "This prompt easily exceeds sixteen tokens." }))
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !resp.status().is_success(),
+        "expected daemon to fail closed when /api/ps context_length is smaller than the prompt"
+    );
+    let err_body = resp.text().await.unwrap();
+    assert!(
+        err_body.contains("does not fit") && err_body.contains("16"),
+        "expected context overflow error mentioning 16-token limit, got: {err_body}"
+    );
+
+    server_handle.abort();
+    mock_ollama.abort();
+}

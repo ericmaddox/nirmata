@@ -11,6 +11,7 @@ use serde::Deserialize;
 use serde_json::json;
 
 use crate::error::ModelError;
+use crate::ollama;
 use crate::types::{
     ChatMessage, ChatRequest, ChatResponse, FunctionCall, Role, TokenUsage, ToolCall,
 };
@@ -178,6 +179,117 @@ impl OpenAiLocalClient {
     pub fn chat_url(&self) -> &str {
         &self.chat_url
     }
+
+    /// Sends `req` to Ollama's native `/api/chat` with `options.num_ctx = num_ctx`.
+    ///
+    /// Fails closed with [`ModelError::ContextOverflow`] if the prompt cannot fit `num_ctx`
+    /// (checked before sending) or the context Ollama actually loaded (read back from
+    /// `/api/ps` after the response). Returns `Ok(None)` when the server has no native
+    /// endpoint (HTTP 404/405, e.g. llama.cpp) so callers fall back to `/v1`.
+    async fn chat_ollama_native(
+        &self,
+        req: &ChatRequest,
+        num_ctx: usize,
+        on_delta: Option<&mut (dyn FnMut(String) + Send)>,
+    ) -> Result<Option<ChatResponse>, ModelError> {
+        let estimated = ollama::estimate_request_tokens(req);
+        ollama::ensure_fits(&req.model, estimated, num_ctx, "requested num_ctx")?;
+
+        let started = Instant::now();
+        let body = ollama::build_chat_body(req, num_ctx, on_delta.is_some());
+        let mut builder = self
+            .http
+            .post(format!("{}/api/chat", self.base_url))
+            .json(&body);
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+
+        let resp = builder.send().await?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND
+            || status == reqwest::StatusCode::METHOD_NOT_ALLOWED
+        {
+            // No native endpoint (non-Ollama server) or unknown model; `/v1` reports the latter.
+            return Ok(None);
+        }
+        if !status.is_success() {
+            let body = resp.text().await?;
+            return Err(ModelError::ApiError {
+                status: status.as_u16(),
+                body,
+            });
+        }
+
+        let mut acc = ollama::NativeAccumulator::new();
+        match on_delta {
+            None => {
+                let text = resp.text().await?;
+                acc.push(serde_json::from_str(&text)?)?;
+            }
+            Some(on_delta) => {
+                let mut stream = resp.bytes_stream();
+                let mut buffer = String::new();
+                while let Some(chunk_res) = stream.next().await {
+                    buffer.push_str(&String::from_utf8_lossy(&chunk_res?));
+                    while let Some(newline_pos) = buffer.find('\n') {
+                        let line = buffer[..newline_pos].trim().to_string();
+                        buffer.drain(..=newline_pos);
+                        push_ndjson_line(&mut acc, &line, on_delta)?;
+                    }
+                }
+                let rest = buffer.trim().to_string();
+                push_ndjson_line(&mut acc, &rest, on_delta)?;
+            }
+        }
+        let response = acc.finish(&req.model, started.elapsed());
+
+        self.verify_loaded_context(&req.model, estimated).await?;
+        Ok(Some(response))
+    }
+
+    /// Guard against Ollama loading a smaller context than requested (e.g. clamped by the
+    /// server). Only positive evidence of a too-small context fails; if `/api/ps` is
+    /// unavailable the explicitly requested `num_ctx` (already checked) stands.
+    async fn verify_loaded_context(&self, model: &str, estimated: usize) -> Result<(), ModelError> {
+        let mut builder = self.http.get(format!("{}/api/ps", self.base_url));
+        if let Some(key) = &self.api_key {
+            builder = builder.bearer_auth(key);
+        }
+        let Ok(resp) = builder.send().await else {
+            return Ok(());
+        };
+        if !resp.status().is_success() {
+            return Ok(());
+        }
+        let Ok(body) = resp.text().await else {
+            return Ok(());
+        };
+        if let Some(loaded) = ollama::loaded_context_length(&body, model) {
+            ollama::ensure_fits(
+                model,
+                estimated,
+                loaded,
+                "context Ollama actually loaded, per /api/ps",
+            )?;
+        }
+        Ok(())
+    }
+}
+
+fn push_ndjson_line(
+    acc: &mut ollama::NativeAccumulator,
+    line: &str,
+    on_delta: &mut (dyn FnMut(String) + Send),
+) -> Result<(), ModelError> {
+    if line.is_empty() {
+        return Ok(());
+    }
+    let chunk: ollama::NativeChunk = serde_json::from_str(line)?;
+    if let Some(delta) = acc.push(chunk)? {
+        on_delta(delta);
+    }
+    Ok(())
 }
 
 #[derive(Debug, Deserialize)]
@@ -313,6 +425,12 @@ struct OllamaShowResponse {
 #[async_trait]
 impl ModelClient for OpenAiLocalClient {
     async fn chat(&self, req: &ChatRequest) -> Result<ChatResponse, ModelError> {
+        if let Some(num_ctx) = req.num_ctx {
+            if let Some(resp) = self.chat_ollama_native(req, num_ctx, None).await? {
+                return Ok(resp);
+            }
+        }
+
         let started = Instant::now();
 
         let mut builder = self.http.post(&self.chat_url).json(req);
@@ -364,6 +482,15 @@ impl ModelClient for OpenAiLocalClient {
         req: &ChatRequest,
         mut on_delta: Box<dyn FnMut(String) + Send>,
     ) -> Result<ChatResponse, ModelError> {
+        if let Some(num_ctx) = req.num_ctx {
+            if let Some(resp) = self
+                .chat_ollama_native(req, num_ctx, Some(on_delta.as_mut()))
+                .await?
+            {
+                return Ok(resp);
+            }
+        }
+
         let started = Instant::now();
         let mut stream_req = req.clone();
         stream_req.stream = true;
@@ -706,5 +833,221 @@ mod tests {
         assert_eq!(resp.usage.completion_tokens, 3);
 
         server.await.unwrap();
+    }
+
+    async fn read_http_request(
+        sock: &mut tokio::net::TcpStream,
+    ) -> (String, String, Vec<u8>) {
+        use tokio::io::AsyncReadExt;
+
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 4096];
+        let mut header_end = None;
+        let mut content_length = 0usize;
+
+        loop {
+            let n = sock.read(&mut tmp).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if header_end.is_none() {
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    header_end = Some(pos + 4);
+                    let headers = String::from_utf8_lossy(&buf[..pos]);
+                    for line in headers.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_length = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(end) = header_end {
+                if buf.len() >= end + content_length {
+                    break;
+                }
+            }
+        }
+
+        let end = header_end.unwrap_or(buf.len());
+        let header_str = String::from_utf8_lossy(&buf[..end]);
+        let req_line = header_str.lines().next().unwrap_or("");
+        let mut parts = req_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_string();
+        let path = parts.next().unwrap_or("").to_string();
+        let body = buf[end..buf.len().min(end + content_length)].to_vec();
+        (method, path, body)
+    }
+
+    #[tokio::test]
+    async fn ollama_native_chat_stream_passes_num_ctx_and_verifies_ps() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(None::<serde_json::Value>));
+        let captured_clone = std::sync::Arc::clone(&captured);
+
+        let server = tokio::spawn(async move {
+            // Request 1: POST /api/chat (NDJSON stream)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, body) = read_http_request(&mut sock).await;
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/api/chat");
+            let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            *captured_clone.lock().unwrap() = Some(parsed);
+
+            let ndjson = concat!(
+                "{\"model\":\"qwen2.5-coder:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"Hello \"},\"done\":false}\n",
+                "{\"model\":\"qwen2.5-coder:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"ctx!\"},\"done\":false}\n",
+                "{\"model\":\"qwen2.5-coder:3b\",\"message\":{\"role\":\"assistant\",\"content\":\"\"},\"done\":true,\"done_reason\":\"stop\",\"prompt_eval_count\":12,\"eval_count\":4}\n"
+            );
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/x-ndjson\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ndjson.len(),
+                ndjson
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 2: GET /api/ps guard
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (method, path, _) = read_http_request(&mut sock).await;
+            assert_eq!(method, "GET");
+            assert_eq!(path, "/api/ps");
+            let ps = r#"{"models":[{"name":"qwen2.5-coder:3b","model":"qwen2.5-coder:3b","context_length":16384}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ps.len(),
+                ps
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = OpenAiLocalClient::new(format!("http://{addr}/v1")).unwrap();
+        let mut req = ChatRequest::new("qwen2.5-coder:3b", vec![ChatMessage::user("hi")]);
+        req.num_ctx = Some(16_384);
+
+        let chunks = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let chunks_clone = std::sync::Arc::clone(&chunks);
+        let resp = client
+            .chat_stream(
+                &req,
+                Box::new(move |delta| chunks_clone.lock().unwrap().push(delta)),
+            )
+            .await
+            .unwrap();
+
+        server.await.unwrap();
+
+        let sent = captured.lock().unwrap().clone().expect("captured /api/chat body");
+        assert_eq!(sent["options"]["num_ctx"], json!(16_384));
+        assert_eq!(sent["stream"], json!(true));
+        assert_eq!(*chunks.lock().unwrap(), vec!["Hello ", "ctx!"]);
+        assert_eq!(resp.message.content.as_deref(), Some("Hello ctx!"));
+        assert_eq!(resp.usage.prompt_tokens, 12);
+        assert_eq!(resp.usage.completion_tokens, 4);
+    }
+
+    #[tokio::test]
+    async fn ollama_native_chat_fails_closed_when_ps_reports_smaller_loaded_context() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Request 1: POST /api/chat
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, path, _) = read_http_request(&mut sock).await;
+            assert_eq!(path, "/api/chat");
+            let body = r#"{"model":"qwen2.5-coder:3b","message":{"role":"assistant","content":"truncated"},"done":true,"done_reason":"stop","prompt_eval_count":32,"eval_count":1}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 2: GET /api/ps reports a silently clamped 32-token context
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, path, _) = read_http_request(&mut sock).await;
+            assert_eq!(path, "/api/ps");
+            let ps = r#"{"models":[{"name":"qwen2.5-coder:3b","model":"qwen2.5-coder:3b","context_length":32}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                ps.len(),
+                ps
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = OpenAiLocalClient::new(format!("http://{addr}/v1")).unwrap();
+        // Long enough to exceed 32 estimated tokens, well below requested 16384.
+        let mut req = ChatRequest::new(
+            "qwen2.5-coder:3b",
+            vec![ChatMessage::user("word ".repeat(80))],
+        );
+        req.num_ctx = Some(16_384);
+
+        let err = client.chat(&req).await.unwrap_err();
+        server.await.unwrap();
+
+        assert!(
+            matches!(
+                err,
+                ModelError::ContextOverflow {
+                    context_limit: 32,
+                    ..
+                }
+            ),
+            "expected ContextOverflow at 32 tokens, got {err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn ollama_native_chat_falls_back_to_v1_when_native_endpoint_returns_404() {
+        use tokio::io::AsyncWriteExt;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let server = tokio::spawn(async move {
+            // Request 1: POST /api/chat -> 404 (e.g. llama.cpp without Ollama native API)
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, path, _) = read_http_request(&mut sock).await;
+            assert_eq!(path, "/api/chat");
+            let not_found = r#"{"error":"not found"}"#;
+            let resp = format!(
+                "HTTP/1.1 404 Not Found\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                not_found.len(),
+                not_found
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // Request 2: fallback POST /v1/chat/completions
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let (_, path, _) = read_http_request(&mut sock).await;
+            assert_eq!(path, "/v1/chat/completions");
+            let body = r#"{"id":"cmpl-fb","model":"local-llm","choices":[{"index":0,"message":{"role":"assistant","content":"fallback ok"},"finish_reason":"stop"}],"usage":{"prompt_tokens":5,"completion_tokens":2,"total_tokens":7}}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let client = OpenAiLocalClient::new(format!("http://{addr}/v1")).unwrap();
+        let mut req = ChatRequest::new("local-llm", vec![ChatMessage::user("hi")]);
+        req.num_ctx = Some(8_192);
+
+        let resp = client.chat(&req).await.unwrap();
+        server.await.unwrap();
+        assert_eq!(resp.message.content.as_deref(), Some("fallback ok"));
     }
 }

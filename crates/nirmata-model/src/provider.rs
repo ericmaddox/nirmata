@@ -552,6 +552,14 @@ impl ModelClient for MultiProviderClient {
         }
 
         let response = match self.config.provider {
+            // An explicit context window requires Ollama's native API (see `ChatRequest::num_ctx`).
+            ProviderKind::Ollama if req.num_ctx.is_some() => {
+                let mut local = OpenAiLocalClient::new(&self.base_url)?;
+                if let Some(ref key) = self.config.api_key {
+                    local = local.with_api_key(key.clone());
+                }
+                local.chat(req).await?
+            }
             ProviderKind::Ollama => self.chat_openai_compat(req, false).await?,
             ProviderKind::OpenAi | ProviderKind::Gemini => {
                 self.chat_openai_compat(req, true).await?

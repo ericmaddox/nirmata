@@ -217,6 +217,14 @@ pub struct ChatRequest {
     /// Whether to request server-sent event streaming.
     #[serde(default)]
     pub stream: bool,
+    /// Explicit context window (in tokens) the model server must load for this request.
+    ///
+    /// When set, [`crate::client::OpenAiLocalClient`] sends the request to Ollama's native
+    /// `/api/chat` endpoint with `options.num_ctx`, because the OpenAI-compatible endpoint
+    /// ignores it and silently truncates prompts beyond the server default (4096 tokens).
+    /// Never serialized into OpenAI-compatible payloads.
+    #[serde(skip)]
+    pub num_ctx: Option<usize>,
 }
 
 impl ChatRequest {
@@ -230,6 +238,7 @@ impl ChatRequest {
             temperature: None,
             max_tokens: None,
             stream: false,
+            num_ctx: None,
         }
     }
 }

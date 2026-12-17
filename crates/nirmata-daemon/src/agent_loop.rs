@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use nirmata_core::{
     redact_secrets, BotFolder, BotRole, ChangedFile, HandoffRequest, HandoffResult, HandoffStatus,
-    MemoryKind, MemoryProvenance, PolicyDecision, RiskClass, TapeEventType, TrustLevel,
+    MemoryKind, MemoryProvenance, PolicyDecision, ProviderKind, RiskClass, TapeEventType,
+    TrustLevel,
 };
 use nirmata_model::{
     compact_messages, extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
@@ -778,6 +779,11 @@ async fn drive_agent_loop(
             let mut req = ChatRequest::new(bot.folder.config.effective_model(), full_messages);
             if !tool_defs.is_empty() {
                 req.tools = Some(tool_defs);
+            }
+            // Pin the bot's context window explicitly: without it Ollama loads its server
+            // default (4096 tokens) and silently truncates longer prompts.
+            if bot.folder.config.model.provider == ProviderKind::Ollama {
+                req.num_ctx = Some(bot.folder.config.model.max_context_tokens);
             }
 
             (req, bot.loop_breaker.steps_taken())

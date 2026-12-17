@@ -74,6 +74,22 @@ pub enum ModelError {
         cap_usd: Option<f64>,
     },
 
+    /// Prompt does not fit the model's context window; refused rather than letting the
+    /// model server silently truncate it (fail-closed).
+    #[error(
+        "prompt for '{model}' (~{estimated_prompt_tokens} estimated tokens) does not fit the {context_limit}-token context window ({detail}); refusing rather than letting the model server silently truncate it"
+    )]
+    ContextOverflow {
+        /// Model identifier.
+        model: String,
+        /// Conservative estimate of the prompt size in tokens.
+        estimated_prompt_tokens: usize,
+        /// Context window the prompt was checked against.
+        context_limit: usize,
+        /// Which limit was exceeded (requested `num_ctx` or the context actually loaded).
+        detail: String,
+    },
+
     /// Required API key for a cloud model provider is missing from the secret vault.
     #[error("missing API key for provider '{0}'")]
     MissingProviderKey(String),
