@@ -12,7 +12,7 @@ Run the evidence yourself:
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p nirmata-cli -- eval --json   # 25 fixtures: B01-B13 functional, P01-P12 security
+cargo run -p nirmata-cli -- eval --json   # 28 fixtures: B01-B13 functional, P01-P15 security
 ```
 
 CI runs all three on Windows, macOS, and Linux for every push and pull

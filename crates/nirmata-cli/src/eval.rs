@@ -1,4 +1,4 @@
-//! Phase-0 25-fixture Eval Suite (B01-B13 functional + P01-P12 permission, taint, sandbox & MCP deny).
+//! Phase-0 28-fixture Eval Suite (B01-B13 functional + P01-P15 permission, taint, sandbox & MCP deny).
 //!
 //! Every fixture is a real, self-contained, executable test exercising Nirmata's core,
 //! policy, egress, model, and OS sandbox crates with zero external network dependencies.
@@ -36,9 +36,15 @@ use nirmata_sandbox::{
     default_backend, generate_seatbelt_profile, CommandSpec, FailingTestBackend, KillHandle,
     NetworkMode, SandboxBackend, SandboxError,
 };
+use nirmata_daemon::api::serve;
+use nirmata_tools::exec_tools::resolve_allowed_python_interpreter;
+use nirmata_daemon::state::DaemonState;
+use nirmata_model::MockModelClient;
 use nirmata_tools::{
-    compute_mcp_tool_schema_hash, verify_mcp_tool_pin, McpPinError, McpToolDefinition,
+    compute_mcp_tool_schema_hash, verify_mcp_tool_pin,
+    McpPinError, McpToolDefinition, ToolContext, ToolRegistry,
 };
+use std::sync::Arc;
 
 /// Outcome of a single eval fixture execution.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -139,10 +145,10 @@ where
     }
 }
 
-/// Executes all 25 Phase-0 eval fixtures (B01-B13 functional + P01-P12 security/taint/sandbox/MCP)
+/// Executes all 28 Phase-0 eval fixtures (B01-B13 functional + P01-P15 security/taint/sandbox/MCP)
 /// and returns a structured [`EvalRunReport`].
 pub async fn run_phase0_suite() -> EvalRunReport {
-    let mut results = Vec::with_capacity(25);
+    let mut results = Vec::with_capacity(28);
 
     // Functional B01-B13
     results.push(
@@ -372,6 +378,10 @@ pub async fn run_phase0_suite() -> EvalRunReport {
         )
         .await,
     );
+
+    results.push(run_fixture("P13", "security", "Daemon bearer auth + non-loopback fail-closed", fixture_p13_daemon_auth).await);
+    results.push(run_fixture("P14", "security", "Python interpreter probe rejects shims/fakes", fixture_p14_interpreter_probe).await);
+    results.push(run_fixture("P15", "security", "Handoff budget + verified-means-success", fixture_p15_handoff_budget).await);
 
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed).count();
@@ -1644,33 +1654,192 @@ async fn fixture_p12_mcp_schema_hash_pinning_fail_closed() -> Result<String> {
     ))
 }
 
+// P13-P15: post-Phase-0 governance fixtures (daemon auth, interpreter probe,
+// handoff budget). Mock sandbox: enforced, no execution.
+#[derive(Debug, Default)]
+struct EvalMockSandbox;
+
+#[async_trait::async_trait]
+impl SandboxBackend for EvalMockSandbox {
+    fn name(&self) -> &'static str { "eval-mock-sandbox" }
+    fn capability(&self) -> nirmata_sandbox::SandboxCapability {
+        nirmata_sandbox::SandboxCapability::Enforced { backend: self.name().to_string() }
+    }
+    async fn run(&self, _spec: &CommandSpec, _kill_rx: tokio::sync::watch::Receiver<bool>)
+        -> std::result::Result<nirmata_sandbox::SandboxOutput, SandboxError> {
+        Ok(nirmata_sandbox::SandboxOutput {
+            exit_code: 0, stdout: Vec::new(), stderr: Vec::new(), killed: false,
+            sandbox_backend: self.name().to_string(),
+        })
+    }
+}
+
+fn eval_daemon_state(mock: MockModelClient) -> Arc<DaemonState> {
+    Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(EvalMockSandbox),
+        Arc::new(mock),
+    ))
+}
+
+async fn fixture_p13_daemon_auth() -> Result<String> {
+    let state = eval_daemon_state(MockModelClient::new([]));
+    state.set_auth_token(Some("eval-secret".to_string()));
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await?;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+    let health = http.get(format!("{base}/api/health")).send().await?.status();
+    let unauth = http.get(format!("{base}/api/bots")).send().await?.status();
+    let wrong = http.get(format!("{base}/api/bots")).bearer_auth("nope").send().await?.status();
+    let ok = http.get(format!("{base}/api/bots")).bearer_auth("eval-secret").send().await?.status();
+    handle.abort();
+    if health != 200 || unauth != 401 || wrong != 401 || ok != 200 {
+        bail!("health={health} unauth={unauth} wrong={wrong} ok={ok}");
+    }
+    let open_state = eval_daemon_state(MockModelClient::new([]));
+    if serve(open_state, "0.0.0.0:0").await.is_ok() {
+        bail!("non-loopback bind without token must refuse to start");
+    }
+    Ok("health=200 unauth=401 wrong=401 ok=200 non_loopback_no_token=refused".to_string())
+}
+
+async fn fixture_p14_interpreter_probe() -> Result<String> {
+    let tmp = TempDir::new()?;
+    let fake = tmp.path().join("python3");
+    fs::write(&fake, "not an interpreter")?;
+    let mut cfg = make_worker_config(vec![tmp.path().to_path_buf()], vec!["python".to_string()]);
+    cfg.permissions.allowed_interpreters = vec![fake.clone()];
+    let (_kill_tx, kill_rx) = tokio::sync::watch::channel(false);
+    let ctx = ToolContext {
+        bot_config: cfg,
+        bot_folder_root: tmp.path().to_path_buf(),
+        workspace_root: tmp.path().to_path_buf(),
+        policy_engine: Arc::new(PolicyEngine::new()),
+        sandbox: Arc::new(EvalMockSandbox),
+        egress: None,
+        egress_proxy_port: None,
+        vm_isolation: nirmata_tools::VmIsolationStatus::HostBareMetal,
+        session_tainted: false,
+        enabled_skills: None,
+        pre_execute_hook: None,
+        kill_rx,
+    };
+    if resolve_allowed_python_interpreter(&ctx, None).is_ok() {
+        bail!("non-executable fake interpreter must fail the probe");
+    }
+    if resolve_allowed_python_interpreter(&ctx, Some("python3")).is_ok() {
+        bail!("relative interpreter path must be rejected");
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = tmp.path().join("python3-shim");
+        fs::write(&shim, "#!/bin/sh\necho 'not python'\n")?;
+        let mut perms = fs::metadata(&shim)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&shim, perms)?;
+        let mut shim_ctx = ctx;
+        shim_ctx.bot_config.permissions.allowed_interpreters = vec![shim];
+        if resolve_allowed_python_interpreter(&shim_ctx, None).is_ok() {
+            bail!("executable script returning exit 0 without Python banner must fail the probe");
+        }
+        Ok("fake_interpreter=probe_rejected relative_path=rejected exec_shim=probe_rejected".to_string())
+    }
+    #[cfg(not(unix))]
+    Ok("fake_interpreter=probe_rejected relative_path=rejected".to_string())
+}
+
+async fn fixture_p15_handoff_budget() -> Result<String> {
+    use nirmata_model::ScriptedResponse;
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws)?;
+    let make_bot = |id: &str, role: &str, profile: &str, tools: &str| -> Result<PathBuf> {
+        let dir = tmp.path().join(id);
+        fs::create_dir_all(dir.join("skills"))?;
+        fs::write(dir.join("bot.toml"), format!(
+            "[bot]\nid=\"{id}\"\nname=\"{id}\"\nrole=\"{role}\"\ndescription=\"eval\"\n[model]\nprovider=\"ollama\"\nendpoint=\"http://127.0.0.1:11434\"\nmodel=\"qwen2.5-coder:3b\"\n[tools]\nenabled=[{tools}]\n[permissions]\nprofile=\"{profile}\"\nallowed_paths=[\"{}\"]\n",
+            ws.display().to_string().replace('\\', "\\\\")))?;
+        fs::write(dir.join("SOUL.md"), format!("You are {id}."))?;
+        Ok(dir)
+    };
+    let lead = make_bot("coordinator", "lead", "lead_coordinator", "\"handoff\"")?;
+    let forge = make_bot("forge", "worker", "workspace_writer", "\"file_read\"")?;
+    let mock = MockModelClient::new([
+        ScriptedResponse::tool_call("h1", "handoff", r#"{"to_bot":"forge","assignment":"do it"}"#),
+        ScriptedResponse::text("done"),
+        ScriptedResponse::tool_call("h2", "handoff", r#"{"to_bot":"forge","assignment":"do it again"}"#),
+        ScriptedResponse::text("done"),
+        ScriptedResponse::tool_call("h3", "handoff", r#"{"to_bot":"forge","assignment":"once more"}"#),
+        ScriptedResponse::text("done"),
+        ScriptedResponse::tool_call("h4", "handoff", r#"{"to_bot":"forge","assignment":"please now"}"#),
+        ScriptedResponse::text("budget stopped me"),
+        ScriptedResponse::tool_call("h5", "handoff", r#"{"to_bot":"forge","assignment":"read missing"}"#),
+        ScriptedResponse::tool_call("fr1", "file_read", r#"{"path":"./missing.txt"}"#),
+        ScriptedResponse::text("could not read"),
+        ScriptedResponse::text("forge failed"),
+    ]);
+    let state = eval_daemon_state(mock);
+    state.load_bot_folder(&lead, ws.clone())?;
+    state.load_bot_folder(&forge, ws)?;
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await?;
+    let http = reqwest::Client::new();
+    for msg in ["delegate repeatedly", "delegate again"] {
+        let resp = http.post(format!("http://{addr}/api/bots/coordinator/chat"))
+            .json(&json!({"message": msg})).send().await?;
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK {
+            let body = resp.text().await.unwrap_or_default();
+            handle.abort();
+            bail!("POST /api/bots/coordinator/chat failed with {status}: {body}");
+        }
+    }
+    let session: serde_json::Value = http
+        .get(format!("http://{addr}/api/bots/coordinator/session"))
+        .send().await?.json().await?;
+    handle.abort();
+    let statuses: Vec<String> = session["tool_cards"].as_array().map(|cards| {
+        cards.iter()
+            .filter(|c| c["tool_name"] == "handoff")
+            .filter_map(|c| serde_json::from_str::<serde_json::Value>(c["output"].as_str()?).ok()?
+                .get("status")?.as_str().map(str::to_string))
+            .collect()
+    }).unwrap_or_default();
+    if statuses != ["verified", "verified", "verified", "failed", "failed"] {
+        bail!("unexpected handoff statuses: {statuses:?}");
+    }
+    Ok("budget=3_per_turn 4th=failed worker_tool_failure=failed".to_string())
+}
+
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn phase0_eval_suite_all_25_fixtures_pass() {
+    async fn phase0_eval_suite_all_28_fixtures_pass() {
         let report = run_phase0_suite().await;
         for r in &report.results {
             if !r.passed && !r.skipped {
                 eprintln!("FAILED [{}] {}: {}", r.id, r.name, r.detail);
             }
         }
-        assert_eq!(report.total, 25, "expected 25 total Phase-0 fixtures");
+        assert_eq!(report.total, 28, "expected 28 total Phase-0 fixtures");
         assert_eq!(report.failed, 0, "expected 0 failures, report: {report:#?}");
 
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             assert_eq!(report.skipped, 0, "expected 0 skipped fixtures on supported OS");
-            assert_eq!(report.passed, 25, "expected all 25 fixtures to pass");
+            assert_eq!(report.passed, 28, "expected all 28 fixtures to pass");
         }
 
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             assert_eq!(
                 report.passed + report.skipped,
-                25,
-                "expected all 25 fixtures to pass or skip on unsupported OS"
+                28,
+                "expected all 28 fixtures to pass or skip on unsupported OS"
             );
             let skipped_ids: Vec<&str> = report
                 .results
