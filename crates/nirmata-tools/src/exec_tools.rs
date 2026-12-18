@@ -223,11 +223,6 @@ fn default_allowed_python_paths() -> Vec<PathBuf> {
     }
 }
 
-/// Probes an interpreter candidate: it must actually run and report a
-/// Python version within 2 seconds. Catches broken installs before
-/// approval, so execution never fails on interpreter plumbing.
-/// Only ever called on allowlisted/default trusted paths; runs with a
-/// cleared environment and null stdin/stdout pipes capped by the timeout.
 /// Drains a child output pipe on a background thread while capturing at most
 /// `MAX_CAPTURE` bytes so noisy binaries cannot deadlock on a full pipe buffer
 /// or cause unbounded memory growth.
@@ -254,7 +249,51 @@ fn drain_probe_pipe(
     })
 }
 
+fn probe_cache_key(path: &Path) -> Option<(PathBuf, u64, u128)> {
+    let meta = fs::metadata(path).ok()?;
+    let modified = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some((path.to_path_buf(), meta.len(), modified))
+}
+
+fn probe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u128), bool>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u128), bool>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Probes an interpreter candidate: it must actually run and report a
+/// Python version within 2 seconds. Catches broken installs before
+/// approval, so execution never fails on interpreter plumbing.
+/// Only ever called on allowlisted/default trusted paths; runs with a
+/// cleared environment and null stdin/stdout pipes capped by the timeout.
+/// Results are cached per `(path, size, mtime)` so repeated proposals do
+/// not re-spawn the interpreter unless the binary changes on disk.
 fn probe_python_interpreter(path: &Path) -> bool {
+    let cache_key = probe_cache_key(path);
+    if let Some(ref key) = cache_key {
+        if let Ok(guard) = probe_cache().lock() {
+            if let Some(&cached) = guard.get(key) {
+                return cached;
+            }
+        }
+    }
+    let result = probe_python_interpreter_uncached(path);
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = probe_cache().lock() {
+            guard.insert(key, result);
+        }
+    }
+    result
+}
+
+fn probe_python_interpreter_uncached(path: &Path) -> bool {
     // The macOS xcrun shim passes --version outside the sandbox, so the
     // probe alone cannot catch it; reject the known shim paths outright.
     // Callers pass canonicalized paths, so symlinks to the shim resolve
@@ -396,10 +435,20 @@ pub fn resolve_allowed_python_interpreter(
     requested: Option<&str>,
 ) -> Result<PathBuf, ToolError> {
     let (candidates, explicit_req) = allowed_python_interpreter_candidates(ctx, requested)?;
-    candidates
-        .into_iter()
-        .find(|canon| probe_python_interpreter(canon))
-        .ok_or_else(|| probe_error(explicit_req.as_deref()))
+    let run_probe = || {
+        candidates
+            .into_iter()
+            .find(|canon| probe_python_interpreter(canon))
+    };
+    let found = match tokio::runtime::Handle::try_current() {
+        Ok(handle)
+            if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread =>
+        {
+            tokio::task::block_in_place(run_probe)
+        }
+        _ => run_probe(),
+    };
+    found.ok_or_else(|| probe_error(explicit_req.as_deref()))
 }
 
 /// Async variant that runs the blocking `--version` probe on Tokio's blocking pool.
