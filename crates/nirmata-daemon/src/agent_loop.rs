@@ -2296,35 +2296,54 @@ async fn execute_handoff_tool_proposal(
     }))
 }
 
+/// Returns true for synthetic loop-breaker cards (`RepeatSuccessNudge` and
+/// `HaltRepeatedSuccess`) that never actually re-executed the tool.
+fn is_synthetic_loop_breaker_card(card: &ToolCard) -> bool {
+    if card.exit_code.is_some() {
+        return false;
+    }
+    let Some(output) = card.output.as_deref() else {
+        return false;
+    };
+    output.starts_with("ALREADY COMPLETED: Tool '")
+        || (output.starts_with("Completed: '")
+            && output.contains("already succeeded earlier in this turn (stopped repeated call #"))
+}
+
 /// Returns a plain-language description of the last unrecovered tool
 /// failure among worker cards created since `cards_before`, if any.
-/// A failure is recovered when a later card for the same tool completes.
+/// Recovery is tracked per tool name so a later success on tool B never
+/// masks an unrecovered failure on tool A.
 fn unrecovered_worker_failure(
     to_arc: &Arc<std::sync::Mutex<crate::state::BotRuntime>>,
     cards_before: usize,
 ) -> Option<String> {
     let bot = to_arc.lock().ok()?;
     let new_cards = bot.tool_cards.get(cards_before..).unwrap_or(&[]);
-    let mut last_failure: Option<(usize, String, String)> = None;
-    for (idx, card) in new_cards.iter().enumerate() {
+    let mut unrecovered: std::collections::BTreeMap<&str, &str> =
+        std::collections::BTreeMap::new();
+    let mut last_unrecovered_order: Vec<&str> = Vec::new();
+    for card in new_cards {
         let failed = card.status == "error"
             || card.status == "denied"
             || card.exit_code.is_some_and(|c| c != 0);
         if failed {
-            last_failure = Some((
-                idx,
-                card.tool_name.clone(),
-                card.output.clone().unwrap_or_default(),
-            ));
+            let tool = card.tool_name.as_str();
+            let output = card.output.as_deref().unwrap_or("");
+            unrecovered.insert(tool, output);
+            last_unrecovered_order.retain(|t| *t != tool);
+            last_unrecovered_order.push(tool);
+        } else if card.status == "completed"
+            && card.exit_code.is_none_or(|c| c == 0)
+            && !is_synthetic_loop_breaker_card(card)
+        {
+            let tool = card.tool_name.as_str();
+            unrecovered.remove(tool);
+            last_unrecovered_order.retain(|t| *t != tool);
         }
     }
-    let (fail_idx, tool, output) = last_failure?;
-    let recovered = new_cards[fail_idx + 1..]
-        .iter()
-        .any(|c| c.tool_name == tool && c.status == "completed");
-    if recovered {
-        return None;
-    }
+    let tool = last_unrecovered_order.last().copied()?;
+    let output = unrecovered.get(tool).copied().unwrap_or("");
     let first_line = output.lines().next().unwrap_or("").trim();
     Some(if first_line.is_empty() {
         format!("tool '{tool}' failed")
@@ -2394,7 +2413,7 @@ async fn execute_handoff_with_card(
         }
     };
     if budget_exceeded {
-        req.result = Some(HandoffResult {
+        let result = HandoffResult {
             status: HandoffStatus::Failed,
             summary: format!(
                 "Handoff budget exhausted: {} handoffs already dispatched this turn (limit {MAX_HANDOFFS_PER_TURN}). Stopping instead of re-delegating; report what was tried and why it failed.",
@@ -2402,7 +2421,27 @@ async fn execute_handoff_with_card(
             ),
             changed_paths: Vec::new(),
             evidence_tape_ref: None,
-        });
+        };
+        req.result = Some(result.clone());
+        let secrets = state.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        {
+            let mut from_bot = from_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("from_bot lock poisoned".to_string()))?;
+            from_bot.log_tape(
+                TapeEventType::HandoffCompleted,
+                json!({
+                    "handoff_id": req.handoff_id,
+                    "to_bot": req.to_bot,
+                    "status": result.status,
+                    "summary": result.summary,
+                    "changed_paths": result.changed_paths,
+                    "evidence_tape_ref": result.evidence_tape_ref,
+                }),
+                &secret_refs,
+            )?;
+        }
         state.emit(DaemonEvent::HandoffCompleted {
             handoff: req.clone(),
         });
