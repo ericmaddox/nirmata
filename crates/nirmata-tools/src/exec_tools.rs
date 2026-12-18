@@ -249,7 +249,10 @@ fn drain_probe_pipe(
     })
 }
 
-fn probe_cache_key(path: &Path) -> Option<(PathBuf, u64, u128)> {
+type ProbeCacheKey = (PathBuf, u64, u128);
+type ProbeCache = std::sync::Mutex<std::collections::HashMap<ProbeCacheKey, bool>>;
+
+fn probe_cache_key(path: &Path) -> Option<ProbeCacheKey> {
     let meta = fs::metadata(path).ok()?;
     let modified = meta
         .modified()
@@ -260,11 +263,8 @@ fn probe_cache_key(path: &Path) -> Option<(PathBuf, u64, u128)> {
     Some((path.to_path_buf(), meta.len(), modified))
 }
 
-fn probe_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u128), bool>>
-{
-    static CACHE: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<(PathBuf, u64, u128), bool>>,
-    > = std::sync::OnceLock::new();
+fn probe_cache() -> &'static ProbeCache {
+    static CACHE: std::sync::OnceLock<ProbeCache> = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 
