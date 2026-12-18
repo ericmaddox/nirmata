@@ -217,6 +217,10 @@ export interface ToolCard {
   exit_code: number | null;
   changed_files: ChangedFile[];
   risk_class: RiskClass;
+  run_id?: string | null;
+  started_at_ms?: number | null;
+  completed_at_ms?: number | null;
+  is_repaired?: boolean;
 }
 
 export interface FileDiff {

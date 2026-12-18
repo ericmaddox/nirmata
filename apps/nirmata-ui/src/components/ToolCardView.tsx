@@ -1,7 +1,8 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
+  AlertTriangle,
+  ArrowUpRight,
   Check,
-  ChevronDown,
   ChevronRight,
   Clock,
   Copy,
@@ -12,11 +13,18 @@ import {
   Terminal,
   X,
 } from "lucide-react";
+import {
+  exceptionBadgeLabel,
+  parseHandoffCard,
+} from "../toolActivity";
 import type { ToolCard } from "../types";
 import { copyToClipboard, formatDisplayPath } from "../utils";
 
 interface ToolCardViewProps {
   card: ToolCard;
+  defaultExpanded?: boolean;
+  currentBotName?: string;
+  botNames?: Record<string, string>;
 }
 
 function extractArgv(args: unknown): string[] | null {
@@ -77,6 +85,9 @@ function formatJson(value: unknown): string {
 
 function ToolKindIcon({ toolName }: { toolName: string }) {
   const lower = toolName.toLowerCase();
+  if (lower === "handoff") {
+    return <ArrowUpRight size={14} strokeWidth={1.6} className="tool-kind-icon" />;
+  }
   if (
     lower.includes("shell") ||
     lower.includes("exec") ||
@@ -107,7 +118,20 @@ function ToolKindIcon({ toolName }: { toolName: string }) {
   return <FileCode2 size={14} strokeWidth={1.6} className="tool-kind-icon" />;
 }
 
-function ToolStatusIcon({ status }: { status: ToolCard["status"] }) {
+function ToolStatusIcon({
+  status,
+  malformed,
+}: {
+  status: ToolCard["status"];
+  malformed?: boolean;
+}) {
+  if (malformed) {
+    return (
+      <span className="tool-status-icon status-icon-amber" title="Malformed summary">
+        <AlertTriangle size={13} strokeWidth={1.8} />
+      </span>
+    );
+  }
   switch (status) {
     case "completed":
       return (
@@ -143,9 +167,20 @@ function ToolStatusIcon({ status }: { status: ToolCard["status"] }) {
   }
 }
 
-export function ToolCardView({ card }: ToolCardViewProps) {
-  const [expanded, setExpanded] = useState(false);
+export function ToolCardView({
+  card,
+  defaultExpanded = false,
+  currentBotName,
+  botNames,
+}: ToolCardViewProps) {
+  const [expanded, setExpanded] = useState(defaultExpanded);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (defaultExpanded) {
+      setExpanded(true);
+    }
+  }, [defaultExpanded]);
 
   const handleCopySha = async (sha: string) => {
     const ok = await copyToClipboard(sha);
@@ -157,28 +192,70 @@ export function ToolCardView({ card }: ToolCardViewProps) {
     }
   };
 
+  const handoff = parseHandoffCard(card, currentBotName, botNames);
   const argv = extractArgv(card.args);
-  const targetPreview = extractTargetPreview(card, argv);
+  const targetPreview = handoff ? null : extractTargetPreview(card, argv);
+  const badge = exceptionBadgeLabel(card);
+  const badgeTone =
+    card.status === "denied" || card.status === "error" || handoff?.status === "failed"
+      ? "tool-badge-err"
+      : "tool-badge-warn";
 
   return (
-    <div className={`tool-card tool-status-${card.status}`}>
-      <button
-        type="button"
-        className="tool-card-header"
-        onClick={() => setExpanded((prev) => !prev)}
-        aria-expanded={expanded}
-      >
+    <details
+      className={`tool-card tool-status-${card.status} ${
+        handoff?.summaryIsMalformed ? "tool-card-malformed" : ""
+      }`}
+      open={expanded}
+      onToggle={(e) => setExpanded(e.currentTarget.open)}
+    >
+      <summary className="tool-card-header">
         <div className="tool-header-left">
+          <span className="disclosure-chevron" aria-hidden="true">
+            <ChevronRight size={14} strokeWidth={1.7} />
+          </span>
           <ToolKindIcon toolName={card.tool_name} />
-          <span className="tool-name mono">{card.tool_name}</span>
-          {targetPreview && (
-            <span className="tool-target mono" title={targetPreview}>
-              {targetPreview}
+          {handoff ? (
+            <span
+              className="handoff-row-summary"
+              title={`${handoff.fromBot} → ${handoff.toBot}: ${handoff.assignment} · ${handoff.status}`}
+            >
+              <span className="handoff-route">
+                {handoff.fromBot} → {handoff.toBot}:
+              </span>{" "}
+              <span className="handoff-assignment">{handoff.assignment}</span>
+              <span className="handoff-sep" aria-hidden="true">
+                {" "}
+                ·{" "}
+              </span>
+              <span
+                className={`handoff-status-text handoff-status-${handoff.status}`}
+              >
+                {handoff.status}
+              </span>
             </span>
+          ) : (
+            <>
+              <span className="tool-name mono">{card.tool_name}</span>
+              {targetPreview && (
+                <span className="tool-target mono" title={targetPreview}>
+                  {targetPreview}
+                </span>
+              )}
+            </>
           )}
         </div>
 
         <div className="tool-header-right">
+          {handoff?.evidenceTapeRef && (
+            <span
+              className="handoff-tape-ref mono"
+              title={`Evidence tape: ${handoff.evidenceTapeRef}`}
+            >
+              {handoff.evidenceTapeRef}
+            </span>
+          )}
+          {badge && <span className={`tool-badge ${badgeTone}`}>{badge}</span>}
           {card.exit_code !== null && card.exit_code !== 0 && (
             <span className="tool-meta-err mono tabular">
               exit {card.exit_code}
@@ -190,86 +267,98 @@ export function ToolCardView({ card }: ToolCardViewProps) {
               {card.changed_files.length === 1 ? "file" : "files"}
             </span>
           )}
-          <ToolStatusIcon status={card.status} />
-          <span className="tool-chevron" aria-hidden="true">
-            {expanded ? (
-              <ChevronDown size={14} strokeWidth={1.6} />
-            ) : (
-              <ChevronRight size={14} strokeWidth={1.6} />
-            )}
-          </span>
+          <ToolStatusIcon
+            status={card.status}
+            malformed={handoff?.summaryIsMalformed}
+          />
         </div>
-      </button>
+      </summary>
 
-      {expanded && (
-        <div className="tool-card-body">
-          {argv && argv.length > 0 && (
-            <div className="tool-section">
-              <div className="tool-section-label">Command</div>
-              <pre className="code-surface mono">{argv.join(" ")}</pre>
-            </div>
-          )}
-
-          <div className="tool-section">
-            <div className="tool-section-label">Arguments</div>
-            <pre className="code-surface mono">{formatJson(card.args)}</pre>
+      <div className="tool-card-body">
+        {handoff && handoff.summaryIsMalformed && (
+          <div className="handoff-malformed-banner" role="alert">
+            <AlertTriangle size={14} strokeWidth={1.7} aria-hidden="true" />
+            <span>
+              {handoff.malformedToolName
+                ? `Malformed summary: ${handoff.toBot} returned a raw tool call ("${handoff.malformedToolName}") instead of prose findings.`
+                : handoff.summary}
+            </span>
           </div>
+        )}
 
-          {card.output !== null && card.output.length > 0 && (
-            <div className="tool-section">
-              <div className="tool-section-label">Output</div>
-              <pre className="code-surface code-output mono">{card.output}</pre>
-            </div>
-          )}
+        {handoff && handoff.summary && !handoff.summaryIsMalformed && (
+          <div className="tool-section">
+            <div className="tool-section-label">Summary</div>
+            <div className="handoff-prose">{handoff.summary}</div>
+          </div>
+        )}
 
-          {card.changed_files.length > 0 && (
-            <div className="tool-section">
-              <div className="tool-section-label">Changed files</div>
-              <div className="changed-files-list">
-                {card.changed_files.map((file) => {
-                  const isCopied = copiedHash === file.sha256;
-                  return (
-                    <div
-                      key={`${file.path}:${file.sha256}`}
-                      className="changed-file-row"
-                    >
-                      <span className="changed-file-path mono" title={file.path}>
-                        {formatDisplayPath(file.path)}
-                      </span>
-                      <div className="changed-file-hash-group">
-                        <span
-                          className="changed-file-hash mono tabular"
-                          title={file.sha256}
-                        >
-                          {file.sha256.slice(0, 12)}
-                        </span>
-                        <button
-                          type="button"
-                          className={`copy-icon-btn ${isCopied ? "copy-icon-copied" : ""}`}
-                          onClick={() => void handleCopySha(file.sha256)}
-                          title={`Copy full SHA-256: ${file.sha256}`}
-                        >
-                          {isCopied ? (
-                            <>
-                              <Check size={12} strokeWidth={1.8} />
-                              <span>Copied</span>
-                            </>
-                          ) : (
-                            <>
-                              <Copy size={12} strokeWidth={1.6} />
-                              <span>SHA-256</span>
-                            </>
-                          )}
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })}
-              </div>
-            </div>
-          )}
+        {argv && argv.length > 0 && (
+          <div className="tool-section">
+            <div className="tool-section-label">Command</div>
+            <pre className="code-surface mono">{argv.join(" ")}</pre>
+          </div>
+        )}
+
+        <div className="tool-section">
+          <div className="tool-section-label">Arguments</div>
+          <pre className="code-surface mono">{formatJson(card.args)}</pre>
         </div>
-      )}
-    </div>
+
+        {card.output !== null && card.output.length > 0 && (
+          <div className="tool-section">
+            <div className="tool-section-label">Output</div>
+            <pre className="code-surface code-output mono">{card.output}</pre>
+          </div>
+        )}
+
+        {card.changed_files.length > 0 && (
+          <div className="tool-section">
+            <div className="tool-section-label">Changed files</div>
+            <div className="changed-files-list">
+              {card.changed_files.map((file) => {
+                const isCopied = copiedHash === file.sha256;
+                return (
+                  <div
+                    key={`${file.path}:${file.sha256}`}
+                    className="changed-file-row"
+                  >
+                    <span className="changed-file-path mono" title={file.path}>
+                      {formatDisplayPath(file.path)}
+                    </span>
+                    <div className="changed-file-hash-group">
+                      <span
+                        className="changed-file-hash mono tabular"
+                        title={file.sha256}
+                      >
+                        {file.sha256.slice(0, 12)}
+                      </span>
+                      <button
+                        type="button"
+                        className={`copy-icon-btn ${isCopied ? "copy-icon-copied" : ""}`}
+                        onClick={() => void handleCopySha(file.sha256)}
+                        title={`Copy full SHA-256: ${file.sha256}`}
+                      >
+                        {isCopied ? (
+                          <>
+                            <Check size={12} strokeWidth={1.8} />
+                            <span>Copied</span>
+                          </>
+                        ) : (
+                          <>
+                            <Copy size={12} strokeWidth={1.6} />
+                            <span>SHA-256</span>
+                          </>
+                        )}
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+      </div>
+    </details>
   );
 }

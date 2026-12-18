@@ -107,6 +107,14 @@ pub(crate) struct PendingApprovalRecord {
     pub allowed_paths_override: Option<Vec<PathBuf>>,
     pub tool_scope_override: Option<Vec<String>>,
     pub is_delegated: bool,
+    pub run_id: Option<String>,
+}
+
+/// Returns current UNIX epoch time in milliseconds.
+pub(crate) fn now_epoch_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis().min(u128::from(u64::MAX)) as u64)
 }
 
 /// Visual card representing a single tool invocation in the workbench/chat timeline.
@@ -128,6 +136,18 @@ pub struct ToolCard {
     pub changed_files: Vec<ChangedFile>,
     /// Effective risk classification of this tool invocation.
     pub risk_class: RiskClass,
+    /// Identifier grouping all tool cards produced by a single bot run/turn.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    /// UNIX epoch timestamp (ms) when this tool invocation began.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at_ms: Option<u64>,
+    /// UNIX epoch timestamp (ms) when this tool invocation reached a terminal state.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completed_at_ms: Option<u64>,
+    /// Whether JSON argument repair or content-extraction repair was required.
+    #[serde(default)]
+    pub is_repaired: bool,
 }
 
 /// Preview of a file modified during a bot session.
@@ -490,11 +510,29 @@ impl BotRuntime {
     }
 
     /// Upserts a [`ToolCard`] in `self.tool_cards` by ID.
-    pub fn upsert_tool_card(&mut self, card: ToolCard) {
+    pub fn upsert_tool_card(&mut self, mut card: ToolCard) -> ToolCard {
         if let Some(existing) = self.tool_cards.iter_mut().find(|c| c.id == card.id) {
-            *existing = card;
+            if card.run_id.is_none() {
+                card.run_id = existing.run_id.clone();
+            }
+            if card.started_at_ms.is_none() {
+                card.started_at_ms = existing.started_at_ms;
+            }
+            card.is_repaired = card.is_repaired || existing.is_repaired;
+            if card.completed_at_ms.is_none() && card.status != "running" {
+                card.completed_at_ms = Some(now_epoch_ms());
+            }
+            *existing = card.clone();
+            card
         } else {
-            self.tool_cards.push(card);
+            if card.started_at_ms.is_none() {
+                card.started_at_ms = Some(now_epoch_ms());
+            }
+            if card.completed_at_ms.is_none() && card.status != "running" {
+                card.completed_at_ms = Some(now_epoch_ms());
+            }
+            self.tool_cards.push(card.clone());
+            card
         }
     }
 }
@@ -1558,6 +1596,10 @@ allowed_paths = ["{ws_escaped}"]
                 exit_code: Some(0),
                 changed_files: Vec::new(),
                 risk_class: RiskClass::ReadOnly,
+                run_id: None,
+                started_at_ms: None,
+                completed_at_ms: None,
+                is_repaired: false,
             });
             bot.workbench.upsert_diff(FileDiff {
                 path: "a.txt".to_string(),
@@ -1601,6 +1643,7 @@ allowed_paths = ["{ws_escaped}"]
                 allowed_paths_override: None,
                 tool_scope_override: None,
                 is_delegated: false,
+                run_id: None,
             },
         );
         state.trigger_bot_kill("bot-1", "test kill").unwrap();

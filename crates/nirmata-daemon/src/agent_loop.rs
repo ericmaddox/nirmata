@@ -22,7 +22,7 @@ use uuid::Uuid;
 
 use crate::error::DaemonError;
 use crate::state::{
-    BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval,
+    now_epoch_ms, BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval,
     PendingApprovalRecord, PromptLayerStats, ToolCard,
 };
 
@@ -418,9 +418,11 @@ async fn run_scoped_bot_turn(
         message: user_msg,
     });
 
+    let run_id = Uuid::new_v4().to_string();
     let res = drive_agent_loop(
         state.clone(),
         bot_id,
+        run_id,
         Vec::new(),
         Vec::new(),
         allowed_paths_override,
@@ -545,13 +547,19 @@ pub async fn resolve_approval(
                 .await
         };
 
+        let run_id = record
+            .run_id
+            .clone()
+            .unwrap_or_else(|| Uuid::new_v4().to_string());
         let halt_opt = handle_tool_execution_result(
             &state,
             &bot_id,
+            &run_id,
             &record.tool_call_id,
             &record.card_id,
             &record.approval.tool_name,
             &record.approval.raw_args,
+            record.approval.is_repaired,
             exec_res,
             &mut collected_changed_files,
         )?;
@@ -565,6 +573,7 @@ pub async fn resolve_approval(
             "Tool '{}' execution was denied by human operator.",
             record.approval.tool_name
         );
+        let now_ms = now_epoch_ms();
         let denied_card = ToolCard {
             id: record.card_id.clone(),
             tool_name: record.approval.tool_name.clone(),
@@ -577,6 +586,10 @@ pub async fn resolve_approval(
                 .tool_registry
                 .spec(&record.approval.tool_name)
                 .map_or(RiskClass::Destructive, |s| s.risk_class),
+            run_id: record.run_id.clone(),
+            started_at_ms: None,
+            completed_at_ms: Some(now_ms),
+            is_repaired: record.approval.is_repaired,
         };
         let tool_msg =
             ChatMessage::tool_result(&record.tool_call_id, &record.approval.tool_name, &denial_msg);
@@ -619,9 +632,11 @@ pub async fn resolve_approval(
     }
 
     // Resume the agent loop with any remaining tool calls from the paused turn.
+    let run_id = record.run_id.unwrap_or_else(|| Uuid::new_v4().to_string());
     let res = drive_agent_loop(
         state.clone(),
         &bot_id,
+        run_id,
         record.remaining_tool_calls,
         collected_changed_files,
         record.allowed_paths_override,
@@ -639,6 +654,7 @@ pub async fn resolve_approval(
 async fn drive_agent_loop(
     state: Arc<DaemonState>,
     bot_id: &str,
+    run_id: String,
     mut pending_tool_calls: Vec<ToolCall>,
     mut collected_changed_files: Vec<ChangedFile>,
     allowed_paths_override: Option<Vec<PathBuf>>,
@@ -655,6 +671,7 @@ async fn drive_agent_loop(
             if let Some(early_return) = process_tool_calls(
                 &state,
                 bot_id,
+                &run_id,
                 calls,
                 &mut collected_changed_files,
                 allowed_paths_override.as_ref(),
@@ -874,6 +891,7 @@ async fn drive_agent_loop(
         if let Some(early_return) = process_tool_calls(
             &state,
             bot_id,
+            &run_id,
             tool_calls,
             &mut collected_changed_files,
             allowed_paths_override.as_ref(),
@@ -895,6 +913,7 @@ async fn drive_agent_loop(
 async fn process_tool_calls(
     state: &Arc<DaemonState>,
     bot_id: &str,
+    run_id: &str,
     tool_calls: Vec<ToolCall>,
     collected_changed_files: &mut Vec<ChangedFile>,
     allowed_paths_override: Option<&Vec<PathBuf>>,
@@ -972,6 +991,7 @@ async fn process_tool_calls(
 
         if let Err(err) = validate_tool_exists(&tool_name, &known_tools) {
             let err_str = err.to_string();
+            let now_ms = now_epoch_ms();
             let card = ToolCard {
                 id: card_id,
                 tool_name: tool_name.clone(),
@@ -981,6 +1001,10 @@ async fn process_tool_calls(
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class: RiskClass::Destructive,
+                run_id: Some(run_id.to_string()),
+                started_at_ms: Some(now_ms),
+                completed_at_ms: Some(now_ms),
+                is_repaired: false,
             };
             let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
             {
@@ -1014,6 +1038,7 @@ async fn process_tool_calls(
             Ok(pair) => pair,
             Err(err) => {
                 let err_str = err.to_string();
+                let now_ms = now_epoch_ms();
                 let card = ToolCard {
                     id: card_id,
                     tool_name: tool_name.clone(),
@@ -1026,6 +1051,10 @@ async fn process_tool_calls(
                         .tool_registry
                         .spec(&tool_name)
                         .map_or(RiskClass::Destructive, |s| s.risk_class),
+                    run_id: Some(run_id.to_string()),
+                    started_at_ms: Some(now_ms),
+                    completed_at_ms: Some(now_ms),
+                    is_repaired: false,
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
                 {
@@ -1076,6 +1105,7 @@ async fn process_tool_calls(
 
         let risk_class = effective_proposal_risk(state, &tool_name, &prepared_proposal);
 
+        let running_started_ms = now_epoch_ms();
         let running_card = ToolCard {
             id: card_id.clone(),
             tool_name: tool_name.clone(),
@@ -1085,6 +1115,10 @@ async fn process_tool_calls(
             exit_code: None,
             changed_files: Vec::new(),
             risk_class,
+            run_id: Some(run_id.to_string()),
+            started_at_ms: Some(running_started_ms),
+            completed_at_ms: None,
+            is_repaired: was_repaired,
         };
 
         {
@@ -1142,6 +1176,10 @@ async fn process_tool_calls(
                     exit_code: None,
                     changed_files: Vec::new(),
                     risk_class,
+                    run_id: Some(run_id.to_string()),
+                    started_at_ms: Some(running_started_ms),
+                    completed_at_ms: Some(now_epoch_ms()),
+                    is_repaired: was_repaired,
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &prompt_injection);
                 {
@@ -1174,6 +1212,10 @@ async fn process_tool_calls(
                     exit_code: None,
                     changed_files: Vec::new(),
                     risk_class,
+                    run_id: Some(run_id.to_string()),
+                    started_at_ms: Some(running_started_ms),
+                    completed_at_ms: Some(now_epoch_ms()),
+                    is_repaired: was_repaired,
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &summary);
                 let assistant_msg = ChatMessage::assistant(&summary);
@@ -1264,6 +1306,10 @@ async fn process_tool_calls(
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class,
+                run_id: Some(run_id.to_string()),
+                started_at_ms: Some(running_started_ms),
+                completed_at_ms: Some(now_epoch_ms()),
+                is_repaired: was_repaired,
             };
 
             {
@@ -1328,6 +1374,7 @@ async fn process_tool_calls(
                         allowed_paths_override: allowed_paths_override.cloned(),
                         tool_scope_override: tool_scope_override.cloned(),
                         is_delegated,
+                        run_id: Some(run_id.to_string()),
                     },
                 );
             }
@@ -1396,6 +1443,10 @@ async fn process_tool_calls(
                     exit_code: None,
                     changed_files: Vec::new(),
                     risk_class,
+                    run_id: Some(run_id.to_string()),
+                    started_at_ms: Some(running_started_ms),
+                    completed_at_ms: Some(now_epoch_ms()),
+                    is_repaired: was_repaired,
                 };
                 let next_status = if overnight_mode {
                     BotStatus::Paused
@@ -1466,6 +1517,7 @@ async fn process_tool_calls(
                             allowed_paths_override: allowed_paths_override.cloned(),
                             tool_scope_override: tool_scope_override.cloned(),
                             is_delegated,
+                            run_id: Some(run_id.to_string()),
                         },
                     );
                 }
@@ -1490,10 +1542,12 @@ async fn process_tool_calls(
                 if let Some(halted) = handle_tool_execution_result(
                     state,
                     bot_id,
+                    run_id,
                     &tc.id,
                     &card_id,
                     &tool_name,
                     &parsed_args,
+                    was_repaired,
                     other,
                     collected_changed_files,
                 )? {
@@ -1512,10 +1566,12 @@ async fn process_tool_calls(
 fn handle_tool_execution_result(
     state: &Arc<DaemonState>,
     bot_id: &str,
+    run_id: &str,
     tool_call_id: &str,
     card_id: &str,
     tool_name: &str,
     args: &serde_json::Value,
+    is_repaired: bool,
     exec_res: Result<ToolExecutionOutcome, nirmata_tools::ToolError>,
     collected_changed_files: &mut Vec<ChangedFile>,
 ) -> Result<Option<TurnResult>, DaemonError> {
@@ -1538,6 +1594,10 @@ fn handle_tool_execution_result(
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class: default_risk,
+                run_id: Some(run_id.to_string()),
+                started_at_ms: None,
+                completed_at_ms: Some(now_epoch_ms()),
+                is_repaired,
             };
             let tool_msg = ChatMessage::tool_result(
                 tool_call_id,
@@ -1591,6 +1651,10 @@ fn handle_tool_execution_result(
                 exit_code: None,
                 changed_files: Vec::new(),
                 risk_class: default_risk,
+                run_id: Some(run_id.to_string()),
+                started_at_ms: None,
+                completed_at_ms: Some(now_epoch_ms()),
+                is_repaired,
             };
             let tool_msg = ChatMessage::tool_result(
                 tool_call_id,
@@ -1657,10 +1721,12 @@ fn handle_tool_execution_result(
         Ok(ToolExecutionOutcome::Executed(output)) => record_executed_output(
             state,
             bot_id,
+            run_id,
             tool_call_id,
             card_id,
             tool_name,
             args,
+            is_repaired,
             output,
             &secret_refs,
             collected_changed_files,
@@ -1707,10 +1773,12 @@ fn handle_tool_execution_result(
             record_executed_output(
                 state,
                 bot_id,
+                run_id,
                 tool_call_id,
                 card_id,
                 tool_name,
                 args,
+                is_repaired,
                 output,
                 &secret_refs,
                 collected_changed_files,
@@ -1723,10 +1791,12 @@ fn handle_tool_execution_result(
 fn record_executed_output(
     state: &Arc<DaemonState>,
     bot_id: &str,
+    run_id: &str,
     tool_call_id: &str,
     card_id: &str,
     tool_name: &str,
     args: &serde_json::Value,
+    is_repaired: bool,
     output: ToolOutput,
     secret_refs: &[&str],
     collected_changed_files: &mut Vec<ChangedFile>,
@@ -1746,6 +1816,10 @@ fn record_executed_output(
         exit_code: output.exit_code,
         changed_files: output.changed_files.clone(),
         risk_class: output.risk_class,
+        run_id: Some(run_id.to_string()),
+        started_at_ms: None,
+        completed_at_ms: Some(now_epoch_ms()),
+        is_repaired,
     };
 
     let tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &output.output);
@@ -1753,7 +1827,7 @@ fn record_executed_output(
     let mut halt_result: Option<TurnResult> = None;
     let mut taint_snapshot: Option<nirmata_core::TaintState> = None;
 
-    let workbench_snapshot = {
+    let (workbench_snapshot, merged_card) = {
         let mut bot = bot_arc
             .lock()
             .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
@@ -1836,7 +1910,7 @@ fn record_executed_output(
             }
         }
 
-        bot.upsert_tool_card(card.clone());
+        let merged_card = bot.upsert_tool_card(card);
         bot.messages.push(tool_msg.clone());
         bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &[]);
 
@@ -1881,12 +1955,12 @@ fn record_executed_output(
             }
         }
 
-        bot.workbench.clone()
+        (bot.workbench.clone(), merged_card)
     };
 
     state.emit(DaemonEvent::ToolCardUpdated {
         bot_id: bot_id.to_string(),
-        card,
+        card: merged_card,
     });
     state.emit(DaemonEvent::WorkbenchUpdated {
         bot_id: bot_id.to_string(),
@@ -2205,12 +2279,26 @@ pub async fn execute_handoff(
             reply,
             changed_files,
             ..
-        }) => HandoffResult {
-            status: HandoffStatus::Verified,
-            summary: reply,
-            changed_paths: changed_files,
-            evidence_tape_ref: evidence_ref,
-        },
+        }) => {
+            if let Some(invoked_tool) = detect_raw_tool_call_summary(&reply) {
+                HandoffResult {
+                    status: HandoffStatus::Failed,
+                    summary: format!(
+                        "Malformed summary: worker '{}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings.",
+                        req.to_bot
+                    ),
+                    changed_paths: changed_files,
+                    evidence_tape_ref: evidence_ref,
+                }
+            } else {
+                HandoffResult {
+                    status: HandoffStatus::Verified,
+                    summary: reply,
+                    changed_paths: changed_files,
+                    evidence_tape_ref: evidence_ref,
+                }
+            }
+        }
         Ok(TurnResult::WaitingApproval {
             token_id,
             tool_name,
@@ -2264,6 +2352,65 @@ pub async fn execute_handoff(
     });
 
     Ok(req)
+}
+
+/// Detects whether a worker bot's final reply is a raw JSON tool invocation (e.g.
+/// `{"name": "web_search", "arguments": {...}}`) instead of prose findings.
+///
+/// Returns `Some(tool_name)` when the entire trimmed (or markdown-fenced) reply is a
+/// tool-call JSON object (or non-empty array of tool-call objects). Normal prose is unaffected.
+pub(crate) fn detect_raw_tool_call_summary(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+
+    let inner = if let Some(after_open) = trimmed.strip_prefix("```") {
+        let nl = after_open.find('\n')?;
+        let after_lang = &after_open[nl + 1..];
+        after_lang.strip_suffix("```")?.trim()
+    } else {
+        trimmed
+    };
+
+    let parsed: serde_json::Value = serde_json::from_str(inner).ok()?;
+    let extract_name = |val: &serde_json::Value| -> Option<String> {
+        let obj = val.as_object()?;
+        if let Some(name) = obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            if obj.contains_key("arguments") || obj.contains_key("parameters") {
+                return Some(name.to_string());
+            }
+        }
+        if obj
+            .get("to_bot")
+            .and_then(|v| v.as_str())
+            .is_some_and(|s| !s.trim().is_empty())
+            && obj
+                .get("assignment")
+                .and_then(|v| v.as_str())
+                .is_some_and(|s| !s.trim().is_empty())
+        {
+            return Some("handoff".to_string());
+        }
+        None
+    };
+
+    match &parsed {
+        serde_json::Value::Object(_) => extract_name(&parsed),
+        serde_json::Value::Array(items) if !items.is_empty() => {
+            if items.iter().all(|item| extract_name(item).is_some()) {
+                extract_name(&items[0])
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
 }
 
 /// Exports a bot folder to `dest` in either `config-only` mode (`include_state = false`)
@@ -3035,5 +3182,34 @@ allowed_paths = ["{ws_escaped}"]
             ws.join("src")
         );
         assert_eq!(resolve_handoff_allowed_path(&ws, "src"), ws.join("src"));
+    }
+
+    #[test]
+    fn detect_raw_tool_call_summary_catches_tool_json_and_allows_prose() {
+        assert_eq!(
+            detect_raw_tool_call_summary(
+                r#"{"name": "web_search", "arguments": {"query": "web dev trends"}}"#
+            ),
+            Some("web_search".to_string())
+        );
+        assert_eq!(
+            detect_raw_tool_call_summary(
+                "```json\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"2026\"}}\n```"
+            ),
+            Some("web_search".to_string())
+        );
+        assert_eq!(
+            detect_raw_tool_call_summary(
+                r#"{"to_bot": "scout", "assignment": "research trends"}"#
+            ),
+            Some("handoff".to_string())
+        );
+        assert_eq!(
+            detect_raw_tool_call_summary(
+                "Key web development trends in 2026 include CSS container queries and native details animations."
+            ),
+            None
+        );
+        assert_eq!(detect_raw_tool_call_summary(""), None);
     }
 }

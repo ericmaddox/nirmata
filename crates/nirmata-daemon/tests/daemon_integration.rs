@@ -4192,3 +4192,101 @@ allowed_paths = ["{ws_escaped}"]
     server_handle.abort();
     mock_ollama.abort();
 }
+
+/// Regression test: if a delegated worker returns a raw tool-call JSON string
+/// (`{"name": "web_search", "arguments": {...}}`) as its handoff reply instead of prose
+/// findings, `execute_handoff` must flag it as `HandoffStatus::Failed` with a malformed
+/// summary message rather than marking it `Verified`, and tool cards must carry `run_id`
+/// and timing metadata for UI run grouping.
+#[tokio::test]
+async fn handoff_rejects_raw_tool_call_json_as_summary_and_populates_run_metadata() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    let scout_dir = create_bot_dir(
+        tmp.path(),
+        "scout",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read"],
+        &[],
+    );
+
+    // 1. Coordinator delegates to Scout.
+    // 2. Scout erroneously returns a raw `web_search` tool-call JSON string (not in its enabled tools).
+    // 3. Coordinator summarizes the failed handoff.
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-handoff-1",
+            "handoff",
+            r#"{"to_bot":"scout","assignment":"research web development trends","allowed_paths":["workspace"],"tool_scope":["file_read"]}"#,
+        ),
+        ScriptedResponse::text(
+            r#"{"name": "web_search", "arguments": {"query": "web development trends 2026"}}"#,
+        ),
+        ScriptedResponse::text("Scout returned a malformed response instead of findings."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&scout_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "Research web development trends" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    assert_eq!(session.tool_cards.len(), 1);
+    let card = &session.tool_cards[0];
+    assert_eq!(card.tool_name, "handoff");
+    assert_eq!(card.status, "error", "malformed handoff summary must not succeed");
+    assert!(card.run_id.is_some(), "tool card should carry run_id for UI grouping");
+    assert!(card.started_at_ms.is_some());
+    assert!(card.completed_at_ms.is_some());
+
+    let out: serde_json::Value =
+        serde_json::from_str(card.output.as_deref().unwrap()).unwrap();
+    assert_eq!(out["status"], json!("failed"));
+    let summary = out["summary"].as_str().unwrap();
+    assert!(
+        summary.contains("Malformed summary") && summary.contains("web_search"),
+        "expected malformed summary message naming web_search, got: {summary}"
+    );
+
+    server_handle.abort();
+}

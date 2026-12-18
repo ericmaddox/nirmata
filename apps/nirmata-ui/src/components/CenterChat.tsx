@@ -38,7 +38,12 @@ import { CreateAgentDrawer } from "./CreateAgentDrawer";
 import { McpDrawer } from "./McpDrawer";
 import { ModelRoutingDrawer } from "./ModelRoutingDrawer";
 import { SchedulesDrawer } from "./SchedulesDrawer";
-import { ToolCardView } from "./ToolCardView";
+import { ToolActivityGroup } from "./ToolActivityGroup";
+import {
+  detectMalformedToolCallSummary,
+  formatBotDisplayName,
+  groupToolCardsByRun,
+} from "../toolActivity";
 
 interface CenterChatProps {
   bot: BotSummary | null;
@@ -338,6 +343,11 @@ export function CenterChat({
 
   const messages = session?.messages ?? [];
   const toolCards = session?.tool_cards ?? [];
+  const toolActivityRuns = groupToolCardsByRun(toolCards);
+  const botNames: Record<string, string> = {};
+  for (const b of bots) {
+    botNames[b.id] = b.name;
+  }
   const pendingApprovals = session?.pending_approvals ?? [];
   const status = session?.status ?? bot?.status ?? "idle";
   const taintState: TaintState =
@@ -903,6 +913,9 @@ export function CenterChat({
                 }
 
                 if (!showText && hasToolCalls) {
+                  if (toolCards.length > 0) {
+                    return null;
+                  }
                   return (
                     <div key={`${idx}-tool-prop`} className="msg-tool-proposal mono">
                       <Layers size={13} strokeWidth={1.6} aria-hidden="true" />
@@ -932,7 +945,7 @@ export function CenterChat({
                     }`}
                   >
                     <FormattedMessageContent content={rawContent} />
-                    {hasToolCalls && (
+                    {hasToolCalls && toolCards.length === 0 && (
                       <div className="msg-tool-proposal mono">
                         <Layers size={13} strokeWidth={1.6} aria-hidden="true" />
                         <span>
@@ -945,10 +958,15 @@ export function CenterChat({
                 );
               })}
 
-              {toolCards.length > 0 && (
+              {toolActivityRuns.length > 0 && (
                 <div className="tool-cards-stream">
-                  {toolCards.map((card) => (
-                    <ToolCardView key={card.id} card={card} />
+                  {toolActivityRuns.map((run) => (
+                    <ToolActivityGroup
+                      key={run.id}
+                      run={run}
+                      currentBotName={bot.name}
+                      botNames={botNames}
+                    />
                   ))}
                 </div>
               )}
@@ -1115,12 +1133,17 @@ export function CenterChat({
                         aria-hidden="true"
                       />
                       <span className="report-title">Handoff</span>
-                      <span className="mono text-secondary">
-                        {handoffResult.from_bot} → {handoffResult.to_bot}
+                      <span className="text-secondary">
+                        {formatBotDisplayName(handoffResult.from_bot, botNames)} →{" "}
+                        {formatBotDisplayName(handoffResult.to_bot, botNames)}
                       </span>
                       {handoffResult.result && (
                         <span className="report-status mono">
-                          {handoffResult.result.status}
+                          {detectMalformedToolCallSummary(
+                            handoffResult.result.summary,
+                          )
+                            ? "malformed"
+                            : handoffResult.result.status}
                         </span>
                       )}
                     </div>
@@ -1136,60 +1159,83 @@ export function CenterChat({
                   <div className="report-task-prompt">
                     {handoffResult.assignment}
                   </div>
-                  {handoffResult.result && (
-                    <>
-                      <div className="report-task-reply">
-                        {handoffResult.result.summary}
-                      </div>
-                      {handoffResult.result.evidence_tape_ref && (
-                        <div className="report-meta mono">
-                          evidence: {handoffResult.result.evidence_tape_ref}
-                        </div>
-                      )}
-                      {handoffResult.result.changed_paths.length > 0 && (
-                        <div className="changed-files-list">
-                          {handoffResult.result.changed_paths.map((file) => {
-                            const isCopied = copiedHash === file.sha256;
-                            return (
-                              <div
-                                key={`${file.path}:${file.sha256}`}
-                                className="changed-file-row"
-                              >
-                                <span
-                                  className="changed-file-path mono"
-                                  title={file.path}
+                  {handoffResult.result && (() => {
+                    const malformedTool = detectMalformedToolCallSummary(
+                      handoffResult.result.summary,
+                    );
+                    return (
+                      <>
+                        {malformedTool ? (
+                          <div className="handoff-malformed-banner" role="alert">
+                            <AlertTriangle
+                              size={14}
+                              strokeWidth={1.7}
+                              aria-hidden="true"
+                            />
+                            <span>
+                              Malformed summary:{" "}
+                              {formatBotDisplayName(handoffResult.to_bot, botNames)}{" "}
+                              returned a raw tool call (&quot;{malformedTool}&quot;)
+                              instead of prose findings.
+                            </span>
+                          </div>
+                        ) : (
+                          <div className="report-task-reply">
+                            <FormattedMessageContent
+                              content={handoffResult.result.summary}
+                            />
+                          </div>
+                        )}
+                        {handoffResult.result.evidence_tape_ref && (
+                          <div className="report-meta mono">
+                            evidence: {handoffResult.result.evidence_tape_ref}
+                          </div>
+                        )}
+                        {handoffResult.result.changed_paths.length > 0 && (
+                          <div className="changed-files-list">
+                            {handoffResult.result.changed_paths.map((file) => {
+                              const isCopied = copiedHash === file.sha256;
+                              return (
+                                <div
+                                  key={`${file.path}:${file.sha256}`}
+                                  className="changed-file-row"
                                 >
-                                  {formatDisplayPath(file.path)}
-                                </span>
-                                <div className="changed-file-hash-group">
                                   <span
-                                    className="changed-file-hash mono tabular"
-                                    title={file.sha256}
+                                    className="changed-file-path mono"
+                                    title={file.path}
                                   >
-                                    {file.sha256.slice(0, 12)}
+                                    {formatDisplayPath(file.path)}
                                   </span>
-                                  <button
-                                    type="button"
-                                    className={`copy-icon-btn ${
-                                      isCopied ? "copy-icon-copied" : ""
-                                    }`}
-                                    onClick={() => void handleCopySha(file.sha256)}
-                                  >
-                                    {isCopied ? (
-                                      <Check size={12} strokeWidth={1.8} />
-                                    ) : (
-                                      <Copy size={12} strokeWidth={1.6} />
-                                    )}
-                                    <span>{isCopied ? "Copied" : "SHA-256"}</span>
-                                  </button>
+                                  <div className="changed-file-hash-group">
+                                    <span
+                                      className="changed-file-hash mono tabular"
+                                      title={file.sha256}
+                                    >
+                                      {file.sha256.slice(0, 12)}
+                                    </span>
+                                    <button
+                                      type="button"
+                                      className={`copy-icon-btn ${
+                                        isCopied ? "copy-icon-copied" : ""
+                                      }`}
+                                      onClick={() => void handleCopySha(file.sha256)}
+                                    >
+                                      {isCopied ? (
+                                        <Check size={12} strokeWidth={1.8} />
+                                      ) : (
+                                        <Copy size={12} strokeWidth={1.6} />
+                                      )}
+                                      <span>{isCopied ? "Copied" : "SHA-256"}</span>
+                                    </button>
+                                  </div>
                                 </div>
-                              </div>
-                            );
-                          })}
-                        </div>
-                      )}
-                    </>
-                  )}
+                              );
+                            })}
+                          </div>
+                        )}
+                      </>
+                    );
+                  })()}
                 </section>
               )}
 
