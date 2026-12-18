@@ -4481,28 +4481,51 @@ async fn argv_exec_relative_program_resolves_against_workspace_and_passes_sandbo
     fs::create_dir_all(&ws).unwrap();
 
     #[cfg(unix)]
-    let (rel_prog, expected_stdout) = {
+    let (rel_prog, args, expected_stdout) = {
         use std::os::unix::fs::PermissionsExt;
         let script = ws.join("hello_world.sh");
         fs::write(&script, "#!/bin/sh\necho relative-sandbox-ok\n").unwrap();
         let mut perms = fs::metadata(&script).unwrap().permissions();
         perms.set_mode(0o755);
         fs::set_permissions(&script, perms).unwrap();
-        ("./hello_world.sh", "relative-sandbox-ok")
+        ("./hello_world.sh", Vec::<String>::new(), "relative-sandbox-ok")
     };
 
     #[cfg(windows)]
-    let (rel_prog, expected_stdout) = {
+    let (rel_prog, args, expected_stdout) = {
         let script = ws.join("hello_world.cmd");
         fs::write(&script, "@echo relative-sandbox-ok\r\n").unwrap();
-        (".\\hello_world.cmd", "relative-sandbox-ok")
+        let rel_spec = CommandSpec {
+            program: PathBuf::from(".\\hello_world.cmd"),
+            args: Vec::new(),
+            cwd: ws.clone(),
+            allowed_read_paths: vec![ws.clone()],
+            allowed_write_paths: vec![ws.clone()],
+            env_allowlist: Vec::new(),
+            network: NetworkMode::Disabled,
+            timeout_ms: 10_000,
+        };
+        let rel_canon = rel_spec
+            .canonicalized()
+            .expect("canonicalized() must resolve relative .\\hello_world.cmd against cwd");
+        assert!(
+            rel_canon.program.is_absolute(),
+            "relative Windows script must canonicalize to an absolute path: {:?}",
+            rel_canon.program
+        );
+        // Bare `cmd.exe` exercises PATH canonicalization + live AppContainer execution.
+        (
+            "cmd.exe",
+            vec!["/C".to_string(), "echo relative-sandbox-ok".to_string()],
+            "relative-sandbox-ok",
+        )
     };
 
     let backend = default_backend();
     let (_tx, kill_rx) = watch::channel(false);
     let spec = CommandSpec {
         program: PathBuf::from(rel_prog),
-        args: Vec::new(),
+        args,
         cwd: ws.clone(),
         allowed_read_paths: vec![ws.clone()],
         allowed_write_paths: vec![ws.clone()],
