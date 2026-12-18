@@ -185,7 +185,7 @@ pub fn build_layered_system_prompt(
     // "[insert the current date]" placeholder.
     let mut layer2_parts = vec![format!(
         "# Current Date\n\nToday is {}.",
-        chrono::Local::now().format("%A, %B %-d, %Y")
+        chrono::Local::now().format("%A, %B %-d, %Y (UTC%:z)")
     )];
 
     let promoted = bot.memory.promoted_entries();
@@ -3010,14 +3010,29 @@ allowed_paths = ["{ws_escaped}"]
         let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
         let folder = BotFolder::load(&bot_dir).unwrap();
         let rt = BotRuntime::from_folder(folder, ws).unwrap();
-        let layered = build_layered_system_prompt(&rt, &[]);
-        let expected = format!(
+        let before = format!(
             "Today is {}.",
-            chrono::Local::now().format("%A, %B %-d, %Y")
+            chrono::Local::now().format("%A, %B %-d, %Y (UTC%:z)")
         );
-        assert!(layered.layer2_semi_static.contains(&expected));
+        let layered = build_layered_system_prompt(&rt, &[]);
+        let after = format!(
+            "Today is {}.",
+            chrono::Local::now().format("%A, %B %-d, %Y (UTC%:z)")
+        );
+        let matched = if layered.layer2_semi_static.contains(&before) {
+            &before
+        } else {
+            &after
+        };
+        assert!(
+            layered.layer2_semi_static.contains(matched),
+            "expected '{}' or '{}' in layer2_semi_static: {}",
+            before,
+            after,
+            layered.layer2_semi_static
+        );
         assert!(!layered.static_prefix().contains("Today is"));
-        assert!(layered.full_system_prompt().contains(&expected));
+        assert!(layered.full_system_prompt().contains(matched));
     }
 
     #[test]
