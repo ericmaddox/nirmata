@@ -406,6 +406,9 @@ async fn run_scoped_bot_turn(
 
         // Reset per-run loop breaker for a fresh turn while preserving daily_actions.
         bot.loop_breaker = LoopBreaker::from_budgets(&bot.folder.config.budgets);
+        if !is_delegated {
+            bot.handoffs_this_turn = 0;
+        }
         bot.status = active_status;
         bot.messages.push(user_msg.clone());
     }
@@ -2293,6 +2296,62 @@ async fn execute_handoff_tool_proposal(
     }))
 }
 
+/// Returns true for synthetic loop-breaker cards (`RepeatSuccessNudge` and
+/// `HaltRepeatedSuccess`) that never actually re-executed the tool.
+fn is_synthetic_loop_breaker_card(card: &ToolCard) -> bool {
+    if card.exit_code.is_some() {
+        return false;
+    }
+    let Some(output) = card.output.as_deref() else {
+        return false;
+    };
+    output.starts_with("ALREADY COMPLETED: Tool '")
+        || (output.starts_with("Completed: '")
+            && output.contains("already succeeded earlier in this turn (stopped repeated call #"))
+}
+
+/// Returns a plain-language description of the last unrecovered tool
+/// failure among worker cards created since `cards_before`, if any.
+/// Recovery is tracked per tool name so a later success on tool B never
+/// masks an unrecovered failure on tool A.
+fn unrecovered_worker_failure(
+    to_arc: &Arc<std::sync::Mutex<crate::state::BotRuntime>>,
+    cards_before: usize,
+) -> Option<String> {
+    let bot = to_arc.lock().ok()?;
+    let new_cards = bot.tool_cards.get(cards_before..).unwrap_or(&[]);
+    let mut unrecovered: std::collections::BTreeMap<&str, &str> =
+        std::collections::BTreeMap::new();
+    let mut last_unrecovered_order: Vec<&str> = Vec::new();
+    for card in new_cards {
+        let failed = card.status == "error"
+            || card.status == "denied"
+            || card.exit_code.is_some_and(|c| c != 0);
+        if failed {
+            let tool = card.tool_name.as_str();
+            let output = card.output.as_deref().unwrap_or("");
+            unrecovered.insert(tool, output);
+            last_unrecovered_order.retain(|t| *t != tool);
+            last_unrecovered_order.push(tool);
+        } else if card.status == "completed"
+            && card.exit_code.is_none_or(|c| c == 0)
+            && !is_synthetic_loop_breaker_card(card)
+        {
+            let tool = card.tool_name.as_str();
+            unrecovered.remove(tool);
+            last_unrecovered_order.retain(|t| *t != tool);
+        }
+    }
+    let tool = last_unrecovered_order.last().copied()?;
+    let output = unrecovered.get(tool).copied().unwrap_or("");
+    let first_line = output.lines().next().unwrap_or("").trim();
+    Some(if first_line.is_empty() {
+        format!("tool '{tool}' failed")
+    } else {
+        format!("tool '{tool}' failed: {first_line}")
+    })
+}
+
 /// Executes a validated 1-hop handoff from `req.from_bot` to `req.to_bot`.
 ///
 /// Logs `HandoffDispatched`, runs a scoped turn on `to_bot` (never expanding permissions
@@ -2337,6 +2396,58 @@ async fn execute_handoff_with_card(
     let from_arc = state.get_bot(&req.from_bot)?;
     let to_arc = state.get_bot(&req.to_bot)?;
 
+    // Handoff retry budget: exact-match dedupe cannot catch paraphrased
+    // re-delegation, which produced five handoffs from one user request.
+    // Cap total handoffs dispatched per user turn; beyond it, fail the
+    // handoff with a plain-language report instead of re-delegating.
+    const MAX_HANDOFFS_PER_TURN: u32 = 3;
+    let budget_exceeded = {
+        let mut from_bot = from_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("from_bot lock poisoned".to_string()))?;
+        if from_bot.handoffs_this_turn >= MAX_HANDOFFS_PER_TURN {
+            true
+        } else {
+            from_bot.handoffs_this_turn += 1;
+            false
+        }
+    };
+    if budget_exceeded {
+        let result = HandoffResult {
+            status: HandoffStatus::Failed,
+            summary: format!(
+                "Handoff budget exhausted: {} handoffs already dispatched this turn (limit {MAX_HANDOFFS_PER_TURN}). Stopping instead of re-delegating; report what was tried and why it failed.",
+                MAX_HANDOFFS_PER_TURN
+            ),
+            changed_paths: Vec::new(),
+            evidence_tape_ref: None,
+        };
+        req.result = Some(result.clone());
+        let secrets = state.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+        {
+            let mut from_bot = from_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("from_bot lock poisoned".to_string()))?;
+            from_bot.log_tape(
+                TapeEventType::HandoffCompleted,
+                json!({
+                    "handoff_id": req.handoff_id,
+                    "to_bot": req.to_bot,
+                    "status": result.status,
+                    "summary": result.summary,
+                    "changed_paths": result.changed_paths,
+                    "evidence_tape_ref": result.evidence_tape_ref,
+                }),
+                &secret_refs,
+            )?;
+        }
+        state.emit(DaemonEvent::HandoffCompleted {
+            handoff: req.clone(),
+        });
+        return Ok(req);
+    }
+
     let secrets = state.redaction_secrets_snapshot();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
@@ -2361,11 +2472,12 @@ async fn execute_handoff_with_card(
     }
 
     // Resolve scoped allowed_paths relative to to_bot's workspace_root and record starting tape seq.
-    let (start_seq, scoped_paths) = {
+    let (start_seq, scoped_paths, cards_before) = {
         let to_bot = to_arc
             .lock()
             .map_err(|_| DaemonError::Internal("to_bot lock poisoned".to_string()))?;
         let seq = to_bot.tape.events().len() as u64 + 1;
+        let cards_before = to_bot.tool_cards.len();
         let paths = if req.allowed_paths.is_empty() {
             None
         } else {
@@ -2376,7 +2488,7 @@ async fn execute_handoff_with_card(
                 .collect();
             Some(resolved)
         };
-        (seq, paths)
+        (seq, paths, cards_before)
     };
 
     let tool_scope_override = if req.tool_scope.is_empty() {
@@ -2421,6 +2533,18 @@ async fn execute_handoff_with_card(
                     status: HandoffStatus::Failed,
                     summary: format!(
                         "Malformed summary: worker '{}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings.",
+                        req.to_bot
+                    ),
+                    changed_paths: changed_files,
+                    evidence_tape_ref: evidence_ref,
+                }
+            } else if let Some(failure) = unrecovered_worker_failure(&to_arc, cards_before) {
+                // Verified means success: a worker whose tool failed and
+                // never recovered must not verify on a prose summary.
+                HandoffResult {
+                    status: HandoffStatus::Failed,
+                    summary: format!(
+                        "Worker '{}' did not complete the assignment: {failure}. Summary: {reply}",
                         req.to_bot
                     ),
                     changed_paths: changed_files,
@@ -2476,6 +2600,7 @@ async fn execute_handoff_with_card(
                     approval_token: token_id,
                     from_card_id,
                     start_seq,
+                    cards_before,
                     request: req.clone(),
                 },
             );
@@ -2571,6 +2696,20 @@ async fn complete_pending_handoff_after_approval(
                     status: HandoffStatus::Failed,
                     summary: format!(
                         "Malformed summary: worker '{}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings.",
+                        rec.request.to_bot
+                    ),
+                    changed_paths: changed_files.clone(),
+                    evidence_tape_ref: evidence_ref,
+                }
+            } else if let Some(failure) = state
+                .get_bot(&rec.request.to_bot)
+                .ok()
+                .and_then(|arc| unrecovered_worker_failure(&arc, rec.cards_before))
+            {
+                HandoffResult {
+                    status: HandoffStatus::Failed,
+                    summary: format!(
+                        "Worker '{}' did not complete the assignment: {failure}. Summary: {reply}",
                         rec.request.to_bot
                     ),
                     changed_paths: changed_files.clone(),

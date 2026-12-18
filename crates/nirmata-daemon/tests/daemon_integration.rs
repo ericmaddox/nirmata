@@ -5002,3 +5002,181 @@ allowed_interpreters = ["{interp_escaped}"]
 
     server_handle.abort();
 }
+
+/// Paraphrased re-delegation must stop at the per-turn handoff budget (3),
+/// and a worker whose tool failed without recovery must not verify.
+#[tokio::test]
+async fn handoff_retry_budget_and_verified_means_success() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let lead_dir = create_bot_dir(tmp.path(), "coordinator", "lead", "lead_coordinator", &ws, &["handoff"], &[]);
+    let forge_dir = create_bot_dir(tmp.path(), "forge", "worker", "workspace_writer", &ws, &["file_read"], &[]);
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // Turn 1: four paraphrased handoffs; forge answers prose each time.
+        ScriptedResponse::tool_call("h1", "handoff", r#"{"to_bot":"forge","assignment":"create a python snippet"}"#),
+        ScriptedResponse::text("done one"),
+        ScriptedResponse::tool_call("h2", "handoff", r#"{"to_bot":"forge","assignment":"execute the python snippet"}"#),
+        ScriptedResponse::text("done two"),
+        ScriptedResponse::tool_call("h3", "handoff", r#"{"to_bot":"forge","assignment":"run the above script"}"#),
+        ScriptedResponse::text("done three"),
+        ScriptedResponse::tool_call("h4", "handoff", r#"{"to_bot":"forge","assignment":"please execute it now"}"#),
+        ScriptedResponse::text("budget stopped me"),
+        // Turn 2 (budget resets): forge tool fails, then prose summary.
+        ScriptedResponse::tool_call("h5", "handoff", r#"{"to_bot":"forge","assignment":"read the missing file"}"#),
+        ScriptedResponse::tool_call("fr1", "file_read", r#"{"path":"./missing.txt"}"#),
+        ScriptedResponse::text("The file could not be read due to an error."),
+        ScriptedResponse::text("forge reported failure"),
+    ]));
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    for msg in ["delegate repeatedly", "delegate again"] {
+        let turn: TurnResult = http
+            .post(format!("{base}/api/bots/coordinator/chat"))
+            .json(&json!({ "message": msg }))
+            .send().await.unwrap().json().await.unwrap();
+        assert!(matches!(turn, TurnResult::Completed { .. }), "{turn:?}");
+    }
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send().await.unwrap().json().await.unwrap();
+    let statuses: Vec<String> = session.tool_cards.iter()
+        .filter(|c| c.tool_name == "handoff")
+        .filter_map(|c| serde_json::from_str::<serde_json::Value>(c.output.as_deref()?).ok()?
+            .get("status")?.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(statuses, vec!["verified", "verified", "verified", "failed", "failed"],
+        "4th paraphrased handoff must hit budget; worker tool failure must not verify");
+    server_handle.abort();
+}
+
+/// If tool A fails without recovery and tool B fails then succeeds, the handoff
+/// must still report failure; and budget-exhausted handoffs must log to the tape.
+#[tokio::test]
+async fn handoff_multi_tool_unrecovered_failure_and_budget_tape_log() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("ok.txt"), "hello").unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "list_dir"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // Hand-off 1: list_dir fails (unrecovered), then file_read fails and recovers.
+        ScriptedResponse::tool_call(
+            "h1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"inspect dir and file"}"#,
+        ),
+        ScriptedResponse::tool_call("ld1", "list_dir", r#"{"path":"./missing_dir"}"#),
+        ScriptedResponse::tool_call("fr1", "file_read", r#"{"path":"./missing.txt"}"#),
+        ScriptedResponse::tool_call("fr2", "file_read", r#"{"path":"./ok.txt"}"#),
+        ScriptedResponse::text("Read ok.txt successfully."),
+        // Hand-off 2, 3, and 4 (4th exceeds budget of 3 and must log HandoffCompleted to tape).
+        ScriptedResponse::tool_call("h2", "handoff", r#"{"to_bot":"forge","assignment":"step 2"}"#),
+        ScriptedResponse::text("done 2"),
+        ScriptedResponse::tool_call("h3", "handoff", r#"{"to_bot":"forge","assignment":"step 3"}"#),
+        ScriptedResponse::text("done 3"),
+        ScriptedResponse::tool_call("h4", "handoff", r#"{"to_bot":"forge","assignment":"step 4"}"#),
+        ScriptedResponse::text("budget exhausted"),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "run multi-tool check" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }), "{turn:?}");
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let handoff_outputs: Vec<serde_json::Value> = session
+        .tool_cards
+        .iter()
+        .filter(|c| c.tool_name == "handoff")
+        .filter_map(|c| serde_json::from_str(c.output.as_deref()?).ok())
+        .collect();
+    assert_eq!(handoff_outputs.len(), 4);
+    assert_eq!(handoff_outputs[0]["status"], "failed");
+    assert!(
+        handoff_outputs[0]["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("list_dir"),
+        "expected unrecovered list_dir failure to be reported, got: {}",
+        handoff_outputs[0]["summary"]
+    );
+    assert_eq!(handoff_outputs[3]["status"], "failed");
+
+    let lead_arc = state.get_bot("coordinator").unwrap();
+    let lead = lead_arc.lock().unwrap();
+    let budget_tape_events = lead
+        .tape
+        .events()
+        .iter()
+        .filter(|e| {
+            matches!(e.event_type, nirmata_core::TapeEventType::HandoffCompleted)
+                && e.payload
+                    .get("summary")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("Handoff budget exhausted"))
+        })
+        .count();
+    assert_eq!(
+        budget_tape_events, 1,
+        "budget-exhausted handoff must log HandoffCompleted to the audit tape"
+    );
+    drop(lead);
+    server_handle.abort();
+}
