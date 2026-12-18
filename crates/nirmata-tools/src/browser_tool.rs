@@ -45,8 +45,16 @@ pub const CHROME_PATH_ENV: &str = "NIRMATA_CHROME_PATH";
 /// Environment variable (`"1"`) to launch Chrome in visible headful mode instead of `--headless=new`.
 pub const BROWSER_HEADFUL_ENV: &str = "NIRMATA_BROWSER_HEADFUL";
 
-/// Default timeout for CDP startup / commands.
+/// Default timeout for CDP commands.
 const DEFAULT_CDP_TIMEOUT: Duration = Duration::from_secs(15);
+/// Minimum timeout for waiting on Chrome's initial DevTools listening URL.
+const DEFAULT_CDP_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+/// Maximum Chrome launch attempts when waiting for the DevTools URL times out.
+const CDP_STARTUP_MAX_ATTEMPTS: usize = 2;
+/// Maximum number of recent stderr lines retained for startup diagnostics.
+const CDP_STDERR_TAIL_LINES: usize = 10;
+/// Maximum byte length retained per Chrome stderr line.
+const CDP_STDERR_MAX_LINE_BYTES: usize = 512;
 /// Default scroll distance in CSS pixels.
 const DEFAULT_SCROLL_AMOUNT: i32 = 500;
 
@@ -624,16 +632,77 @@ async fn resolve_page_ws_url(endpoint: &Url, timeout: Duration) -> Result<String
     Ok(ws_url)
 }
 
+fn push_stderr_tail(tail: &mut Vec<String>, line: &str) {
+    let trimmed = line.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let bounded = if trimmed.len() > CDP_STDERR_MAX_LINE_BYTES {
+        let mut end = CDP_STDERR_MAX_LINE_BYTES;
+        while end > 0 && !trimmed.is_char_boundary(end) {
+            end -= 1;
+        }
+        format!("{}...", &trimmed[..end])
+    } else {
+        trimmed.to_string()
+    };
+    if tail.len() >= CDP_STDERR_TAIL_LINES {
+        tail.remove(0);
+    }
+    tail.push(bounded);
+}
+
+fn format_cdp_startup_error(base_msg: &str, stderr_tail: &[String]) -> String {
+    if stderr_tail.is_empty() {
+        base_msg.to_string()
+    } else {
+        format!("{base_msg} (stderr: {})", stderr_tail.join(" | "))
+    }
+}
+
 async fn launch_isolated_chrome(
     chrome_path: &Path,
     proxy_port: Option<u16>,
     timeout: Duration,
 ) -> Result<CdpSession, ToolError> {
+    let startup_timeout = timeout.max(DEFAULT_CDP_STARTUP_TIMEOUT);
+    let mut last_err = None;
+    for attempt in 1..=CDP_STARTUP_MAX_ATTEMPTS {
+        match launch_isolated_chrome_once(chrome_path, proxy_port, timeout, startup_timeout).await {
+            Ok(session) => return Ok(session),
+            Err((true, err)) if attempt < CDP_STARTUP_MAX_ATTEMPTS => {
+                debug!(
+                    attempt,
+                    max_attempts = CDP_STARTUP_MAX_ATTEMPTS,
+                    error = %err,
+                    "Chrome CDP startup timed out; retrying once"
+                );
+                last_err = Some(err);
+            }
+            Err((_, err)) => return Err(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        ToolError::ExecutionFailed("timed out waiting for Chrome DevTools listening URL".into())
+    }))
+}
+
+async fn launch_isolated_chrome_once(
+    chrome_path: &Path,
+    proxy_port: Option<u16>,
+    timeout: Duration,
+    startup_timeout: Duration,
+) -> Result<CdpSession, (bool, ToolError)> {
     let profile_dir = tempfile::Builder::new()
         .prefix("nirmata-chrome-")
         .tempdir()
         .map_err(|e| {
-            ToolError::ExecutionFailed(format!("failed to create ephemeral Chrome profile: {e}"))
+            (
+                false,
+                ToolError::ExecutionFailed(format!(
+                    "failed to create ephemeral Chrome profile: {e}"
+                )),
+            )
         })?;
 
     let headful = std::env::var(BROWSER_HEADFUL_ENV)
@@ -671,57 +740,75 @@ async fn launch_isolated_chrome(
         chrome = %chrome_path.display(),
         headful,
         proxy_port = ?proxy_port,
+        startup_timeout_secs = startup_timeout.as_secs(),
         "spawning isolated Chrome CDP instance"
     );
 
     let mut child = cmd.spawn().map_err(|e| {
-        ToolError::ExecutionFailed(format!(
-            "failed to spawn Chrome at '{}': {e}",
-            chrome_path.display()
-        ))
+        (
+            false,
+            ToolError::ExecutionFailed(format!(
+                "failed to spawn Chrome at '{}': {e}",
+                chrome_path.display()
+            )),
+        )
     })?;
 
     let stderr = child.stderr.take().ok_or_else(|| {
-        ToolError::ExecutionFailed("failed to capture Chrome stderr for CDP discovery".into())
+        (
+            false,
+            ToolError::ExecutionFailed(
+                "failed to capture Chrome stderr for CDP discovery".into(),
+            ),
+        )
     })?;
 
     let mut reader = BufReader::new(stderr);
-    let ws_browser_url = tokio::time::timeout(timeout, async {
+    let mut recent_stderr: Vec<String> = Vec::new();
+    let wait_res = tokio::time::timeout(startup_timeout, async {
         let mut line = String::new();
-        let mut recent_stderr: Vec<String> = Vec::new();
         loop {
             line.clear();
             let n = reader.read_line(&mut line).await.map_err(|e| {
-                ToolError::ExecutionFailed(format!("failed reading Chrome stderr: {e}"))
+                ToolError::ExecutionFailed(format_cdp_startup_error(
+                    &format!("failed reading Chrome stderr: {e}"),
+                    &recent_stderr,
+                ))
             })?;
             if n == 0 {
-                let tail = recent_stderr.join(" | ");
-                let suffix = if tail.is_empty() {
-                    String::new()
-                } else {
-                    format!(" (stderr: {tail})")
-                };
-                return Err(ToolError::ExecutionFailed(format!(
-                    "Chrome exited before reporting DevTools listening URL{suffix}"
+                return Err(ToolError::ExecutionFailed(format_cdp_startup_error(
+                    "Chrome exited before reporting DevTools listening URL",
+                    &recent_stderr,
                 )));
             }
             if let Some(idx) = line.find("DevTools listening on ") {
                 let raw = line[idx + "DevTools listening on ".len()..].trim();
                 return Ok(raw.to_string());
             }
-            let trimmed = line.trim();
-            if !trimmed.is_empty() {
-                if recent_stderr.len() >= 5 {
-                    recent_stderr.remove(0);
-                }
-                recent_stderr.push(trimmed.to_string());
-            }
+            push_stderr_tail(&mut recent_stderr, &line);
         }
     })
-    .await
-    .map_err(|_| {
-        ToolError::ExecutionFailed("timed out waiting for Chrome DevTools listening URL".into())
-    })??;
+    .await;
+
+    let ws_browser_url = match wait_res {
+        Ok(Ok(url)) => url,
+        Ok(Err(err)) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err((false, err));
+        }
+        Err(_) => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            return Err((
+                true,
+                ToolError::ExecutionFailed(format_cdp_startup_error(
+                    "timed out waiting for Chrome DevTools listening URL",
+                    &recent_stderr,
+                )),
+            ));
+        }
+    };
 
     // Drain remaining stderr in the background so Chrome never blocks on a full pipe.
     tokio::spawn(async move {
@@ -734,9 +821,13 @@ async fn launch_isolated_chrome(
         }
     });
 
-    let browser_parsed = validate_loopback_cdp_url(&ws_browser_url)?;
-    let page_ws_url = resolve_page_ws_url(&browser_parsed, timeout).await?;
-    open_cdp_ws(&page_ws_url, Some(child), Some(profile_dir), timeout).await
+    let browser_parsed = validate_loopback_cdp_url(&ws_browser_url).map_err(|e| (false, e))?;
+    let page_ws_url = resolve_page_ws_url(&browser_parsed, timeout)
+        .await
+        .map_err(|e| (false, e))?;
+    open_cdp_ws(&page_ws_url, Some(child), Some(profile_dir), timeout)
+        .await
+        .map_err(|e| (false, e))
 }
 
 async fn open_cdp_ws(
@@ -1983,5 +2074,33 @@ mod tests {
         // Cleanly terminate spawned Chrome process.
         driver.kill_session().await;
         server.abort();
+    }
+
+    #[test]
+    fn cdp_stderr_tail_bounds_lines_and_formats_startup_errors() {
+        let mut tail = Vec::new();
+        push_stderr_tail(&mut tail, "   ");
+        assert!(tail.is_empty());
+
+        for i in 0..(CDP_STDERR_TAIL_LINES + 3) {
+            push_stderr_tail(&mut tail, &format!("line {i}\n"));
+        }
+        assert_eq!(tail.len(), CDP_STDERR_TAIL_LINES);
+        assert_eq!(tail.first().map(String::as_str), Some("line 3"));
+        assert_eq!(tail.last().map(String::as_str), Some("line 12"));
+
+        let long_line = "x".repeat(CDP_STDERR_MAX_LINE_BYTES + 20);
+        push_stderr_tail(&mut tail, &long_line);
+        assert!(tail.last().unwrap().ends_with("..."));
+        assert!(tail.last().unwrap().len() <= CDP_STDERR_MAX_LINE_BYTES + 3);
+
+        assert_eq!(
+            format_cdp_startup_error("timed out", &[]),
+            "timed out"
+        );
+        assert_eq!(
+            format_cdp_startup_error("timed out", &["err one".into(), "err two".into()]),
+            "timed out (stderr: err one | err two)"
+        );
     }
 }
