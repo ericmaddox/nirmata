@@ -33,7 +33,7 @@ use serde_json::json;
 use tokio::net::TcpListener;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::task::JoinHandle;
-use tower_http::cors::CorsLayer;
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
 use crate::agent_loop::{execute_handoff, resolve_approval, run_bot_turn, TurnResult};
@@ -657,7 +657,35 @@ async fn auth_middleware(
     }
 }
 
-/// Builds the Axum HTTP/WebSocket [`Router`] with permissive CORS for the local Tauri webview.
+/// CORS origins allowed to call the daemon API from a browser: the Tauri
+/// webview (`tauri://localhost`, `http://tauri.localhost`) and local dev
+/// servers. Any other website is refused, so a random page in the operator's
+/// browser cannot drive chat/approve/kill even on loopback.
+fn cors_layer() -> CorsLayer {
+    CorsLayer::new()
+        .allow_origin(AllowOrigin::predicate(|origin, _| {
+            let Ok(origin) = origin.to_str() else {
+                return false;
+            };
+            let Ok(parsed) = url::Url::parse(origin) else {
+                return false;
+            };
+            if !matches!(parsed.scheme(), "http" | "https" | "tauri") {
+                return false;
+            }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return false;
+            }
+            matches!(
+                parsed.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost")
+            )
+        }))
+        .allow_methods(tower_http::cors::Any)
+        .allow_headers(tower_http::cors::Any)
+}
+
+/// Builds the Axum HTTP/WebSocket [`Router`] with restricted CORS for the local Tauri webview.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
         .route("/api/health", get(health_handler))
@@ -724,7 +752,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             Arc::clone(&state),
             auth_middleware,
         ))
-        .layer(CorsLayer::permissive())
+        .layer(cors_layer())
         .with_state(state)
 }
 
