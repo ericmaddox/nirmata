@@ -667,19 +667,19 @@ fn cors_layer() -> CorsLayer {
             let Ok(origin) = origin.to_str() else {
                 return false;
             };
-            // Exact host match (optional :port), never prefix: a prefix
-            // check would allow http://localhost.evil.example.com.
-            let host = origin
-                .strip_prefix("http://")
-                .or_else(|| origin.strip_prefix("https://"))
-                .or_else(|| origin.strip_prefix("tauri://"));
-            match host {
-                Some(host) => {
-                    let host = host.split(':').next().unwrap_or(host);
-                    host == "localhost" || host == "127.0.0.1" || host == "tauri.localhost"
-                }
-                None => false,
+            let Ok(parsed) = url::Url::parse(origin) else {
+                return false;
+            };
+            if !matches!(parsed.scheme(), "http" | "https" | "tauri") {
+                return false;
             }
+            if !parsed.username().is_empty() || parsed.password().is_some() {
+                return false;
+            }
+            matches!(
+                parsed.host_str(),
+                Some("localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost")
+            )
         }))
         .allow_methods(tower_http::cors::Any)
         .allow_headers(tower_http::cors::Any)

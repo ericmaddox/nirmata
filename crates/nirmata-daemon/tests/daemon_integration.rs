@@ -5325,7 +5325,12 @@ async fn daemon_cors_restricts_origins() {
     let (addr, handle) = serve(state, "127.0.0.1:0").await.unwrap();
     let http = reqwest::Client::new();
     let base = format!("http://{addr}/api/health");
-    for origin in ["http://127.0.0.1:1420", "http://localhost:5173", "tauri://localhost"] {
+    for origin in [
+        "http://127.0.0.1:1420",
+        "http://localhost:5173",
+        "http://[::1]:1420",
+        "tauri://localhost",
+    ] {
         let resp = http.get(&base).header("Origin", origin).send().await.unwrap();
         assert_eq!(
             resp.headers().get("access-control-allow-origin").unwrap(),
@@ -5333,19 +5338,17 @@ async fn daemon_cors_restricts_origins() {
             "origin {origin} must be allowed"
         );
     }
-    for origin in ["https://evil.example.com", "http://localhost.evil.example.com"] {
+    for origin in [
+        "https://evil.example.com",
+        "http://localhost.evil.example.com",
+        "http://localhost:notaport",
+        "http://localhost:1:2",
+    ] {
         let resp = http.get(&base).header("Origin", origin).send().await.unwrap();
         assert!(
             resp.headers().get("access-control-allow-origin").is_none(),
             "origin {origin} must be refused"
         );
     }
-    let resp = http
-        .get(&base)
-        .header("Origin", "https://evil.example.com")
-        .send()
-        .await
-        .unwrap();
-    assert!(resp.headers().get("access-control-allow-origin").is_none());
     handle.abort();
 }
