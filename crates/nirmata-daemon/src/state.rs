@@ -122,6 +122,8 @@ pub(crate) struct PendingHandoffRecord {
     pub approval_token: String,
     pub from_card_id: Option<String>,
     pub start_seq: u64,
+    /// Worker tool-card count when the handoff dispatched (failure scan base).
+    pub cards_before: usize,
     pub request: nirmata_core::HandoffRequest,
 }
 
@@ -378,6 +380,8 @@ pub struct BotRuntime {
     pub loaded_skills: BTreeSet<String>,
     /// Number of tool actions executed today against `budgets.daily_action_cap`.
     pub daily_actions: u32,
+    /// Handoffs dispatched from this bot in the current user turn (retry budget). Reset per turn.
+    pub handoffs_this_turn: u32,
     /// Primary workspace root used to anchor relative tool paths.
     pub workspace_root: PathBuf,
     /// Per-bot egress client built from `permissions.allow_public_web` / `network_allowlist`.
@@ -471,6 +475,7 @@ impl BotRuntime {
             skill_toggles,
             loaded_skills: BTreeSet::new(),
             daily_actions: 0,
+            handoffs_this_turn: 0,
             workspace_root,
             egress_client,
             egress_proxy_port: None,

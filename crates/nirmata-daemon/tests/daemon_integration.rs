@@ -4978,3 +4978,62 @@ allowed_interpreters = ["{interp_escaped}"]
 
     server_handle.abort();
 }
+
+/// Paraphrased re-delegation must stop at the per-turn handoff budget (3),
+/// and a worker whose tool failed without recovery must not verify.
+#[tokio::test]
+async fn handoff_retry_budget_and_verified_means_success() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let lead_dir = create_bot_dir(tmp.path(), "coordinator", "lead", "lead_coordinator", &ws, &["handoff"], &[]);
+    let forge_dir = create_bot_dir(tmp.path(), "forge", "worker", "workspace_writer", &ws, &["file_read"], &[]);
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // Turn 1: four paraphrased handoffs; forge answers prose each time.
+        ScriptedResponse::tool_call("h1", "handoff", r#"{"to_bot":"forge","assignment":"create a python snippet"}"#),
+        ScriptedResponse::text("done one"),
+        ScriptedResponse::tool_call("h2", "handoff", r#"{"to_bot":"forge","assignment":"execute the python snippet"}"#),
+        ScriptedResponse::text("done two"),
+        ScriptedResponse::tool_call("h3", "handoff", r#"{"to_bot":"forge","assignment":"run the above script"}"#),
+        ScriptedResponse::text("done three"),
+        ScriptedResponse::tool_call("h4", "handoff", r#"{"to_bot":"forge","assignment":"please execute it now"}"#),
+        ScriptedResponse::text("budget stopped me"),
+        // Turn 2 (budget resets): forge tool fails, then prose summary.
+        ScriptedResponse::tool_call("h5", "handoff", r#"{"to_bot":"forge","assignment":"read the missing file"}"#),
+        ScriptedResponse::tool_call("fr1", "file_read", r#"{"path":"./missing.txt"}"#),
+        ScriptedResponse::text("The file could not be read due to an error."),
+        ScriptedResponse::text("forge reported failure"),
+    ]));
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    for msg in ["delegate repeatedly", "delegate again"] {
+        let turn: TurnResult = http
+            .post(format!("{base}/api/bots/coordinator/chat"))
+            .json(&json!({ "message": msg }))
+            .send().await.unwrap().json().await.unwrap();
+        assert!(matches!(turn, TurnResult::Completed { .. }), "{turn:?}");
+    }
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send().await.unwrap().json().await.unwrap();
+    let statuses: Vec<String> = session.tool_cards.iter()
+        .filter(|c| c.tool_name == "handoff")
+        .filter_map(|c| serde_json::from_str::<serde_json::Value>(c.output.as_deref()?).ok()?
+            .get("status")?.as_str().map(str::to_string))
+        .collect();
+    assert_eq!(statuses, vec!["verified", "verified", "verified", "failed", "failed"],
+        "4th paraphrased handoff must hit budget; worker tool failure must not verify");
+    server_handle.abort();
+}
