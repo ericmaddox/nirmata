@@ -70,7 +70,7 @@ Security claims, their test evidence, and known limitations: [SECURITY.md](SECUR
 | `crates/nirmata-model` | Hybrid local (Ollama) + cloud (OpenAI/Anthropic/Gemini) model client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
 | `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
 | `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, persistent chat sessions (`session.json`), kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
-| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 25-fixture Phase-0 evaluation harness. |
+| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 28-fixture Phase-0 evaluation harness. |
 | `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape), Create Agent/Schedules/Models/MCP drawers, taint badges, and global kill switch. |
 | `bots/` | Starter bot folders (all with governed outbound public web): `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist), and `bots/loom` (agent and skill blueprint architect). |
 
@@ -90,9 +90,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### 2. Run the 25-Fixture Evaluation Gate
+### 2. Run the 28-Fixture Evaluation Gate
 
-The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 12 permission/sandbox/security deny fixtures (`P01`-`P12`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, and MCP schema-hash pinning:
+The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 12 permission/sandbox/security deny fixtures (`P01`-`P15`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, and MCP schema-hash pinning:
 
 ```bash
 cargo run -p nirmata-cli -- eval
@@ -132,7 +132,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 
 | Command | Description |
 | :--- | :--- |
-| `nirmata eval [--json]` | Run the 25-fixture functional and security/sandbox evaluation suite (`B01`-`B13`, `P01`-`P12`). |
+| `nirmata eval [--json]` | Run the 28-fixture functional and security/sandbox evaluation suite (`B01`-`B13`, `P01`-`P15`). |
 | `nirmata bench-context [--endpoint] [--model] [--sizes]` | Probe local model latency and throughput across context boundaries (32k, 64k, 128k, 256k). |
 | `nirmata daemon --bots-dir <DIR> [--bind 127.0.0.1:7742]` | Start the headless daemon and load all bots in `<DIR>`. |
 | `nirmata chat --daemon <URL> --bot <ID> [--message <MSG>]` | Interactive or single-turn CLI chat with inline `[y/N]` approval handling. |
