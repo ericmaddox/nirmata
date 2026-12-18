@@ -207,6 +207,10 @@ pub struct PermissionsConfig {
     /// Whether the bot may access arbitrary public web hosts (subject to anti-SSRF private/reserved IP blocking).
     #[serde(default)]
     pub allow_public_web: bool,
+    /// Optional explicit allowlist of absolute interpreter binary paths (e.g. `/usr/bin/python3`)
+    /// permitted for opt-in `python` execution. When empty, a strict platform default allowlist applies.
+    #[serde(default)]
+    pub allowed_interpreters: Vec<PathBuf>,
 }
 
 /// `[budgets]` section of `bot.toml`.

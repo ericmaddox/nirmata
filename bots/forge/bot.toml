@@ -18,6 +18,7 @@ enabled = [
     "file_write",
     "search_files",
     "argv_exec",
+    "python",
     "web_search",
     "web_fetch",
     "browser_control",

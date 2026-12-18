@@ -877,6 +877,7 @@ async fn create_bot_handler(
             allowed_paths: vec![PathBuf::from("workspace")],
             network_allowlist: req.network_allowlist,
             allow_public_web: req.allow_public_web,
+            allowed_interpreters: Vec::new(),
         },
         budgets: BudgetsConfig {
             max_steps_per_run: req.max_steps_per_run.unwrap_or(DEFAULT_MAX_STEPS_PER_RUN),

@@ -10,12 +10,20 @@ use nirmata_sandbox::{CommandSpec, SandboxCapability, SandboxOutput};
 use serde_json::json;
 
 use crate::error::ToolError;
-use crate::registry::{anchor_path, Tool, ToolContext, ToolOutput, ToolSpec};
+use crate::registry::{anchor_path, compute_file_sha256, Tool, ToolContext, ToolOutput, ToolSpec};
 
 /// Default command timeout in milliseconds (30 seconds).
 const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// Maximum allowed command timeout in milliseconds (5 minutes).
 const MAX_TIMEOUT_MS: u64 = 300_000;
+/// Default Python execution timeout in milliseconds (15 seconds).
+const PYTHON_DEFAULT_TIMEOUT_MS: u64 = 15_000;
+/// Maximum Python execution timeout in milliseconds (60 seconds).
+const PYTHON_MAX_TIMEOUT_MS: u64 = 60_000;
+/// Default Python captured output cap in bytes (64 KiB).
+const PYTHON_DEFAULT_MAX_OUTPUT_BYTES: usize = 65_536;
+/// Maximum Python captured output cap in bytes (256 KiB).
+const PYTHON_MAX_OUTPUT_BYTES: usize = 262_144;
 
 /// Extracts a string array `argv` from `proposal.argv` or `proposal.raw_args["argv"]`.
 fn extract_argv(proposal: &ToolProposal) -> Result<Vec<String>, ToolError> {
@@ -95,6 +103,172 @@ fn format_sandbox_output(out: &SandboxOutput) -> String {
     }
 }
 
+/// Formats captured `SandboxOutput` stdout/stderr into a single tool output string,
+/// optionally truncating to `max_bytes` on a UTF-8 boundary.
+fn format_sandbox_output_capped(out: &SandboxOutput, max_bytes: Option<usize>) -> String {
+    let raw = format_sandbox_output(out);
+    let Some(cap) = max_bytes else {
+        return raw;
+    };
+    if raw.len() <= cap {
+        return raw;
+    }
+    let mut end = cap;
+    while end > 0 && !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!(
+        "{}\n[output truncated at {} bytes ({} bytes total)]",
+        &raw[..end],
+        cap,
+        raw.len()
+    )
+}
+
+/// Extracts optional `timeout_ms` for Python execution, clamped to `1..=PYTHON_MAX_TIMEOUT_MS`.
+fn extract_python_timeout_ms(proposal: &ToolProposal) -> u64 {
+    proposal
+        .raw_args
+        .get("timeout_ms")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(PYTHON_DEFAULT_TIMEOUT_MS)
+        .clamp(1, PYTHON_MAX_TIMEOUT_MS)
+}
+
+/// Extracts optional `max_output_bytes` for Python execution, clamped to `256..=PYTHON_MAX_OUTPUT_BYTES`.
+fn extract_python_max_output_bytes(proposal: &ToolProposal) -> usize {
+    proposal
+        .raw_args
+        .get("max_output_bytes")
+        .and_then(serde_json::Value::as_u64)
+        .map(|v| v as usize)
+        .unwrap_or(PYTHON_DEFAULT_MAX_OUTPUT_BYTES)
+        .clamp(256, PYTHON_MAX_OUTPUT_BYTES)
+}
+
+/// Returns the platform default allowlist of trusted Python interpreter paths.
+fn default_allowed_python_paths() -> Vec<PathBuf> {
+    #[cfg(unix)]
+    {
+        let mut candidates = vec![
+            PathBuf::from("/usr/bin/python3"),
+            PathBuf::from("/opt/homebrew/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+        ];
+        if let Ok(entries) = fs::read_dir("/Library/Frameworks/Python.framework/Versions") {
+            for entry in entries.flatten() {
+                let bin = entry.path().join("bin").join("python3");
+                if bin.is_file() {
+                    candidates.push(bin);
+                }
+            }
+        }
+        candidates
+    }
+    #[cfg(windows)]
+    {
+        let mut candidates = Vec::new();
+        if let Some(path_env) = std::env::var_os("PATH") {
+            for dir in std::env::split_paths(&path_env) {
+                let lower = dir.to_string_lossy().to_ascii_lowercase();
+                let trusted = lower.contains("\\program files\\python")
+                    || lower.contains("\\programs\\python")
+                    || lower.contains("\\hostedtoolcache\\python")
+                    || lower.starts_with("c:\\python");
+                if trusted {
+                    let exe = dir.join("python.exe");
+                    if exe.is_file() {
+                        candidates.push(exe);
+                    }
+                }
+            }
+        }
+        candidates
+    }
+}
+
+/// Resolves and verifies a Python interpreter against the bot's explicit
+/// `permissions.allowed_interpreters` (or the strict platform default allowlist when empty).
+/// Fail-closed: rejects relative paths and any binary outside the allowlist.
+pub fn resolve_allowed_python_interpreter(
+    ctx: &ToolContext,
+    requested: Option<&str>,
+) -> Result<PathBuf, ToolError> {
+    let explicit = &ctx.bot_config.permissions.allowed_interpreters;
+    let allowlist: Vec<PathBuf> = if !explicit.is_empty() {
+        for p in explicit {
+            if !p.is_absolute() {
+                return Err(ToolError::InvalidArguments(format!(
+                    "allowed_interpreters entry must be an absolute path: '{}'",
+                    p.display()
+                )));
+            }
+        }
+        explicit.clone()
+    } else {
+        default_allowed_python_paths()
+    };
+
+    let canonical_allowlist: Vec<(PathBuf, PathBuf)> = allowlist
+        .into_iter()
+        .filter(|p| p.is_file())
+        .map(|p| {
+            let canon = fs::canonicalize(&p).unwrap_or_else(|_| p.clone());
+            (p, canon)
+        })
+        .collect();
+
+    if let Some(req_raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
+        let req_path = PathBuf::from(req_raw);
+        if !req_path.is_absolute() {
+            return Err(ToolError::InvalidArguments(format!(
+                "python interpreter path must be absolute: '{req_raw}'"
+            )));
+        }
+        let req_canon = fs::canonicalize(&req_path).map_err(|_| {
+            ToolError::InvalidArguments(format!(
+                "python interpreter '{req_raw}' does not exist or is not accessible"
+            ))
+        })?;
+        let allowed = canonical_allowlist
+            .iter()
+            .any(|(orig, canon)| orig == &req_path || canon == &req_canon);
+        if !allowed {
+            return Err(ToolError::InvalidArguments(format!(
+                "python interpreter '{req_raw}' is not in the explicit interpreter allowlist"
+            )));
+        }
+        return Ok(req_canon);
+    }
+
+    canonical_allowlist
+        .into_iter()
+        .next()
+        .map(|(_, canon)| canon)
+        .ok_or_else(|| {
+            ToolError::InvalidArguments(
+                "no allowlisted python interpreter found on this host (configure permissions.allowed_interpreters in bot.toml)"
+                    .to_string(),
+            )
+        })
+}
+
+/// Derives read-only runtime directories required by the allowlisted Python interpreter
+/// (e.g. Homebrew prefix or Python installation root) so stdlib imports work inside the sandbox.
+fn interpreter_runtime_read_paths(interpreter: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(bin_dir) = interpreter.parent() {
+        paths.push(bin_dir.to_path_buf());
+        if let Some(prefix) = bin_dir.parent() {
+            let s = prefix.to_string_lossy();
+            if s != "/" && !s.is_empty() {
+                paths.push(prefix.to_path_buf());
+            }
+        }
+    }
+    paths
+}
+
 /// Builds the platform-native shell invocation `argv` for a command string.
 fn platform_shell_argv(command: &str) -> Vec<String> {
     #[cfg(windows)]
@@ -108,18 +282,6 @@ fn platform_shell_argv(command: &str) -> Vec<String> {
     #[cfg(not(windows))]
     {
         vec!["/bin/sh".to_string(), "-c".to_string(), command.to_string()]
-    }
-}
-
-/// Builds the platform-native Python invocation `argv` for an inline script.
-fn platform_python_argv(code: &str) -> Vec<String> {
-    #[cfg(windows)]
-    {
-        vec!["python".to_string(), "-c".to_string(), code.to_string()]
-    }
-    #[cfg(not(windows))]
-    {
-        vec!["python3".to_string(), "-c".to_string(), code.to_string()]
     }
 }
 
@@ -142,7 +304,7 @@ impl Tool for ArgvExecTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "argv_exec".to_string(),
-            description: "Execute a single command via explicit argv inside the OS sandbox (shell interpreters and shell metacharacters are strictly forbidden)."
+            description: "Execute a single command via explicit argv inside the OS sandbox. Shell and scripting interpreters (sh, bash, cmd, powershell, python, python3, node, ruby, perl) and shell metacharacters are strictly forbidden — use the opt-in 'python' tool if enabled for this bot, or provide the run command to the user."
                 .to_string(),
             risk_class: RiskClass::Write,
             parameters_schema: json!({
@@ -397,7 +559,7 @@ impl Tool for PythonTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "python".to_string(),
-            description: "Opt-in destructive Python execution strictly requiring an enforced OS sandbox and PolicyEngine approval."
+            description: "Opt-in destructive Python execution strictly requiring an enforced OS sandbox, an allowlisted interpreter path, and PolicyEngine human approval. Supports inline 'code' or a workspace-contained 'script_path' (bound by SHA-256 to prevent TOCTOU tampering)."
                 .to_string(),
             risk_class: RiskClass::Destructive,
             parameters_schema: json!({
@@ -405,7 +567,20 @@ impl Tool for PythonTool {
                 "properties": {
                     "code": {
                         "type": "string",
-                        "description": "Python code to execute inside the enforced OS sandbox."
+                        "description": "Inline Python code to execute inside the enforced OS sandbox (mutually exclusive with script_path)."
+                    },
+                    "script_path": {
+                        "type": "string",
+                        "description": "Workspace-contained Python script path to execute (SHA-256 bound to approval; mutually exclusive with code)."
+                    },
+                    "args": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional CLI arguments passed to script_path."
+                    },
+                    "interpreter": {
+                        "type": "string",
+                        "description": "Optional explicit absolute path to an allowlisted Python interpreter."
                     },
                     "cwd": {
                         "type": "string",
@@ -414,12 +589,18 @@ impl Tool for PythonTool {
                     "timeout_ms": {
                         "type": "integer",
                         "minimum": 1,
-                        "maximum": 300000,
-                        "default": 30000,
-                        "description": "Hard wall-clock timeout in milliseconds."
+                        "maximum": 60000,
+                        "default": 15000,
+                        "description": "Hard wall-clock timeout in milliseconds (default 15000, max 60000)."
+                    },
+                    "max_output_bytes": {
+                        "type": "integer",
+                        "minimum": 256,
+                        "maximum": 262144,
+                        "default": 65536,
+                        "description": "Maximum captured stdout+stderr bytes (default 65536, max 262144)."
                     }
                 },
-                "required": ["code"],
                 "additionalProperties": false
             }),
             tags: vec![
@@ -438,7 +619,84 @@ impl Tool for PythonTool {
         ctx: &ToolContext,
         proposal: &ToolProposal,
     ) -> Result<ToolProposal, ToolError> {
-        let argv = if let Some(ref existing) = proposal.argv {
+        let cwd_raw = extract_cwd(ctx, proposal);
+        let canonical_cwd = resolve_and_check_path(
+            &cwd_raw,
+            &ctx.bot_config.permissions.allowed_paths,
+            &ctx.bot_folder_root,
+            false,
+        )
+        .unwrap_or(cwd_raw);
+
+        let requested_interp = proposal
+            .raw_args
+            .get("interpreter")
+            .and_then(|v| v.as_str());
+        let interpreter = resolve_allowed_python_interpreter(ctx, requested_interp)?;
+        let interpreter_str = interpreter.to_string_lossy().into_owned();
+
+        let timeout_ms = extract_python_timeout_ms(proposal);
+        let max_output_bytes = extract_python_max_output_bytes(proposal);
+
+        let script_path_raw = proposal
+            .raw_args
+            .get("script_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let code_raw = proposal
+            .raw_args
+            .get("code")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.trim().is_empty());
+
+        if script_path_raw.is_some() && code_raw.is_some() {
+            return Err(ToolError::InvalidArguments(
+                "specify either 'code' or 'script_path', not both".to_string(),
+            ));
+        }
+
+        let mut prepared = proposal.clone();
+        let mut bound_args = match prepared.raw_args {
+            serde_json::Value::Object(map) => map,
+            _ => serde_json::Map::new(),
+        };
+        bound_args.insert("interpreter".to_string(), json!(interpreter_str));
+        bound_args.insert("timeout_ms".to_string(), json!(timeout_ms));
+        bound_args.insert("max_output_bytes".to_string(), json!(max_output_bytes));
+
+        let mut resolved_paths = vec![canonical_cwd.clone()];
+
+        let argv = if let Some(sp) = script_path_raw {
+            let anchored = anchor_path(Path::new(sp), &canonical_cwd);
+            let canonical_script = resolve_and_check_path(
+                &anchored,
+                &ctx.bot_config.permissions.allowed_paths,
+                &ctx.bot_folder_root,
+                false,
+            )?;
+            let script_sha256 = compute_file_sha256(&canonical_script)?;
+            bound_args.insert("script_sha256".to_string(), json!(script_sha256));
+            resolved_paths.push(canonical_script.clone());
+
+            let mut cmd = vec![
+                interpreter_str,
+                canonical_script.to_string_lossy().into_owned(),
+            ];
+            if let Some(extra) = proposal.raw_args.get("args").and_then(|v| v.as_array()) {
+                for item in extra {
+                    let s = item.as_str().ok_or_else(|| {
+                        ToolError::InvalidArguments(
+                            "all elements of 'args' must be strings".to_string(),
+                        )
+                    })?;
+                    cmd.push(s.to_string());
+                }
+            }
+            cmd
+        } else if let Some(code) = code_raw {
+            vec![interpreter_str, "-c".to_string(), code.to_string()]
+        } else if let Some(ref existing) = proposal.argv {
             if existing.is_empty() {
                 return Err(ToolError::InvalidArguments(
                     "'argv' must not be empty".to_string(),
@@ -446,24 +704,15 @@ impl Tool for PythonTool {
             }
             existing.clone()
         } else {
-            let code = proposal
-                .raw_args
-                .get("code")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.trim().is_empty())
-                .ok_or_else(|| {
-                    ToolError::InvalidArguments(
-                        "missing required non-empty string parameter 'code'".to_string(),
-                    )
-                })?;
-            platform_python_argv(code)
+            return Err(ToolError::InvalidArguments(
+                "missing required parameter 'code' or 'script_path'".to_string(),
+            ));
         };
 
-        let cwd = extract_cwd(ctx, proposal);
-        let mut prepared = proposal.clone();
         prepared.argv = Some(argv);
+        prepared.raw_args = serde_json::Value::Object(bound_args);
         if prepared.resolved_paths.is_empty() {
-            prepared.resolved_paths.push(cwd);
+            prepared.resolved_paths = resolved_paths;
         }
         Ok(prepared)
     }
@@ -484,34 +733,76 @@ impl Tool for PythonTool {
             false,
         )?;
 
-        let allowed_paths = canonical_allowed_paths(ctx);
-        let raw_program = PathBuf::from(&argv[0]);
-        let resolved_program = if raw_program.is_absolute()
-            || argv[0].contains('/')
-            || argv[0].contains('\\')
+        let requested_interp = proposal
+            .raw_args
+            .get("interpreter")
+            .and_then(|v| v.as_str())
+            .or_else(|| argv.first().map(String::as_str));
+        let interpreter = resolve_allowed_python_interpreter(ctx, requested_interp)?;
+
+        // Mandatory TOCTOU defense: if executing a script file, verify its SHA-256 still
+        // matches the digest bound to the approval token before launching the sandbox.
+        if let Some(sp) = proposal
+            .raw_args
+            .get("script_path")
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
         {
-            let anchored = anchor_path(&raw_program, &canonical_cwd);
-            fs::canonicalize(&anchored).unwrap_or(anchored)
-        } else {
-            raw_program
-        };
+            let expected_sha = proposal
+                .raw_args
+                .get("script_sha256")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "script_path execution requires a bound 'script_sha256' digest (fail-closed)"
+                            .to_string(),
+                    )
+                })?;
+
+            let anchored = anchor_path(Path::new(sp), &canonical_cwd);
+            let canonical_script = resolve_and_check_path(
+                &anchored,
+                &ctx.bot_config.permissions.allowed_paths,
+                &ctx.bot_folder_root,
+                false,
+            )?;
+            let actual_sha = compute_file_sha256(&canonical_script)?;
+            if !actual_sha.eq_ignore_ascii_case(expected_sha) {
+                return Err(ToolError::InvalidArguments(format!(
+                    "TOCTOU mismatch: script '{}' was modified after approval (approved sha256={}, current sha256={})",
+                    canonical_script.display(),
+                    expected_sha,
+                    actual_sha
+                )));
+            }
+        }
+
+        let allowed_paths = canonical_allowed_paths(ctx);
+        let mut allowed_read_paths = allowed_paths.clone();
+        allowed_read_paths.extend(interpreter_runtime_read_paths(&interpreter));
+
+        let timeout_ms = extract_python_timeout_ms(proposal);
+        let max_output_bytes = extract_python_max_output_bytes(proposal);
 
         let spec = CommandSpec {
-            program: resolved_program,
+            program: interpreter,
             args: argv[1..].to_vec(),
             cwd: canonical_cwd,
-            allowed_read_paths: allowed_paths.clone(),
+            allowed_read_paths,
             allowed_write_paths: allowed_paths,
             env_allowlist: Vec::new(),
             network: ctx.network_mode(),
-            timeout_ms: extract_timeout_ms(proposal),
+            timeout_ms,
         };
 
         let out = ctx.sandbox.run(&spec, ctx.kill_rx.clone()).await?;
 
         Ok(ToolOutput {
             success: out.exit_code == 0 && !out.killed,
-            output: format_sandbox_output(&out),
+            output: format_sandbox_output_capped(&out, Some(max_output_bytes)),
             exit_code: Some(out.exit_code),
             changed_files: Vec::new(),
             risk_class: RiskClass::Destructive,
@@ -570,5 +861,27 @@ mod tests {
             is_repaired: false,
         };
         assert_eq!(extract_timeout_ms(&high), MAX_TIMEOUT_MS);
+    }
+
+    #[test]
+    fn argv_exec_description_explicitly_forbids_scripting_interpreters() {
+        let desc = ArgvExecTool.spec().description;
+        assert!(desc.contains("python3"));
+        assert!(desc.contains("python"));
+        assert!(desc.contains("node"));
+    }
+
+    #[test]
+    fn format_sandbox_output_capped_truncates_cleanly() {
+        let out = SandboxOutput {
+            exit_code: 0,
+            stdout: "a".repeat(500).into_bytes(),
+            stderr: Vec::new(),
+            killed: false,
+            sandbox_backend: "test".to_string(),
+        };
+        let capped = format_sandbox_output_capped(&out, Some(256));
+        assert!(capped.starts_with(&"a".repeat(256)));
+        assert!(capped.contains("[output truncated at 256 bytes (500 bytes total)]"));
     }
 }

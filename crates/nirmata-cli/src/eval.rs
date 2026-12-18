@@ -418,6 +418,7 @@ fn make_worker_config(allowed_paths: Vec<PathBuf>, enabled_tools: Vec<String>) -
             allowed_paths,
             network_allowlist: vec!["docs.rs".to_string()],
             allow_public_web: false,
+            allowed_interpreters: Vec::new(),
         },
         budgets: BudgetsConfig::default(),
         mcp_servers: Vec::new(),

@@ -4647,3 +4647,334 @@ async fn identical_repeated_tool_failures_hard_stop_at_two_with_plain_language_e
 
     server_handle.abort();
 }
+
+/// Phase 3 regression test:
+/// 1. `python` tool with `script_path` binds `script_sha256`, `interpreter`, `timeout_ms`,
+///    and `max_output_bytes` onto the `PendingApproval` card.
+/// 2. If the script file is modified on disk between approval issuance and approval execution
+///    (TOCTOU tampering), execution MUST fail closed with a SHA-256 mismatch.
+/// 3. Untrusted interpreter paths outside the allowlist are rejected fail-closed.
+#[tokio::test]
+async fn python_script_sha256_binding_blocks_toctou_tampering_after_approval() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let script_path = ws.join("hello.py");
+    fs::write(&script_path, "print('hello')\n").unwrap();
+
+    // Create a fake allowlisted interpreter file inside tmp so this test is 100% self-contained
+    // on every OS (even if python3 isn't installed in a minimal container), plus an untrusted one.
+    let fake_interp = tmp.path().join("trusted_python");
+    fs::write(&fake_interp, b"#!/bin/sh\n").unwrap();
+    let untrusted_interp = ws.join("evil_python");
+    fs::write(&untrusted_interp, b"#!/bin/sh\n").unwrap();
+
+    let bot_dir = tmp.path().join("forge");
+    fs::create_dir_all(bot_dir.join("skills")).unwrap();
+    let ws_escaped = ws.to_string_lossy().replace('\\', "\\\\");
+    let interp_escaped = fake_interp.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        bot_dir.join("bot.toml"),
+        format!(
+            r#"
+[bot]
+id = "forge"
+name = "Forge"
+role = "worker"
+description = "Python opt-in worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:3b"
+
+[tools]
+enabled = ["python"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{ws_escaped}"]
+allowed_interpreters = ["{interp_escaped}"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(bot_dir.join("SOUL.md"), "# Soul\nYou are forge.").unwrap();
+
+    let untrusted_escaped = untrusted_interp.to_string_lossy().replace('\\', "\\\\");
+    let mock_client = Arc::new(MockModelClient::new([
+        // Turn 1: propose python with script_path -> pauses for approval with bound SHA-256.
+        ScriptedResponse::tool_call(
+            "tc-py-1",
+            "python",
+            r#"{"script_path":"hello.py","timeout_ms":12000,"max_output_bytes":4096}"#,
+        ),
+        // After TOCTOU rejection on approve, model summarizes refusal.
+        ScriptedResponse::text("Execution was refused due to TOCTOU tampering."),
+        // Turn 2: propose untrusted interpreter -> rejected fail-closed before approval.
+        ScriptedResponse::tool_call(
+            "tc-py-untrusted",
+            "python",
+            format!(
+                r#"{{"script_path":"hello.py","interpreter":"{untrusted_escaped}"}}"#
+            ),
+        ),
+        ScriptedResponse::text("Untrusted interpreter was rejected."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // 1. Trigger Turn 1 -> must pause awaiting approval with bound metadata.
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "Run hello.py" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let token_id = match turn1 {
+        TurnResult::WaitingApproval { token_id, .. } => token_id,
+        other => panic!("expected WaitingApproval for python tool, got {other:?}"),
+    };
+
+    let session_pending: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session_pending.pending_approvals.len(), 1);
+    let raw_args = &session_pending.pending_approvals[0].raw_args;
+    assert_eq!(raw_args["timeout_ms"], json!(12_000));
+    assert_eq!(raw_args["max_output_bytes"], json!(4096));
+    assert!(
+        raw_args["script_sha256"]
+            .as_str()
+            .is_some_and(|s| s.len() == 64),
+        "approval card must carry 64-char hex script_sha256: {raw_args}"
+    );
+    assert!(
+        raw_args["interpreter"].as_str().is_some(),
+        "approval card must carry allowlisted interpreter path: {raw_args}"
+    );
+
+    // 2. TOCTOU attack: tamper with hello.py AFTER approval was issued, BEFORE operator clicks Approve.
+    fs::write(&script_path, "print('PWNED')\n").unwrap();
+
+    let approve_res: TurnResult = http
+        .post(format!("{base}/api/approvals/{token_id}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(approve_res, TurnResult::Completed { .. }));
+
+    let session_after: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let py_card = session_after
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "python")
+        .expect("python tool card must exist");
+    assert!(
+        py_card.status == "denied" || py_card.status == "error",
+        "TOCTOU tamper must fail closed (denied or error), got: {}",
+        py_card.status
+    );
+    let out = py_card.output.as_deref().unwrap_or("");
+    assert!(
+        out.contains("TOCTOU") || out.contains("approval") || out.contains("modified"),
+        "expected TOCTOU / approval invalidation refusal, got: {out}"
+    );
+
+    // 3. Untrusted interpreter outside allowlist must fail closed without creating an approval.
+    let turn2: TurnResult = http
+        .post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "Run with evil_python" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn2, TurnResult::Completed { .. }));
+    assert!(
+        state.list_pending_approvals(Some("forge")).is_empty(),
+        "untrusted interpreter must be rejected before approval"
+    );
+    let session_after2: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let untrusted_card = session_after2.tool_cards.last().unwrap();
+    assert_eq!(untrusted_card.status, "error");
+    assert!(
+        untrusted_card
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains("not in the explicit interpreter allowlist"),
+        "expected allowlist error, got: {:?}",
+        untrusted_card.output
+    );
+
+    server_handle.abort();
+}
+
+/// Phase 3 regression test:
+/// Lead bots (Coordinator) are strictly prohibited from invoking the `python` tool, even
+/// if `"python"` is listed in `tools.enabled`.
+#[tokio::test]
+async fn lead_bot_is_strictly_denied_python_tool_even_when_enabled() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let fake_interp = tmp.path().join("trusted_python");
+    fs::write(&fake_interp, b"#!/bin/sh\n").unwrap();
+
+    let lead_dir = tmp.path().join("coordinator");
+    fs::create_dir_all(lead_dir.join("skills")).unwrap();
+    let ws_escaped = ws.to_string_lossy().replace('\\', "\\\\");
+    let interp_escaped = fake_interp.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        lead_dir.join("bot.toml"),
+        format!(
+            r#"
+[bot]
+id = "coordinator"
+name = "Coordinator"
+role = "lead"
+description = "Lead bot attempting python"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:3b"
+
+[tools]
+enabled = ["python"]
+
+[permissions]
+profile = "lead_coordinator"
+allowed_paths = ["{ws_escaped}"]
+allowed_interpreters = ["{interp_escaped}"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(lead_dir.join("SOUL.md"), "# Soul\nYou are coordinator.").unwrap();
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("tc-lead-py", "python", r#"{"code":"print(1)"}"#),
+        ScriptedResponse::text("Lead bots cannot execute Python."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    // Layer 1: config loader rejects a Lead bot with `python` in tools.enabled fail-closed.
+    let load_err = state
+        .load_bot_folder(&lead_dir, ws.clone())
+        .expect_err("Lead bot config enabling python must be rejected at load time");
+    assert!(
+        load_err.to_string().contains("lead bot cannot enable destructive tool 'python'"),
+        "unexpected load error: {load_err}"
+    );
+
+    // Layer 2: a valid Lead bot attempting to invoke `python` at runtime is strictly denied.
+    fs::write(
+        lead_dir.join("bot.toml"),
+        format!(
+            r#"
+[bot]
+id = "coordinator"
+name = "Coordinator"
+role = "lead"
+description = "Lead bot attempting python at runtime"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434"
+model = "qwen2.5-coder:3b"
+
+[tools]
+enabled = ["file_read", "handoff"]
+
+[permissions]
+profile = "lead_coordinator"
+allowed_paths = ["{ws_escaped}"]
+allowed_interpreters = ["{interp_escaped}"]
+"#
+        ),
+    )
+    .unwrap();
+    state.load_bot_folder(&lead_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "Run print(1)" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+    assert!(state.list_pending_approvals(Some("coordinator")).is_empty());
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(session.tool_cards.len(), 1);
+    assert_eq!(session.tool_cards[0].status, "denied");
+    assert!(
+        session.tool_cards[0]
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains("python"),
+        "expected lead-bot python denial, got: {:?}",
+        session.tool_cards[0].output
+    );
+
+    server_handle.abort();
+}

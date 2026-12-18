@@ -1086,6 +1086,7 @@ mod tests {
                 allowed_paths: vec![],
                 network_allowlist: vec![host_port],
                 allow_public_web: false,
+                allowed_interpreters: Vec::new(),
             },
             budgets: BudgetsConfig::default(),
             mcp_servers: Vec::new(),

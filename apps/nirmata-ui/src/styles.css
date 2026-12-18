@@ -1895,6 +1895,35 @@ button:disabled {
   margin-top: 2px;
 }
 
+.approval-caps-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid var(--border-hairline);
+  font-size: 11px;
+}
+
+.approval-cap-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 100%;
+}
+
+.approval-cap-label {
+  color: var(--text-muted);
+}
+
+.approval-cap-val {
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .tool-raw-json-disclosure {
   border-top: 1px solid var(--border-hairline);
   padding-top: 8px;

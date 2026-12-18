@@ -1005,6 +1005,7 @@ mod tests {
                 allowed_paths: vec![ws.clone()],
                 network_allowlist: vec![host_port],
                 allow_public_web: false,
+                allowed_interpreters: Vec::new(),
             },
             budgets: BudgetsConfig::default(),
             mcp_servers: vec![McpServerConfig {

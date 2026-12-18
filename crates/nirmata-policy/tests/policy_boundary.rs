@@ -56,6 +56,7 @@ fn make_bot_config(
             allowed_paths,
             network_allowlist: Vec::new(),
             allow_public_web: false,
+            allowed_interpreters: Vec::new(),
         },
         budgets: BudgetsConfig::default(),
         mcp_servers: Vec::new(),

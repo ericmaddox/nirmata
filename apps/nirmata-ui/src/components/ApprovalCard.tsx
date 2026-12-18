@@ -86,6 +86,59 @@ export function ApprovalCard({
           </div>
         )}
 
+        {Boolean(approval.raw_args) &&
+          typeof approval.raw_args === "object" &&
+          !Array.isArray(approval.raw_args) && (() => {
+            const ra = approval.raw_args as Record<string, unknown>;
+            const interp =
+              typeof ra.interpreter === "string" ? ra.interpreter : null;
+            const sha =
+              typeof ra.script_sha256 === "string" ? ra.script_sha256 : null;
+            const timeoutMs =
+              typeof ra.timeout_ms === "number" ? ra.timeout_ms : null;
+            const maxOutBytes =
+              typeof ra.max_output_bytes === "number"
+                ? ra.max_output_bytes
+                : null;
+            if (!interp && !sha && !timeoutMs && !maxOutBytes) return null;
+            return (
+              <div className="approval-caps-grid mono">
+                {interp && (
+                  <div className="approval-cap-item" title={interp}>
+                    <span className="approval-cap-label">Interpreter</span>
+                    <span className="approval-cap-val">{interp}</span>
+                  </div>
+                )}
+                {sha && (
+                  <div className="approval-cap-item" title={sha}>
+                    <span className="approval-cap-label">Script SHA-256</span>
+                    <span className="approval-cap-val">{sha.slice(0, 16)}…</span>
+                  </div>
+                )}
+                {timeoutMs !== null && (
+                  <div className="approval-cap-item">
+                    <span className="approval-cap-label">Timeout</span>
+                    <span className="approval-cap-val">
+                      {timeoutMs >= 1000
+                        ? `${Math.round(timeoutMs / 1000)}s`
+                        : `${timeoutMs}ms`}
+                    </span>
+                  </div>
+                )}
+                {maxOutBytes !== null && (
+                  <div className="approval-cap-item">
+                    <span className="approval-cap-label">Output cap</span>
+                    <span className="approval-cap-val">
+                      {maxOutBytes >= 1024
+                        ? `${Math.round(maxOutBytes / 1024)} KiB`
+                        : `${maxOutBytes} B`}
+                    </span>
+                  </div>
+                )}
+              </div>
+            );
+          })()}
+
         <div className="approval-kv-row">
           <span className="approval-kv-key">Arguments</span>
           <pre className="code-surface mono approval-kv-val">

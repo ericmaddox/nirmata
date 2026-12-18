@@ -623,6 +623,7 @@ mod tests {
                 allowed_paths: vec![workspace.to_path_buf()],
                 network_allowlist: Vec::new(),
                 allow_public_web: false,
+                allowed_interpreters: Vec::new(),
             },
             budgets: BudgetsConfig::default(),
             mcp_servers: Vec::new(),

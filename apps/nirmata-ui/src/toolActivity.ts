@@ -169,7 +169,8 @@ export function formatToolActionSummary(
       return cmd ? `Run shell: ${cmd}` : "Run shell command";
     }
     case "python": {
-      return "Run Python snippet";
+      const sp = str(["script_path"]);
+      return sp ? `Run Python ${formatPath(sp)}` : "Run Python snippet";
     }
     case "web_search": {
       const q = str(["query", "q"]);
