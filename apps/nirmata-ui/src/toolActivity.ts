@@ -1,4 +1,4 @@
-import type { ToolCard } from "./types";
+import type { ChatMessage, PendingApproval, ToolCard } from "./types";
 
 export interface ParsedHandoff {
   fromBot: string;
@@ -19,6 +19,16 @@ export interface ToolActivityRun {
   exceptionCards: ToolCard[];
   headerText: string;
   isRunning: boolean;
+}
+
+export type TranscriptItem =
+  | { kind: "message"; index: number; message: ChatMessage }
+  | { kind: "activity_run"; run: ToolActivityRun };
+
+export interface TranscriptLayout {
+  items: TranscriptItem[];
+  approvalsByCardId: Record<string, PendingApproval>;
+  unmatchedApprovals: PendingApproval[];
 }
 
 function stripOuterCodeFence(raw: string): string {
@@ -176,10 +186,16 @@ export function parseHandoffCard(
 
 /**
  * Returns `true` when a card is an exception that must always render expanded
- * regardless of the parent run group's collapsed state:
+ * inside its run's group regardless of whether the parent header is collapsed:
  * approval requests, denials, errors, repaired tool calls, and malformed/failed handoffs.
  */
-export function isExceptionCard(card: ToolCard): boolean {
+export function isExceptionCard(
+  card: ToolCard,
+  pendingApproval?: PendingApproval,
+): boolean {
+  if (pendingApproval) {
+    return true;
+  }
   if (
     card.status === "needs_approval" ||
     card.status === "denied" ||
@@ -205,8 +221,11 @@ export function isExceptionCard(card: ToolCard): boolean {
   return false;
 }
 
-export function exceptionBadgeLabel(card: ToolCard): string | null {
-  if (card.status === "needs_approval") return "Approval required";
+export function exceptionBadgeLabel(
+  card: ToolCard,
+  pendingApproval?: PendingApproval,
+): string | null {
+  if (pendingApproval || card.status === "needs_approval") return "Approval required";
   if (card.status === "denied") return "Denied";
   if (isHandoffCard(card)) {
     const parsed = parseHandoffCard(card);
@@ -242,7 +261,10 @@ function summarizeRunCounts(cards: ToolCard[]): string {
   return parts.join(", ");
 }
 
-function summarizeRunStatuses(cards: ToolCard[]): string {
+function summarizeRunStatuses(
+  cards: ToolCard[],
+  approvalsByCardId: Record<string, PendingApproval> = {},
+): string {
   const running = cards.filter((c) => c.status === "running").length;
   if (running > 0) {
     return "in progress";
@@ -260,7 +282,7 @@ function summarizeRunStatuses(cards: ToolCard[]): string {
     if (card.is_repaired) {
       repaired += 1;
     }
-    if (card.status === "needs_approval") {
+    if (approvalsByCardId[card.id] || card.status === "needs_approval") {
       needsApproval += 1;
       continue;
     }
@@ -315,7 +337,11 @@ function summarizeRunStatuses(cards: ToolCard[]): string {
   return statusParts.join(", ");
 }
 
-function buildRunHeader(cards: ToolCard[], isRunning: boolean): string {
+function buildRunHeader(
+  cards: ToolCard[],
+  isRunning: boolean,
+  approvalsByCardId: Record<string, PendingApproval> = {},
+): string {
   let minStart: number | null = null;
   let maxEnd: number | null = null;
 
@@ -342,17 +368,44 @@ function buildRunHeader(cards: ToolCard[], isRunning: boolean): string {
       : "Worked";
 
   const countPart = summarizeRunCounts(cards);
-  const statusPart = summarizeRunStatuses(cards);
+  const statusPart = summarizeRunStatuses(cards, approvalsByCardId);
 
   return [timePart, countPart, statusPart].filter(Boolean).join(" · ");
 }
 
+function buildRunFromCards(
+  id: string,
+  cards: ToolCard[],
+  approvalsByCardId: Record<string, PendingApproval> = {},
+): ToolActivityRun {
+  const exceptionCards: ToolCard[] = [];
+  const collapsibleCards: ToolCard[] = [];
+  for (const card of cards) {
+    if (isExceptionCard(card, approvalsByCardId[card.id])) {
+      exceptionCards.push(card);
+    } else {
+      collapsibleCards.push(card);
+    }
+  }
+  const isRunning = cards.some((c) => c.status === "running");
+  return {
+    id,
+    cards,
+    collapsibleCards,
+    exceptionCards,
+    headerText: buildRunHeader(cards, isRunning, approvalsByCardId),
+    isRunning,
+  };
+}
+
 /**
  * Groups consecutive `ToolCard`s by `run_id` (falling back to a single group for
- * legacy persisted cards without `run_id`), separating exception cards so they
- * always render expanded regardless of group disclosure state.
+ * legacy persisted cards without `run_id`).
  */
-export function groupToolCardsByRun(cards: ToolCard[]): ToolActivityRun[] {
+export function groupToolCardsByRun(
+  cards: ToolCard[],
+  approvalsByCardId: Record<string, PendingApproval> = {},
+): ToolActivityRun[] {
   if (cards.length === 0) return [];
 
   const buckets: { key: string; cards: ToolCard[] }[] = [];
@@ -366,24 +419,249 @@ export function groupToolCardsByRun(cards: ToolCard[]): ToolActivityRun[] {
     }
   }
 
-  return buckets.map((bucket, idx) => {
-    const exceptionCards: ToolCard[] = [];
-    const collapsibleCards: ToolCard[] = [];
-    for (const card of bucket.cards) {
-      if (isExceptionCard(card)) {
-        exceptionCards.push(card);
-      } else {
-        collapsibleCards.push(card);
+  return buckets.map((bucket, idx) =>
+    buildRunFromCards(`${bucket.key}-${idx}`, bucket.cards, approvalsByCardId),
+  );
+}
+
+interface TurnSegment {
+  entries: { index: number; message: ChatMessage }[];
+  toolCallIds: Set<string>;
+  toolCallSlots: { id: string; name: string; consumed: boolean }[];
+}
+
+/**
+ * Interleaves `messages` and `toolCards` in exact chronological transcript order so
+ * every run's activity group is anchored inline to the turn that produced it (before
+ * that turn's final assistant prose reply) and scrolls up naturally when new messages
+ * arrive. Also links unresolved `pendingApprovals` directly onto their `ToolCard`s.
+ */
+export function buildTranscriptLayout(
+  messages: ChatMessage[],
+  toolCards: ToolCard[],
+  pendingApprovals: PendingApproval[],
+): TranscriptLayout {
+  // 1. Link pending approvals to their matching ToolCard IDs.
+  const approvalsByCardId: Record<string, PendingApproval> = {};
+  const unmatchedApprovals: PendingApproval[] = [];
+  const matchedCardIds = new Set<string>();
+
+  for (const approval of pendingApprovals) {
+    let targetCard: ToolCard | undefined;
+    if (approval.card_id) {
+      targetCard = toolCards.find(
+        (c) => c.id === approval.card_id && !matchedCardIds.has(c.id),
+      );
+    }
+    if (!targetCard) {
+      targetCard = toolCards.find(
+        (c) =>
+          !matchedCardIds.has(c.id) &&
+          c.status === "needs_approval" &&
+          c.tool_name === approval.tool_name,
+      );
+    }
+    if (targetCard) {
+      approvalsByCardId[targetCard.id] = approval;
+      matchedCardIds.add(targetCard.id);
+    } else {
+      unmatchedApprovals.push(approval);
+    }
+  }
+
+  if (messages.length === 0) {
+    const runs = groupToolCardsByRun(toolCards, approvalsByCardId);
+    return {
+      items: runs.map((run) => ({ kind: "activity_run", run })),
+      approvalsByCardId,
+      unmatchedApprovals,
+    };
+  }
+
+  // 2. Partition messages into user-delimited turns.
+  const turns: TurnSegment[] = [];
+  const createTurn = (): TurnSegment => ({
+    entries: [],
+    toolCallIds: new Set<string>(),
+    toolCallSlots: [],
+  });
+
+  for (let i = 0; i < messages.length; i += 1) {
+    const msg = messages[i];
+    if (msg.role === "user" || turns.length === 0) {
+      turns.push(createTurn());
+    }
+    const turn = turns[turns.length - 1];
+    turn.entries.push({ index: i, message: msg });
+
+    if (msg.role === "assistant" && msg.tool_calls && msg.tool_calls.length > 0) {
+      for (const tc of msg.tool_calls) {
+        if (!turn.toolCallIds.has(tc.id)) {
+          turn.toolCallIds.add(tc.id);
+          turn.toolCallSlots.push({
+            id: tc.id,
+            name: tc.function.name,
+            consumed: false,
+          });
+        }
+      }
+    } else if (msg.role === "tool" && msg.tool_call_id) {
+      if (!turn.toolCallIds.has(msg.tool_call_id)) {
+        turn.toolCallIds.add(msg.tool_call_id);
+        turn.toolCallSlots.push({
+          id: msg.tool_call_id,
+          name: msg.name ?? "",
+          consumed: false,
+        });
       }
     }
-    const isRunning = bucket.cards.some((c) => c.status === "running");
-    return {
-      id: `${bucket.key}-${idx}`,
-      cards: bucket.cards,
-      collapsibleCards,
-      exceptionCards,
-      headerText: buildRunHeader(bucket.cards, isRunning),
-      isRunning,
-    };
-  });
+  }
+
+  // 3. Anchor each ToolCard to its turn.
+  const cardTurnIndex = new Array<number | null>(toolCards.length).fill(null);
+  const runIdToTurn = new Map<string, number>();
+
+  // Pass 1: exact `tool_call_id` match.
+  for (let c = 0; c < toolCards.length; c += 1) {
+    const card = toolCards[c];
+    if (!card.tool_call_id) continue;
+    for (let t = 0; t < turns.length; t += 1) {
+      if (turns[t].toolCallIds.has(card.tool_call_id)) {
+        cardTurnIndex[c] = t;
+        if (card.run_id) {
+          runIdToTurn.set(card.run_id, t);
+        }
+        const slot = turns[t].toolCallSlots.find(
+          (s) => !s.consumed && s.id === card.tool_call_id,
+        );
+        if (slot) slot.consumed = true;
+        break;
+      }
+    }
+  }
+
+  // Pass 2: propagate `run_id` to sibling cards in the same run.
+  for (let c = 0; c < toolCards.length; c += 1) {
+    if (cardTurnIndex[c] !== null) continue;
+    const rid = toolCards[c].run_id;
+    if (rid && runIdToTurn.has(rid)) {
+      cardTurnIndex[c] = runIdToTurn.get(rid)!;
+    }
+  }
+
+  // Pass 3: legacy cards without `tool_call_id` — match in chronological order against
+  // unconsumed tool-call slots in each turn (preferring matching tool_name).
+  for (let c = 0; c < toolCards.length; c += 1) {
+    if (cardTurnIndex[c] !== null) continue;
+    const card = toolCards[c];
+    let assigned: number | null = null;
+    for (let t = 0; t < turns.length; t += 1) {
+      const slot = turns[t].toolCallSlots.find(
+        (s) => !s.consumed && (s.name === card.tool_name || s.name === ""),
+      );
+      if (slot) {
+        slot.consumed = true;
+        assigned = t;
+        break;
+      }
+    }
+    if (assigned === null) {
+      for (let t = 0; t < turns.length; t += 1) {
+        const slot = turns[t].toolCallSlots.find((s) => !s.consumed);
+        if (slot) {
+          slot.consumed = true;
+          assigned = t;
+          break;
+        }
+      }
+    }
+    if (assigned === null) {
+      // Fallback: attach to the last turn that had any tool activity, or the final turn.
+      for (let t = turns.length - 1; t >= 0; t -= 1) {
+        if (turns[t].toolCallSlots.length > 0) {
+          assigned = t;
+          break;
+        }
+      }
+      if (assigned === null) {
+        assigned = turns.length - 1;
+      }
+    }
+    cardTurnIndex[c] = assigned;
+    if (card.run_id && !runIdToTurn.has(card.run_id)) {
+      runIdToTurn.set(card.run_id, assigned);
+    }
+  }
+
+  const cardsByTurn: ToolCard[][] = turns.map(() => []);
+  for (let c = 0; c < toolCards.length; c += 1) {
+    const t = cardTurnIndex[c] ?? turns.length - 1;
+    cardsByTurn[t].push(toolCards[c]);
+  }
+
+  // 4. Emit interleaved TranscriptItem[] per turn:
+  //    [user message] -> [any pre-tool messages] -> [turn's activity_run(s)] -> [final assistant prose]
+  const items: TranscriptItem[] = [];
+
+  for (let t = 0; t < turns.length; t += 1) {
+    const turn = turns[t];
+    const turnCards = cardsByTurn[t];
+
+    if (turnCards.length === 0) {
+      for (const entry of turn.entries) {
+        items.push({
+          kind: "message",
+          index: entry.index,
+          message: entry.message,
+        });
+      }
+      continue;
+    }
+
+    // Find the last index in this turn that is a tool call / tool result so the run's
+    // activity group renders right after the tool phase and right before the final prose reply.
+    let lastToolEntryIdx = -1;
+    for (let k = 0; k < turn.entries.length; k += 1) {
+      const m = turn.entries[k].message;
+      if (
+        m.role === "tool" ||
+        (m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0)
+      ) {
+        lastToolEntryIdx = k;
+      }
+    }
+
+    const insertAfter = lastToolEntryIdx >= 0 ? lastToolEntryIdx : 0;
+    const turnRuns = groupToolCardsByRun(turnCards, approvalsByCardId).map((run, rIdx) => ({
+      ...run,
+      id: `turn-${t}-${run.id}-${rIdx}`,
+    }));
+
+    let inserted = false;
+    for (let k = 0; k < turn.entries.length; k += 1) {
+      const entry = turn.entries[k];
+      items.push({
+        kind: "message",
+        index: entry.index,
+        message: entry.message,
+      });
+      if (k === insertAfter) {
+        for (const run of turnRuns) {
+          items.push({ kind: "activity_run", run });
+        }
+        inserted = true;
+      }
+    }
+    if (!inserted) {
+      for (const run of turnRuns) {
+        items.push({ kind: "activity_run", run });
+      }
+    }
+  }
+
+  return {
+    items,
+    approvalsByCardId,
+    unmatchedApprovals,
+  };
 }

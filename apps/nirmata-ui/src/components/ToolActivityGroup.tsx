@@ -1,28 +1,45 @@
 import { ChevronRight, Loader2 } from "lucide-react";
 import type { ToolActivityRun } from "../toolActivity";
+import type { PendingApproval } from "../types";
 import { ToolCardView } from "./ToolCardView";
 
 interface ToolActivityGroupProps {
   run: ToolActivityRun;
   currentBotName?: string;
   botNames?: Record<string, string>;
+  approvalsByCardId: Record<string, PendingApproval>;
+  resolvingToken: string | null;
+  onApprove: (tokenId: string) => void;
+  onDeny: (tokenId: string) => void;
 }
 
 /**
- * Renders one run's tool & handoff activity under a single default-collapsed header
- * ("Worked for Xs · N handoffs · all verified").
+ * Renders one run's tool & handoff activity inline inside the transcript at the
+ * turn that produced it.
  *
- * Exception cards (approval requests, denials, errors, repaired tool calls, and
- * malformed handoffs) always render visibly and expanded outside the collapsed
- * disclosure so operators never miss critical moments.
+ * - The parent header ("Worked for Xs · N tools/handoffs · status") starts collapsed,
+ *   hiding normal tool/handoff rows as nested children until expanded.
+ * - Exception rows (approval requests, denials, errors, repaired calls, malformed
+ *   handoffs) render expanded inside the same visually contained run group so they
+ *   are immediately visible without expanding the header, anchored at this run's
+ *   exact position in history.
  */
 export function ToolActivityGroup({
   run,
   currentBotName,
   botNames,
+  approvalsByCardId,
+  resolvingToken,
+  onApprove,
+  onDeny,
 }: ToolActivityGroupProps) {
   return (
-    <div className="activity-run">
+    <div
+      className={`activity-run-group ${
+        run.exceptionCards.length > 0 ? "activity-run-has-exceptions" : ""
+      }`}
+      data-run-id={run.id}
+    >
       {run.collapsibleCards.length > 0 ? (
         <details className="activity-group">
           <summary className="activity-group-summary">
@@ -40,7 +57,7 @@ export function ToolActivityGroup({
             <span className="activity-group-label tabular">{run.headerText}</span>
           </summary>
 
-          <div className="activity-group-body">
+          <div className="activity-group-children">
             {run.collapsibleCards.map((card) => (
               <ToolCardView
                 key={card.id}
@@ -67,7 +84,10 @@ export function ToolActivityGroup({
       )}
 
       {run.exceptionCards.length > 0 && (
-        <div className="activity-exceptions" aria-label="Activity exceptions">
+        <div
+          className="activity-run-exceptions"
+          aria-label="Run exceptions"
+        >
           {run.exceptionCards.map((card) => (
             <ToolCardView
               key={card.id}
@@ -75,6 +95,10 @@ export function ToolActivityGroup({
               defaultExpanded={true}
               currentBotName={currentBotName}
               botNames={botNames}
+              pendingApproval={approvalsByCardId[card.id]}
+              resolvingToken={resolvingToken}
+              onApprove={onApprove}
+              onDeny={onDeny}
             />
           ))}
         </div>

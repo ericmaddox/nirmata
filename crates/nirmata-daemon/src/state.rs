@@ -93,6 +93,9 @@ pub struct PendingApproval {
     pub is_repaired: bool,
     /// Exact [`ToolProposal`] bound to `token_id`.
     pub proposal: ToolProposal,
+    /// Optional ID of the [`ToolCard`] awaiting this approval so the UI can anchor controls inline.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub card_id: Option<String>,
 }
 
 /// Internal record stored alongside [`PendingApproval`] so `resolve_approval` can
@@ -148,6 +151,9 @@ pub struct ToolCard {
     /// Whether JSON argument repair or content-extraction repair was required.
     #[serde(default)]
     pub is_repaired: bool,
+    /// Optional model `tool_call.id` linking this card to the exact assistant message in the transcript.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
 }
 
 /// Preview of a file modified during a bot session.
@@ -517,6 +523,9 @@ impl BotRuntime {
             }
             if card.started_at_ms.is_none() {
                 card.started_at_ms = existing.started_at_ms;
+            }
+            if card.tool_call_id.is_none() {
+                card.tool_call_id = existing.tool_call_id.clone();
             }
             card.is_repaired = card.is_repaired || existing.is_repaired;
             if card.completed_at_ms.is_none() && card.status != "running" {
@@ -1600,6 +1609,7 @@ allowed_paths = ["{ws_escaped}"]
                 started_at_ms: None,
                 completed_at_ms: None,
                 is_repaired: false,
+                tool_call_id: None,
             });
             bot.workbench.upsert_diff(FileDiff {
                 path: "a.txt".to_string(),
@@ -1635,6 +1645,7 @@ allowed_paths = ["{ws_escaped}"]
                         raw_args: json!({}),
                         is_repaired: false,
                     },
+                    card_id: Some("card-1".to_string()),
                 },
                 tool_call_id: "tc-1".to_string(),
                 card_id: "card-1".to_string(),

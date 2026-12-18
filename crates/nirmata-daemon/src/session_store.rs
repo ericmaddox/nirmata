@@ -192,6 +192,7 @@ mod tests {
                 started_at_ms: None,
                 completed_at_ms: None,
                 is_repaired: false,
+                tool_call_id: None,
             }],
             workbench: WorkbenchState::new(131_072),
             loaded_skills: loaded,

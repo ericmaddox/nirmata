@@ -40,9 +40,9 @@ import { ModelRoutingDrawer } from "./ModelRoutingDrawer";
 import { SchedulesDrawer } from "./SchedulesDrawer";
 import { ToolActivityGroup } from "./ToolActivityGroup";
 import {
+  buildTranscriptLayout,
   detectMalformedToolCallSummary,
   formatBotDisplayName,
-  groupToolCardsByRun,
 } from "../toolActivity";
 
 interface CenterChatProps {
@@ -343,12 +343,16 @@ export function CenterChat({
 
   const messages = session?.messages ?? [];
   const toolCards = session?.tool_cards ?? [];
-  const toolActivityRuns = groupToolCardsByRun(toolCards);
+  const pendingApprovals = session?.pending_approvals ?? [];
+  const transcriptLayout = buildTranscriptLayout(
+    messages,
+    toolCards,
+    pendingApprovals,
+  );
   const botNames: Record<string, string> = {};
   for (const b of bots) {
     botNames[b.id] = b.name;
   }
-  const pendingApprovals = session?.pending_approvals ?? [];
   const status = session?.status ?? bot?.status ?? "idle";
   const taintState: TaintState =
     session?.taint_state ?? bot?.taint_state ?? { status: "clean" };
@@ -880,7 +884,23 @@ export function CenterChat({
                   </div>
                 )}
 
-              {messages.map((msg, idx) => {
+              {transcriptLayout.items.map((item) => {
+                if (item.kind === "activity_run") {
+                  return (
+                    <ToolActivityGroup
+                      key={item.run.id}
+                      run={item.run}
+                      currentBotName={bot.name}
+                      botNames={botNames}
+                      approvalsByCardId={transcriptLayout.approvalsByCardId}
+                      resolvingToken={resolvingToken}
+                      onApprove={onApprove}
+                      onDeny={onDeny}
+                    />
+                  );
+                }
+
+                const { message: msg, index: idx } = item;
                 if (msg.role === "tool") {
                   return null;
                 }
@@ -958,22 +978,9 @@ export function CenterChat({
                 );
               })}
 
-              {toolActivityRuns.length > 0 && (
-                <div className="tool-cards-stream">
-                  {toolActivityRuns.map((run) => (
-                    <ToolActivityGroup
-                      key={run.id}
-                      run={run}
-                      currentBotName={bot.name}
-                      botNames={botNames}
-                    />
-                  ))}
-                </div>
-              )}
-
-              {pendingApprovals.length > 0 && (
+              {transcriptLayout.unmatchedApprovals.length > 0 && (
                 <div className="approvals-stream">
-                  {pendingApprovals.map((approval) => (
+                  {transcriptLayout.unmatchedApprovals.map((approval) => (
                     <ApprovalCard
                       key={approval.token_id}
                       approval={approval}

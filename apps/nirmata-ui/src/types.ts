@@ -206,6 +206,7 @@ export interface PendingApproval {
   reason: string;
   is_repaired: boolean;
   proposal: ToolProposal;
+  card_id?: string | null;
 }
 
 export interface ToolCard {
@@ -221,6 +222,7 @@ export interface ToolCard {
   started_at_ms?: number | null;
   completed_at_ms?: number | null;
   is_repaired?: boolean;
+  tool_call_id?: string | null;
 }
 
 export interface FileDiff {

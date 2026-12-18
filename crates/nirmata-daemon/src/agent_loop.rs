@@ -590,6 +590,7 @@ pub async fn resolve_approval(
             started_at_ms: None,
             completed_at_ms: Some(now_ms),
             is_repaired: record.approval.is_repaired,
+            tool_call_id: Some(record.tool_call_id.clone()),
         };
         let tool_msg =
             ChatMessage::tool_result(&record.tool_call_id, &record.approval.tool_name, &denial_msg);
@@ -1005,6 +1006,7 @@ async fn process_tool_calls(
                 started_at_ms: Some(now_ms),
                 completed_at_ms: Some(now_ms),
                 is_repaired: false,
+                tool_call_id: Some(tc.id.clone()),
             };
             let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
             {
@@ -1055,6 +1057,7 @@ async fn process_tool_calls(
                     started_at_ms: Some(now_ms),
                     completed_at_ms: Some(now_ms),
                     is_repaired: false,
+                    tool_call_id: Some(tc.id.clone()),
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
                 {
@@ -1119,6 +1122,7 @@ async fn process_tool_calls(
             started_at_ms: Some(running_started_ms),
             completed_at_ms: None,
             is_repaired: was_repaired,
+            tool_call_id: Some(tc.id.clone()),
         };
 
         {
@@ -1180,6 +1184,7 @@ async fn process_tool_calls(
                     started_at_ms: Some(running_started_ms),
                     completed_at_ms: Some(now_epoch_ms()),
                     is_repaired: was_repaired,
+                    tool_call_id: Some(tc.id.clone()),
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &prompt_injection);
                 {
@@ -1216,6 +1221,7 @@ async fn process_tool_calls(
                     started_at_ms: Some(running_started_ms),
                     completed_at_ms: Some(now_epoch_ms()),
                     is_repaired: was_repaired,
+                    tool_call_id: Some(tc.id.clone()),
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &summary);
                 let assistant_msg = ChatMessage::assistant(&summary);
@@ -1310,6 +1316,7 @@ async fn process_tool_calls(
                 started_at_ms: Some(running_started_ms),
                 completed_at_ms: Some(now_epoch_ms()),
                 is_repaired: was_repaired,
+                tool_call_id: Some(tc.id.clone()),
             };
 
             {
@@ -1351,6 +1358,7 @@ async fn process_tool_calls(
                 reason: reason.clone(),
                 is_repaired: prepared_proposal.is_repaired,
                 proposal: prepared_proposal,
+                card_id: Some(card_id.clone()),
             };
 
             let remaining = if idx + 1 < total_calls {
@@ -1447,6 +1455,7 @@ async fn process_tool_calls(
                     started_at_ms: Some(running_started_ms),
                     completed_at_ms: Some(now_epoch_ms()),
                     is_repaired: was_repaired,
+                    tool_call_id: Some(tc.id.clone()),
                 };
                 let next_status = if overnight_mode {
                     BotStatus::Paused
@@ -1494,6 +1503,7 @@ async fn process_tool_calls(
                     reason: reason.clone(),
                     is_repaired: prepared_proposal.is_repaired,
                     proposal: prepared_proposal,
+                    card_id: Some(card_id.clone()),
                 };
 
                 let remaining = if idx + 1 < total_calls {
@@ -1598,6 +1608,7 @@ fn handle_tool_execution_result(
                 started_at_ms: None,
                 completed_at_ms: Some(now_epoch_ms()),
                 is_repaired,
+                tool_call_id: Some(tool_call_id.to_string()),
             };
             let tool_msg = ChatMessage::tool_result(
                 tool_call_id,
@@ -1655,6 +1666,7 @@ fn handle_tool_execution_result(
                 started_at_ms: None,
                 completed_at_ms: Some(now_epoch_ms()),
                 is_repaired,
+                tool_call_id: Some(tool_call_id.to_string()),
             };
             let tool_msg = ChatMessage::tool_result(
                 tool_call_id,
@@ -1820,6 +1832,7 @@ fn record_executed_output(
         started_at_ms: None,
         completed_at_ms: Some(now_epoch_ms()),
         is_repaired,
+        tool_call_id: Some(tool_call_id.to_string()),
     };
 
     let tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &output.output);

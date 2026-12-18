@@ -10,6 +10,7 @@ import {
   Globe,
   Loader2,
   Search,
+  ShieldAlert,
   Terminal,
   X,
 } from "lucide-react";
@@ -17,7 +18,7 @@ import {
   exceptionBadgeLabel,
   parseHandoffCard,
 } from "../toolActivity";
-import type { ToolCard } from "../types";
+import type { PendingApproval, ToolCard } from "../types";
 import { copyToClipboard, formatDisplayPath } from "../utils";
 
 interface ToolCardViewProps {
@@ -25,6 +26,10 @@ interface ToolCardViewProps {
   defaultExpanded?: boolean;
   currentBotName?: string;
   botNames?: Record<string, string>;
+  pendingApproval?: PendingApproval;
+  resolvingToken?: string | null;
+  onApprove?: (tokenId: string) => void;
+  onDeny?: (tokenId: string) => void;
 }
 
 function extractArgv(args: unknown): string[] | null {
@@ -172,6 +177,10 @@ export function ToolCardView({
   defaultExpanded = false,
   currentBotName,
   botNames,
+  pendingApproval,
+  resolvingToken,
+  onApprove,
+  onDeny,
 }: ToolCardViewProps) {
   const [expanded, setExpanded] = useState(defaultExpanded);
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
@@ -193,13 +202,16 @@ export function ToolCardView({
   };
 
   const handoff = parseHandoffCard(card, currentBotName, botNames);
-  const argv = extractArgv(card.args);
+  const argv = extractArgv(card.args) ?? pendingApproval?.argv ?? null;
   const targetPreview = handoff ? null : extractTargetPreview(card, argv);
-  const badge = exceptionBadgeLabel(card);
+  const badge = exceptionBadgeLabel(card, pendingApproval);
   const badgeTone =
     card.status === "denied" || card.status === "error" || handoff?.status === "failed"
       ? "tool-badge-err"
       : "tool-badge-warn";
+  const approvalBusy = Boolean(
+    pendingApproval && resolvingToken === pendingApproval.token_id,
+  );
 
   return (
     <details
@@ -275,6 +287,66 @@ export function ToolCardView({
       </summary>
 
       <div className="tool-card-body">
+        {pendingApproval && (
+          <div className="tool-approval-panel">
+            <div className="tool-approval-reason">
+              <ShieldAlert
+                size={14}
+                strokeWidth={1.7}
+                className="approval-icon"
+                aria-hidden="true"
+              />
+              <span>{pendingApproval.reason}</span>
+            </div>
+
+            {pendingApproval.is_repaired && (
+              <div className="repaired-notice">
+                <AlertTriangle size={14} strokeWidth={1.6} aria-hidden="true" />
+                <span>
+                  Model emitted malformed JSON arguments that were repaired prior
+                  to policy binding. Verify the exact bound values below.
+                </span>
+              </div>
+            )}
+
+            {pendingApproval.resolved_paths.length > 0 && (
+              <div className="tool-section">
+                <div className="tool-section-label">
+                  {pendingApproval.resolved_paths.length === 1 ? "Path" : "Paths"}
+                </div>
+                <ul className="resolved-paths-list mono">
+                  {pendingApproval.resolved_paths.map((p) => (
+                    <li key={p} title={p}>
+                      {formatDisplayPath(p)}
+                    </li>
+                  ))}
+                </ul>
+              </div>
+            )}
+
+            {onApprove && onDeny && (
+              <div className="approval-actions">
+                <button
+                  type="button"
+                  className="btn-primary approval-approve-btn"
+                  disabled={approvalBusy}
+                  onClick={() => onApprove(pendingApproval.token_id)}
+                >
+                  {approvalBusy ? "Executing…" : "Approve & execute"}
+                </button>
+                <button
+                  type="button"
+                  className="btn-ghost approval-deny-btn"
+                  disabled={approvalBusy}
+                  onClick={() => onDeny(pendingApproval.token_id)}
+                >
+                  Deny
+                </button>
+              </div>
+            )}
+          </div>
+        )}
+
         {handoff && handoff.summaryIsMalformed && (
           <div className="handoff-malformed-banner" role="alert">
             <AlertTriangle size={14} strokeWidth={1.7} aria-hidden="true" />
