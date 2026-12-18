@@ -30,6 +30,8 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 - **Overnight Mode, Scheduler & Golden Replay**: Reversible workspace work proceeds within configured budgets while destructive or external actions pause cleanly for human review with a structured morning report. Curated golden tape suites replay held actions and policy overrides to prevent regressions.
 - **Governed Browser & VM-Isolated Computer Control**: Pure-Rust Chrome DevTools Protocol (`browser_control`) routes through the egress policy and streams live screenshots to the workbench, while OS-level screen/mouse/keyboard control is fail-closed on bare metal and requires a verified disposable VM boundary.
 
+Security claims, their test evidence, and known limitations: [SECURITY.md](SECURITY.md).
+
 ## Architecture
 
 ```text
