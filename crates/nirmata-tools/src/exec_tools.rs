@@ -228,6 +228,32 @@ fn default_allowed_python_paths() -> Vec<PathBuf> {
 /// approval, so execution never fails on interpreter plumbing.
 /// Only ever called on allowlisted/default trusted paths; runs with a
 /// cleared environment and null stdin/stdout pipes capped by the timeout.
+/// Drains a child output pipe on a background thread while capturing at most
+/// `MAX_CAPTURE` bytes so noisy binaries cannot deadlock on a full pipe buffer
+/// or cause unbounded memory growth.
+fn drain_probe_pipe(
+    mut pipe: impl std::io::Read + Send + 'static,
+) -> std::thread::JoinHandle<String> {
+    std::thread::spawn(move || {
+        const MAX_CAPTURE: usize = 4096;
+        let mut captured = Vec::with_capacity(256);
+        let mut scratch = [0u8; 1024];
+        loop {
+            match pipe.read(&mut scratch) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    let remaining = MAX_CAPTURE.saturating_sub(captured.len());
+                    if remaining > 0 {
+                        let take = n.min(remaining);
+                        captured.extend_from_slice(&scratch[..take]);
+                    }
+                }
+            }
+        }
+        String::from_utf8_lossy(&captured).into_owned()
+    })
+}
+
 fn probe_python_interpreter(path: &Path) -> bool {
     // The macOS xcrun shim passes --version outside the sandbox, so the
     // probe alone cannot catch it; reject the known shim paths outright.
@@ -237,17 +263,25 @@ fn probe_python_interpreter(path: &Path) -> bool {
     if path == Path::new("/usr/bin/python3") || path == Path::new("/usr/bin/python") {
         return false;
     }
-    let mut child = match std::process::Command::new(path)
-        .arg("--version")
+    let mut cmd = std::process::Command::new(path);
+    cmd.arg("--version")
         .env_clear()
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-    {
+        .stderr(std::process::Stdio::piped());
+    // Windows requires minimal OS variables for real Python installs and .bat scripts.
+    #[cfg(windows)]
+    for var in ["SystemRoot", "WINDIR", "COMSPEC", "TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(var) {
+            cmd.env(var, val);
+        }
+    }
+    let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(_) => return false,
     };
+    let stdout_handle = child.stdout.take().map(drain_probe_pipe);
+    let stderr_handle = child.stderr.take().map(drain_probe_pipe);
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
     loop {
         match child.try_wait() {
@@ -255,22 +289,21 @@ fn probe_python_interpreter(path: &Path) -> bool {
                 if !status.success() {
                     return false;
                 }
-                let mut buf = String::new();
-                if let Some(mut out) = child.stdout.take() {
-                    use std::io::Read;
-                    let _ = out.read_to_string(&mut buf);
-                }
-                if let Some(mut err) = child.stderr.take() {
-                    use std::io::Read;
-                    let _ = err.read_to_string(&mut buf);
-                }
+                let out_str = stdout_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
+                let err_str = stderr_handle
+                    .and_then(|h| h.join().ok())
+                    .unwrap_or_default();
                 // Python < 3.4 prints --version to stderr; accept either.
-                return buf.contains("Python");
+                return out_str.contains("Python") || err_str.contains("Python");
             }
             Ok(None) => {
                 if std::time::Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
+                    // Do not join reader threads here: a descendant may still hold
+                    // inherited pipe FDs open past the timeout.
                     return false;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(10));
@@ -283,10 +316,10 @@ fn probe_python_interpreter(path: &Path) -> bool {
 /// Resolves and verifies a Python interpreter against the bot's explicit
 /// `permissions.allowed_interpreters` (or the strict platform default allowlist when empty).
 /// Fail-closed: rejects relative paths and any binary outside the allowlist.
-pub fn resolve_allowed_python_interpreter(
+fn allowed_python_interpreter_candidates(
     ctx: &ToolContext,
     requested: Option<&str>,
-) -> Result<PathBuf, ToolError> {
+) -> Result<(Vec<PathBuf>, Option<String>), ToolError> {
     let explicit = &ctx.bot_config.permissions.allowed_interpreters;
     let allowlist: Vec<PathBuf> = if !explicit.is_empty() {
         for p in explicit {
@@ -331,24 +364,58 @@ pub fn resolve_allowed_python_interpreter(
                 "python interpreter '{req_raw}' is not in the explicit interpreter allowlist"
             )));
         }
-        if !probe_python_interpreter(&req_canon) {
-            return Err(ToolError::InvalidArguments(format!(
-                "python interpreter '{req_raw}' failed the --version probe (shim or broken install)"
-            )));
-        }
-        return Ok(req_canon);
+        return Ok((vec![req_canon], Some(req_raw.to_string())));
     }
 
-    canonical_allowlist
+    Ok((
+        canonical_allowlist
+            .into_iter()
+            .map(|(_, canon)| canon)
+            .collect(),
+        None,
+    ))
+}
+
+fn probe_error(explicit_req: Option<&str>) -> ToolError {
+    match explicit_req {
+        Some(req_raw) => ToolError::InvalidArguments(format!(
+            "python interpreter '{req_raw}' failed the --version probe (shim or broken install)"
+        )),
+        None => ToolError::InvalidArguments(
+            "no working allowlisted python interpreter found on this host (shims and broken installs are rejected; configure permissions.allowed_interpreters in bot.toml)"
+                .to_string(),
+        ),
+    }
+}
+
+/// Resolves and verifies a Python interpreter against the bot's explicit
+/// `permissions.allowed_interpreters` (or the strict platform default allowlist when empty).
+/// Fail-closed: rejects relative paths and any binary outside the allowlist.
+pub fn resolve_allowed_python_interpreter(
+    ctx: &ToolContext,
+    requested: Option<&str>,
+) -> Result<PathBuf, ToolError> {
+    let (candidates, explicit_req) = allowed_python_interpreter_candidates(ctx, requested)?;
+    candidates
         .into_iter()
-        .map(|(_, canon)| canon)
         .find(|canon| probe_python_interpreter(canon))
-        .ok_or_else(|| {
-            ToolError::InvalidArguments(
-                "no working allowlisted python interpreter found on this host (shims and broken installs are rejected; configure permissions.allowed_interpreters in bot.toml)"
-                    .to_string(),
-            )
-        })
+        .ok_or_else(|| probe_error(explicit_req.as_deref()))
+}
+
+/// Async variant that runs the blocking `--version` probe on Tokio's blocking pool.
+async fn resolve_allowed_python_interpreter_async(
+    ctx: &ToolContext,
+    requested: Option<&str>,
+) -> Result<PathBuf, ToolError> {
+    let (candidates, explicit_req) = allowed_python_interpreter_candidates(ctx, requested)?;
+    let found = tokio::task::spawn_blocking(move || {
+        candidates
+            .into_iter()
+            .find(|canon| probe_python_interpreter(canon))
+    })
+    .await
+    .map_err(|err| ToolError::InvalidArguments(format!("python interpreter probe failed: {err}")))?;
+    found.ok_or_else(|| probe_error(explicit_req.as_deref()))
 }
 
 /// Derives read-only runtime directories required by the allowlisted Python interpreter
@@ -366,12 +433,11 @@ fn interpreter_runtime_read_paths(interpreter: &Path) -> Vec<PathBuf> {
     }
     // Command Line Tools and python.org framework interpreters load
     // stdlib/frameworks outside their bin prefix; mount those roots too.
-    let full = interpreter.to_string_lossy();
     for root in [
         "/Library/Developer/CommandLineTools",
         "/Library/Frameworks/Python.framework",
     ] {
-        if full.starts_with(root) {
+        if interpreter.starts_with(root) {
             paths.push(PathBuf::from(root));
         }
     }
@@ -847,7 +913,7 @@ impl Tool for PythonTool {
             .get("interpreter")
             .and_then(|v| v.as_str())
             .or_else(|| argv.first().map(String::as_str));
-        let interpreter = resolve_allowed_python_interpreter(ctx, requested_interp)?;
+        let interpreter = resolve_allowed_python_interpreter_async(ctx, requested_interp).await?;
 
         // Mandatory TOCTOU defense: if executing a script file, verify its SHA-256 still
         // matches the digest bound to the approval token before launching the sandbox.
@@ -1020,22 +1086,17 @@ mod tests {
     #[test]
     fn probe_times_out_on_hanging_binary_and_accepts_stderr_version() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = std::env::temp_dir().join(format!(
-            "nirmata-probe-test-{}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&dir);
-        let hang = dir.join("hang_python");
+        let dir = tempfile::TempDir::new().unwrap();
+        let hang = dir.path().join("hang_python");
         fs::write(&hang, "#!/bin/sh\nsleep 30\n").unwrap();
         fs::set_permissions(&hang, fs::Permissions::from_mode(0o755)).unwrap();
         let start = std::time::Instant::now();
         assert!(!probe_python_interpreter(&hang));
         assert!(start.elapsed() < std::time::Duration::from_secs(10));
 
-        let stderr_ver = dir.join("stderr_python");
+        let stderr_ver = dir.path().join("stderr_python");
         fs::write(&stderr_ver, "#!/bin/sh\necho 'Python 3.12.0' >&2\n").unwrap();
         fs::set_permissions(&stderr_ver, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(probe_python_interpreter(&stderr_ver));
-        let _ = fs::remove_dir_all(&dir);
     }
 }
