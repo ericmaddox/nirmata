@@ -150,9 +150,18 @@ fn extract_python_max_output_bytes(proposal: &ToolProposal) -> usize {
 fn default_allowed_python_paths() -> Vec<PathBuf> {
     #[cfg(unix)]
     {
+        // macOS /usr/bin/python3 is an xcrun shim, not Python: it dlopens
+        // libxcrun from Xcode.app, which the sandbox correctly blocks.
+        // Prefer real interpreters; never offer the shim on macOS.
+        #[cfg(target_os = "macos")]
+        let mut candidates = vec![
+            PathBuf::from("/opt/homebrew/bin/python3"),
+            PathBuf::from("/usr/local/bin/python3"),
+            PathBuf::from("/Library/Developer/CommandLineTools/usr/bin/python3"),
+        ];
+        #[cfg(not(target_os = "macos"))]
         let mut candidates = vec![
             PathBuf::from("/usr/bin/python3"),
-            PathBuf::from("/opt/homebrew/bin/python3"),
             PathBuf::from("/usr/local/bin/python3"),
         ];
         if let Ok(entries) = fs::read_dir("/Library/Frameworks/Python.framework/Versions") {
@@ -214,6 +223,63 @@ fn default_allowed_python_paths() -> Vec<PathBuf> {
     }
 }
 
+/// Probes an interpreter candidate: it must actually run and report a
+/// Python version within 2 seconds. Catches broken installs before
+/// approval, so execution never fails on interpreter plumbing.
+/// Only ever called on allowlisted/default trusted paths; runs with a
+/// cleared environment and null stdin/stdout pipes capped by the timeout.
+fn probe_python_interpreter(path: &Path) -> bool {
+    // The macOS xcrun shim passes --version outside the sandbox, so the
+    // probe alone cannot catch it; reject the known shim paths outright.
+    // Callers pass canonicalized paths, so symlinks to the shim resolve
+    // here and are caught too.
+    #[cfg(target_os = "macos")]
+    if path == Path::new("/usr/bin/python3") || path == Path::new("/usr/bin/python") {
+        return false;
+    }
+    let mut child = match std::process::Command::new(path)
+        .arg("--version")
+        .env_clear()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+    {
+        Ok(c) => c,
+        Err(_) => return false,
+    };
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return false;
+                }
+                let mut buf = String::new();
+                if let Some(mut out) = child.stdout.take() {
+                    use std::io::Read;
+                    let _ = out.read_to_string(&mut buf);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    use std::io::Read;
+                    let _ = err.read_to_string(&mut buf);
+                }
+                // Python < 3.4 prints --version to stderr; accept either.
+                return buf.contains("Python");
+            }
+            Ok(None) => {
+                if std::time::Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return false;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Resolves and verifies a Python interpreter against the bot's explicit
 /// `permissions.allowed_interpreters` (or the strict platform default allowlist when empty).
 /// Fail-closed: rejects relative paths and any binary outside the allowlist.
@@ -265,16 +331,21 @@ pub fn resolve_allowed_python_interpreter(
                 "python interpreter '{req_raw}' is not in the explicit interpreter allowlist"
             )));
         }
+        if !probe_python_interpreter(&req_canon) {
+            return Err(ToolError::InvalidArguments(format!(
+                "python interpreter '{req_raw}' failed the --version probe (shim or broken install)"
+            )));
+        }
         return Ok(req_canon);
     }
 
     canonical_allowlist
         .into_iter()
-        .next()
         .map(|(_, canon)| canon)
+        .find(|canon| probe_python_interpreter(canon))
         .ok_or_else(|| {
             ToolError::InvalidArguments(
-                "no allowlisted python interpreter found on this host (configure permissions.allowed_interpreters in bot.toml)"
+                "no working allowlisted python interpreter found on this host (shims and broken installs are rejected; configure permissions.allowed_interpreters in bot.toml)"
                     .to_string(),
             )
         })
@@ -291,6 +362,17 @@ fn interpreter_runtime_read_paths(interpreter: &Path) -> Vec<PathBuf> {
             if s != "/" && !s.is_empty() {
                 paths.push(prefix.to_path_buf());
             }
+        }
+    }
+    // Command Line Tools and python.org framework interpreters load
+    // stdlib/frameworks outside their bin prefix; mount those roots too.
+    let full = interpreter.to_string_lossy();
+    for root in [
+        "/Library/Developer/CommandLineTools",
+        "/Library/Frameworks/Python.framework",
+    ] {
+        if full.starts_with(root) {
+            paths.push(PathBuf::from(root));
         }
     }
     paths
@@ -910,5 +992,50 @@ mod tests {
         let capped = format_sandbox_output_capped(&out, Some(256));
         assert!(capped.starts_with(&"a".repeat(256)));
         assert!(capped.contains("[output truncated at 256 bytes (500 bytes total)]"));
+    }
+
+    #[test]
+    fn probe_rejects_shims_and_accepts_real_python() {
+        // /bin/false stands in for a broken install: runs, exits nonzero.
+        #[cfg(unix)]
+        assert!(!probe_python_interpreter(Path::new("/bin/false")));
+        assert!(!probe_python_interpreter(Path::new(
+            "/nonexistent/python3"
+        )));
+        // At least one default candidate on a dev/CI host must probe clean
+        // (mirrors resolve's find-first-working behavior).
+        let existing: Vec<_> = default_allowed_python_paths()
+            .into_iter()
+            .filter(|c| c.is_file())
+            .collect();
+        if !existing.is_empty() {
+            assert!(
+                existing.iter().any(|c| probe_python_interpreter(c)),
+                "no default candidate passed probe: {existing:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn probe_times_out_on_hanging_binary_and_accepts_stderr_version() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!(
+            "nirmata-probe-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&dir);
+        let hang = dir.join("hang_python");
+        fs::write(&hang, "#!/bin/sh\nsleep 30\n").unwrap();
+        fs::set_permissions(&hang, fs::Permissions::from_mode(0o755)).unwrap();
+        let start = std::time::Instant::now();
+        assert!(!probe_python_interpreter(&hang));
+        assert!(start.elapsed() < std::time::Duration::from_secs(10));
+
+        let stderr_ver = dir.join("stderr_python");
+        fs::write(&stderr_ver, "#!/bin/sh\necho 'Python 3.12.0' >&2\n").unwrap();
+        fs::set_permissions(&stderr_ver, fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(probe_python_interpreter(&stderr_ver));
+        let _ = fs::remove_dir_all(&dir);
     }
 }
