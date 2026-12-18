@@ -12,7 +12,7 @@ Run the evidence yourself:
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p nirmata-cli -- eval   # 25 fixtures: B01-B13 functional, P01-P12 security
+cargo run -p nirmata-cli -- eval --json   # 25 fixtures: B01-B13 functional, P01-P12 security
 ```
 
 CI runs all three on Windows, macOS, and Linux for every push and pull
@@ -76,7 +76,7 @@ Out of scope:
 | Link-local and cloud metadata IPs blocked | `blocks_link_local_and_cloud_metadata_ips_unless_explicitly_allowlisted`, `blocks_link_local_cloud_metadata_ip_everywhere` |
 | Vault secrets injected only for their exact host, never leaked to other allowlisted hosts | `allowed_host_succeeds_and_receives_injected_secret_header`, `host_scoped_vault_headers_never_leak_to_other_allowlisted_host`, `headers_for_host_matches_exact_host_only`, eval `B12` |
 | Outbound DLP blocks credential patterns and raw/base64 vault secrets without echoing them | `dlp_blocks_high_confidence_credential_patterns`, `dlp_blocks_raw_and_base64_vault_secrets_without_echoing_secret`, `dlp_blocks_oversized_write_bodies_above_limit` |
-| Keychain storage never leaks secrets via Debug or empty/NUL keys | `in_memory_keychain_debug_never_leaks_secrets`, `in_memory_keychain_rejects_empty_or_nul_keys_and_empty_values` |
+| In-memory keychain storage never leaks secrets via Debug or empty/NUL keys (OS keychain backends are not directly exercised in CI) | `in_memory_keychain_debug_never_leaks_secrets`, `in_memory_keychain_rejects_empty_or_nul_keys_and_empty_values` |
 | Web and browser tools route through egress policy | `web_fetch_uses_egress_client_and_denies_non_allowlisted_hosts`, `browser_control_enforces_egress_allowlist_and_returns_base64_screenshot`, `validate_navigate_egress_enforces_allowlist_and_blocks_metadata_ips` |
 
 ### Taint, memory, and audit
@@ -121,6 +121,12 @@ Out of scope:
 
 ## Reporting
 
-Open a GitHub issue with the bot configuration, the tool call, and the
-evidence tape reference (`bot#seq=N..M`) if available. Do not include vault
-secrets or API keys in reports.
+For suspected security vulnerabilities or exploitable bugs, please avoid
+posting exploit details in a public GitHub issue—use GitHub's private
+vulnerability reporting (`Security -> Advisories -> Report a vulnerability`)
+if enabled for the repository, or ask the maintainer for a private contact
+channel first.
+
+For non-sensitive bugs, open a GitHub issue with the bot configuration, the
+tool call, and the evidence tape reference (`bot#seq=N..M`) if available. Do
+not include vault secrets or API keys in reports.
