@@ -5180,3 +5180,135 @@ async fn handoff_multi_tool_unrecovered_failure_and_budget_tape_log() {
     drop(lead);
     server_handle.abort();
 }
+
+/// Daemon API bearer auth: health open, everything else 401 without/with
+/// wrong token, 200 with correct token; non-loopback bind without token
+/// refuses to start.
+#[tokio::test]
+async fn daemon_api_bearer_auth_and_non_loopback_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let mock_client = Arc::new(MockModelClient::new([]));
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.set_auth_token(Some("test-secret-token".to_string()));
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    assert_eq!(http.get(format!("{base}/api/health")).send().await.unwrap().status(), 200);
+    assert_eq!(http.get(format!("{base}/api/bots")).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.get(format!("{base}/api/bots")).bearer_auth("wrong").send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/bots")).bearer_auth("test-secret-token").send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(http.post(format!("{base}/api/kill-all")).send().await.unwrap().status(), 401);
+    server_handle.abort();
+
+    // Non-loopback without token: fail closed.
+    let state2 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    assert!(serve(state2, "0.0.0.0:0").await.is_err());
+}
+
+/// WebSocket `?token=` percent-decoding (including `+`, `/`, `=`, `%`),
+/// malformed percent-encoding fail-closed, query-token rejection on non-WS
+/// routes, case-insensitive Bearer prefix, and `set_auth_token` trimming.
+#[tokio::test]
+async fn daemon_api_bearer_auth_ws_encoding_trim_and_case() {
+    let raw_token = "tok+en/with=special%20chars";
+    let encoded_token = "tok%2Ben%2Fwith%3Dspecial%2520chars";
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    // Whitespace-only clears auth.
+    state.set_auth_token(Some("   \n\t  ".to_string()));
+    assert!(state.auth_token().is_none());
+    // Leading/trailing whitespace is trimmed on store.
+    state.set_auth_token(Some(format!("  {raw_token}\n")));
+    assert_eq!(state.auth_token().as_deref(), Some(raw_token));
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Case-insensitive Bearer scheme on HTTP route.
+    assert_eq!(
+        http.get(format!("{base}/api/bots"))
+            .header("Authorization", format!("bearer {raw_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/bots"))
+            .header("Authorization", format!("BEARER {raw_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        200
+    );
+
+    // Query token must be rejected on non-WS HTTP routes.
+    assert_eq!(
+        http.get(format!("{base}/api/bots?token={encoded_token}"))
+            .send()
+            .await
+            .unwrap()
+            .status(),
+        401
+    );
+
+    // Helper to perform a raw HTTP/1.1 WebSocket upgrade handshake and return the status line.
+    async fn ws_upgrade_status(addr: std::net::SocketAddr, path_and_query: &str) -> String {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "GET {path_and_query} HTTP/1.1\r\nHost: {addr}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).await.unwrap();
+        line
+    }
+
+    // WebSocket upgrade with missing, wrong, and malformed percent-encoded token -> 401.
+    for path in [
+        "/api/ws".to_string(),
+        "/api/ws?token=wrong".to_string(),
+        "/api/ws?token=%ZZbad".to_string(),
+        "/api/ws?token=abc%2".to_string(),
+    ] {
+        let status = ws_upgrade_status(addr, &path).await;
+        assert!(status.contains("401"), "expected 401 for {path}, got {status:?}");
+    }
+
+    // WebSocket upgrade with properly percent-encoded token succeeds (101 Switching Protocols).
+    let ok_status = ws_upgrade_status(addr, &format!("/api/ws?token={encoded_token}")).await;
+    assert!(
+        ok_status.contains("101"),
+        "expected 101 for percent-encoded valid WS token, got {ok_status:?}"
+    );
+
+    server_handle.abort();
+}

@@ -33,8 +33,7 @@ In scope:
 Out of scope:
 
 - A malicious operator, or malware already running as the operator's user.
-  Nirmata's daemon API is unauthenticated and binds loopback by default
-  (see Limitations).
+  The daemon API binds loopback by default; see Limitations for auth scope.
 - Model quality. A small model can produce wrong prose; the harness
   guarantees it cannot produce unauthorized actions.
 - Physical access, OS compromise, or supply-chain attacks on Rust crates
@@ -102,10 +101,12 @@ Out of scope:
 
 ## Limitations (known, not yet fixed)
 
-- **Daemon API is unauthenticated.** It binds `127.0.0.1:7742` by default.
-  Anyone who can reach that port can chat, approve, deny, and kill. Do not
-  bind it to a non-loopback interface (`--bind`) on an untrusted network.
-  Adding a bearer token for non-loopback binds is planned.
+- **Daemon API auth is opt-in on loopback, mandatory off it.** Set
+  `NIRMATA_DAEMON_TOKEN` to require a bearer token on every route except
+  `/api/health` (WebSocket clients pass `?token=`). Binding a non-loopback
+  interface without a token is refused at startup
+  (`daemon_api_bearer_auth_and_non_loopback_fail_closed`). On loopback
+  without a token, any local process can still reach the API.
 - **Installers are unsigned.** Release builds are not code-signed or
   notarized; your OS will warn on first launch. Verify downloads against
   the GitHub release they came from.

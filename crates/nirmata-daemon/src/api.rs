@@ -9,7 +9,10 @@ use std::sync::Arc;
 use axum::body::Bytes;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
+use axum::extract::Request;
+use axum::http::{header, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::Response;
 use axum::response::IntoResponse;
 use axum::routing::{delete, get, patch, post};
 use axum::{Json, Router};
@@ -568,6 +571,92 @@ pub struct PinMcpToolResponse {
     pub schema_hash: String,
 }
 
+/// Constant-time bearer token check via SHA-256 digests (length-independent).
+fn token_matches(provided: &str, expected: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    let a = Sha256::digest(provided.as_bytes());
+    let b = Sha256::digest(expected.as_bytes());
+    a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
+}
+
+/// Strictly percent-decodes a query parameter value produced by `encodeURIComponent`.
+/// Literal `+` is preserved (not converted to space); malformed `%` escapes or
+/// invalid UTF-8 return `None` so callers fail closed.
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses a case-insensitive `Bearer <token>` Authorization header value.
+fn extract_bearer_header(raw: &str) -> Option<&str> {
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
+/// Bearer-token auth middleware. Active only when a token is configured;
+/// `/api/health` stays open for liveness checks. WebSocket clients, which
+/// cannot set headers, may pass `?token=` on `/api/ws` only.
+async fn auth_middleware(
+    State(state): State<Arc<DaemonState>>,
+    req: Request,
+    next: Next,
+) -> Result<Response, StatusCode> {
+    let Some(expected) = state.auth_token() else {
+        return Ok(next.run(req).await);
+    };
+    if req.uri().path() == "/api/health" {
+        return Ok(next.run(req).await);
+    }
+    let header_token = req
+        .headers()
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(extract_bearer_header)
+        .map(str::to_string);
+    let query_token = if req.uri().path() == "/api/ws" {
+        match req.uri().query().and_then(|q| {
+            q.split('&')
+                .filter_map(|pair| pair.split_once('='))
+                .find(|(k, _)| *k == "token")
+                .map(|(_, v)| v)
+        }) {
+            Some(raw) => match percent_decode_strict(raw) {
+                Some(decoded) => Some(decoded),
+                None => return Err(StatusCode::UNAUTHORIZED),
+            },
+            None => None,
+        }
+    } else {
+        None
+    };
+    match header_token.or(query_token) {
+        Some(provided) if token_matches(&provided, &expected) => Ok(next.run(req).await),
+        _ => Err(StatusCode::UNAUTHORIZED),
+    }
+}
+
 /// Builds the Axum HTTP/WebSocket [`Router`] with permissive CORS for the local Tauri webview.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
@@ -631,6 +720,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         )
         .route("/api/replay", post(replay_handler))
         .route("/api/ws", get(ws_handler))
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            auth_middleware,
+        ))
         .layer(CorsLayer::permissive())
         .with_state(state)
 }
@@ -652,6 +745,13 @@ pub fn serve_with_listener(
     listener: TcpListener,
 ) -> Result<(SocketAddr, JoinHandle<()>), DaemonError> {
     let addr = listener.local_addr()?;
+    // Fail closed: a non-loopback bind without a bearer token would expose
+    // chat/approve/deny/kill to the network unauthenticated.
+    if !addr.ip().is_loopback() && state.auth_token().is_none() {
+        return Err(DaemonError::InvalidRequest(format!(
+            "refusing to bind non-loopback address {addr} without daemon auth: set NIRMATA_DAEMON_TOKEN"
+        )));
+    }
     let scheduler_state = Arc::clone(&state);
     let router = build_router(state);
     let handle = tokio::spawn(async move {
