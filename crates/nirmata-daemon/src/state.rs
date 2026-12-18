@@ -619,6 +619,8 @@ pub struct DaemonState {
     pub spend_tracker: SpendTracker,
     /// Thread-safe secret store for cloud model provider API keys (never printed in `Debug`).
     provider_key_store: Arc<dyn KeychainStore>,
+    /// Optional bearer token required on daemon API routes (except health).
+    auth_token: RwLock<Option<String>>,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -669,7 +671,21 @@ impl DaemonState {
             bots_dir: RwLock::new(None),
             spend_tracker: SpendTracker::new(),
             provider_key_store,
+            auth_token: RwLock::new(None),
         }
+    }
+
+    /// Sets the daemon API bearer token. Empty/whitespace clears auth.
+    pub fn set_auth_token(&self, token: Option<String>) {
+        if let Ok(mut guard) = self.auth_token.write() {
+            *guard = token.filter(|t| !t.trim().is_empty());
+        }
+    }
+
+    /// Returns the configured daemon API bearer token, if any.
+    #[must_use]
+    pub fn auth_token(&self) -> Option<String> {
+        self.auth_token.read().ok().and_then(|g| g.clone())
     }
 
     /// Replaces the backing [`KeychainStore`] used for cloud model provider API keys.

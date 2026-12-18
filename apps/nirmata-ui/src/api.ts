@@ -49,6 +49,17 @@ export function normalizeBaseUrl(raw: string): string {
   return `http://${trimmed}`;
 }
 
+/// Optional daemon bearer token (localStorage `nirmata_daemon_token`),
+/// required only when the daemon is bound non-loopback with auth enabled.
+export function daemonToken(): string | null {
+  try {
+    const t = window.localStorage.getItem("nirmata_daemon_token");
+    return t && t.trim() ? t.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
 export function deriveWsUrl(baseUrl: string): string {
   const normalized = normalizeBaseUrl(baseUrl);
   if (normalized.startsWith("https://")) {
@@ -58,6 +69,12 @@ export function deriveWsUrl(baseUrl: string): string {
     return `ws://${normalized.slice("http://".length)}/api/ws`;
   }
   return `ws://${normalized}/api/ws`;
+}
+
+function wsUrlWithToken(baseUrl: string): string {
+  const url = deriveWsUrl(baseUrl);
+  const token = daemonToken();
+  return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }
 
 async function requestJson<T>(
@@ -70,6 +87,7 @@ async function requestJson<T>(
     ...init,
     headers: {
       "Content-Type": "application/json",
+      ...(daemonToken() ? { Authorization: `Bearer ${daemonToken()}` } : {}),
       ...(init?.headers ?? {}),
     },
   });
@@ -468,7 +486,7 @@ export class DaemonWsClient {
   private reconnectTimer: number | null = null;
 
   constructor(baseUrl: string, callbacks: DaemonWsCallbacks) {
-    this.wsUrl = deriveWsUrl(baseUrl);
+    this.wsUrl = wsUrlWithToken(baseUrl);
     this.callbacks = callbacks;
   }
 

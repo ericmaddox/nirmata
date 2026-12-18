@@ -349,6 +349,10 @@ async fn run_daemon(bots_dir: &Path, bind: &str, endpoint: &str) -> Result<()> {
         model_client,
     ));
     state.set_bots_dir(bots_dir.to_path_buf());
+    if let Ok(token) = std::env::var("NIRMATA_DAEMON_TOKEN") {
+        state.set_auth_token(Some(token));
+        println!("Daemon API auth: bearer token required (NIRMATA_DAEMON_TOKEN)");
+    }
 
     let loaded_bots = load_bots_from_dir(bots_dir, &state)?;
     let (addr, server_handle) = serve(Arc::clone(&state), bind)
@@ -399,7 +403,19 @@ async fn run_chat(daemon: &str, bot_id: &str, message: Option<&str>) -> Result<(
         bail!("bot ID must not be empty");
     }
 
-    let client = reqwest::Client::new();
+    let mut client_builder = reqwest::Client::builder();
+    if let Ok(token) = std::env::var("NIRMATA_DAEMON_TOKEN") {
+        if !token.trim().is_empty() {
+            let mut headers = reqwest::header::HeaderMap::new();
+            if let Ok(value) =
+                reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))
+            {
+                headers.insert(reqwest::header::AUTHORIZATION, value);
+                client_builder = client_builder.default_headers(headers);
+            }
+        }
+    }
+    let client = client_builder.build()?;
 
     if let Some(msg) = message {
         send_turn_with_approvals(&client, base, bot_id, msg).await?;

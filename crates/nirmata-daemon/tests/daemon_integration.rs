@@ -5180,3 +5180,46 @@ async fn handoff_multi_tool_unrecovered_failure_and_budget_tape_log() {
     drop(lead);
     server_handle.abort();
 }
+
+/// Daemon API bearer auth: health open, everything else 401 without/with
+/// wrong token, 200 with correct token; non-loopback bind without token
+/// refuses to start.
+#[tokio::test]
+async fn daemon_api_bearer_auth_and_non_loopback_fail_closed() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+    let mock_client = Arc::new(MockModelClient::new([]));
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.set_auth_token(Some("test-secret-token".to_string()));
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    assert_eq!(http.get(format!("{base}/api/health")).send().await.unwrap().status(), 200);
+    assert_eq!(http.get(format!("{base}/api/bots")).send().await.unwrap().status(), 401);
+    assert_eq!(
+        http.get(format!("{base}/api/bots")).bearer_auth("wrong").send().await.unwrap().status(),
+        401
+    );
+    assert_eq!(
+        http.get(format!("{base}/api/bots")).bearer_auth("test-secret-token").send().await.unwrap().status(),
+        200
+    );
+    assert_eq!(http.post(format!("{base}/api/kill-all")).send().await.unwrap().status(), 401);
+    server_handle.abort();
+
+    // Non-loopback without token: fail closed.
+    let state2 = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    assert!(serve(state2, "0.0.0.0:0").await.is_err());
+}
