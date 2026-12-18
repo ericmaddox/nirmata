@@ -173,12 +173,39 @@ fn default_allowed_python_paths() -> Vec<PathBuf> {
                 let lower = dir.to_string_lossy().to_ascii_lowercase();
                 let trusted = lower.contains("\\program files\\python")
                     || lower.contains("\\programs\\python")
-                    || lower.contains("\\hostedtoolcache\\python")
+                    || (lower.contains("\\hostedtoolcache\\") && lower.contains("\\python"))
                     || lower.starts_with("c:\\python");
                 if trusted {
                     let exe = dir.join("python.exe");
                     if exe.is_file() {
                         candidates.push(exe);
+                    }
+                }
+            }
+        }
+        // Also scan standard Windows Python install roots directly in case PATH omits them.
+        for root in [
+            PathBuf::from(r"C:\hostedtoolcache\windows\Python"),
+            PathBuf::from(r"C:\Program Files"),
+        ] {
+            if let Ok(entries) = fs::read_dir(&root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if root.ends_with("Python") {
+                        let x64 = p.join("x64").join("python.exe");
+                        if x64.is_file() {
+                            candidates.push(x64);
+                        }
+                        let direct = p.join("python.exe");
+                        if direct.is_file() {
+                            candidates.push(direct);
+                        }
+                    } else if name.starts_with("python") {
+                        let exe = p.join("python.exe");
+                        if exe.is_file() {
+                            candidates.push(exe);
+                        }
                     }
                 }
             }
