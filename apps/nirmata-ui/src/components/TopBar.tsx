@@ -7,6 +7,7 @@ import {
   ShieldCheck,
   SlidersHorizontal,
 } from "lucide-react";
+import { daemonToken } from "../api";
 import type {
   BotSummary,
   ConnectionState,
@@ -16,7 +17,7 @@ import type {
 
 interface TopBarProps {
   daemonUrl: string;
-  onChangeDaemonUrl: (url: string) => void;
+  onChangeDaemonUrl: (url: string, token?: string) => void;
   connectionState: ConnectionState;
   health: HealthResponse | null;
   activeBot: BotSummary | null;
@@ -137,13 +138,14 @@ export function TopBar({
 }: TopBarProps) {
   const [editingUrl, setEditingUrl] = useState(false);
   const [draftUrl, setDraftUrl] = useState(daemonUrl);
+  const [draftToken, setDraftToken] = useState(() => daemonToken() ?? "");
 
   const sandbox = interpretSandboxCapability(health, connectionState);
   const isGlobalKilled = Boolean(health?.global_killed);
 
   const handleSaveUrl = (e: React.FormEvent) => {
     e.preventDefault();
-    onChangeDaemonUrl(draftUrl);
+    onChangeDaemonUrl(draftUrl, draftToken);
     setEditingUrl(false);
   };
 
@@ -175,11 +177,31 @@ export function TopBar({
                   if (e.key === "Escape") {
                     e.preventDefault();
                     setDraftUrl(daemonUrl);
+                    setDraftToken(daemonToken() ?? "");
                     setEditingUrl(false);
                   }
                 }}
                 aria-label="Daemon URL"
                 autoFocus
+              />
+              <input
+                id="daemon-token-input"
+                name="daemonToken"
+                type="password"
+                className="daemon-url-input mono"
+                value={draftToken}
+                onChange={(e) => setDraftToken(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Escape") {
+                    e.preventDefault();
+                    setDraftUrl(daemonUrl);
+                    setDraftToken(daemonToken() ?? "");
+                    setEditingUrl(false);
+                  }
+                }}
+                placeholder="Token (optional)"
+                aria-label="Daemon bearer token"
+                autoComplete="off"
               />
               <button type="submit" className="btn-xs btn-primary">
                 Apply
@@ -189,6 +211,7 @@ export function TopBar({
                 className="btn-xs btn-ghost"
                 onClick={() => {
                   setDraftUrl(daemonUrl);
+                  setDraftToken(daemonToken() ?? "");
                   setEditingUrl(false);
                 }}
               >
@@ -201,6 +224,7 @@ export function TopBar({
               className="daemon-url-btn"
               onClick={() => {
                 setDraftUrl(daemonUrl);
+                setDraftToken(daemonToken() ?? "");
                 setEditingUrl(true);
               }}
               title={`Daemon ${daemonUrl} (${connectionState}) — click to edit`}

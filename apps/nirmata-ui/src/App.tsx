@@ -4,6 +4,7 @@ import {
   DaemonApiClient,
   DaemonWsClient,
   normalizeBaseUrl,
+  setDaemonToken,
 } from "./api";
 import { CenterChat } from "./components/CenterChat";
 import { LeftRoster } from "./components/LeftRoster";
@@ -54,6 +55,7 @@ function loadInitialUrl(): string {
 
 export function App() {
   const [daemonUrl, setDaemonUrl] = useState<string>(loadInitialUrl);
+  const [authRevision, setAuthRevision] = useState(0);
   const [connectionState, setConnectionState] =
     useState<ConnectionState>("disconnected");
   const [health, setHealth] = useState<HealthResponse | null>(null);
@@ -449,7 +451,7 @@ export function App() {
     return () => {
       ws.close();
     };
-  }, [daemonUrl, handleDaemonEvent, refreshAll]);
+  }, [daemonUrl, authRevision, handleDaemonEvent, refreshAll]);
 
   // Load session, audit tape, memory & snapshots whenever user switches selected bot.
   useEffect(() => {
@@ -461,13 +463,17 @@ export function App() {
     }
   }, [selectedBotId, fetchSession, fetchTape, fetchMemory, fetchSnapshots]);
 
-  const handleChangeDaemonUrl = (rawUrl: string) => {
+  const handleChangeDaemonUrl = (rawUrl: string, rawToken?: string) => {
     const normalized = normalizeBaseUrl(rawUrl);
     setDaemonUrl(normalized);
     try {
       window.localStorage.setItem(STORAGE_URL_KEY, normalized);
     } catch {
       // Ignore storage write errors.
+    }
+    if (rawToken !== undefined) {
+      setDaemonToken(rawToken);
+      setAuthRevision((r) => r + 1);
     }
   };
 

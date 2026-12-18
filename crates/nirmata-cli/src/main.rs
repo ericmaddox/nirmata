@@ -49,7 +49,7 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Run the Phase-0 23-fixture functional & security/sandbox eval suite.
+    /// Run the Phase-0 28-fixture functional & security/sandbox eval suite.
     Eval {
         /// Output the full EvalRunReport as structured JSON.
         #[arg(long)]
@@ -142,6 +142,7 @@ struct LoadedBotInfo {
 #[tokio::main]
 async fn main() -> Result<()> {
     tracing_subscriber::fmt()
+        .with_writer(std::io::stderr)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
