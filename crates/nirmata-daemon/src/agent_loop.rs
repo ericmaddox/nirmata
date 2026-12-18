@@ -179,8 +179,14 @@ pub fn build_layered_system_prompt(
     }
     let layer1_static_capabilities = layer1_parts.join("\n\n");
 
-    // Layer 2 (Semi-static): Promoted memory block + Lead available workers roster.
-    let mut layer2_parts = Vec::new();
+    // Layer 2 (Semi-static): Current date + promoted memory + workers roster.
+    // Date lives here, not in the static prefix, so KV-cache prefix reuse
+    // survives midnight; bots previously answered with a literal
+    // "[insert the current date]" placeholder.
+    let mut layer2_parts = vec![format!(
+        "# Current Date\n\nToday is {}.",
+        chrono::Local::now().format("%A, %B %-d, %Y")
+    )];
 
     let promoted = bot.memory.promoted_entries();
     if !promoted.is_empty() {
@@ -2994,6 +3000,24 @@ allowed_paths = ["{ws_escaped}"]
         fs::write(bot_dir.join("SOUL.md"), "# Soul\nYou are a Rust worker.").unwrap();
         fs::write(bot_dir.join("skills").join("rust.md"), "Always run clippy.").unwrap();
         bot_dir
+    }
+
+    #[test]
+    fn system_prompt_injects_current_date_in_semi_static_layer() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+        let folder = BotFolder::load(&bot_dir).unwrap();
+        let rt = BotRuntime::from_folder(folder, ws).unwrap();
+        let layered = build_layered_system_prompt(&rt, &[]);
+        let expected = format!(
+            "Today is {}.",
+            chrono::Local::now().format("%A, %B %-d, %Y")
+        );
+        assert!(layered.layer2_semi_static.contains(&expected));
+        assert!(!layered.static_prefix().contains("Today is"));
+        assert!(layered.full_system_prompt().contains(&expected));
     }
 
     #[test]
