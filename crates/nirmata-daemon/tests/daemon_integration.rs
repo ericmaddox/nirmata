@@ -4664,8 +4664,20 @@ async fn python_script_sha256_binding_blocks_toctou_tampering_after_approval() {
 
     // Create a fake allowlisted interpreter file inside tmp so this test is 100% self-contained
     // on every OS (even if python3 isn't installed in a minimal container), plus an untrusted one.
+    // Fake interpreter must pass the --version probe: executable and
+    // reports a Python version.
+    #[cfg(windows)]
+    let fake_interp = tmp.path().join("trusted_python.bat");
+    #[cfg(not(windows))]
     let fake_interp = tmp.path().join("trusted_python");
-    fs::write(&fake_interp, b"#!/bin/sh\n").unwrap();
+    #[cfg(windows)]
+    fs::write(&fake_interp, b"@echo Python 3.12.0\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::write(&fake_interp, b"#!/bin/sh\necho 'Python 3.12.0'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_interp, fs::Permissions::from_mode(0o755)).unwrap();
+    }
     let untrusted_interp = ws.join("evil_python");
     fs::write(&untrusted_interp, b"#!/bin/sh\n").unwrap();
 
@@ -4856,8 +4868,20 @@ async fn lead_bot_is_strictly_denied_python_tool_even_when_enabled() {
     let ws = tmp.path().join("workspace");
     fs::create_dir_all(&ws).unwrap();
 
+    // Fake interpreter must pass the --version probe: executable and
+    // reports a Python version.
+    #[cfg(windows)]
+    let fake_interp = tmp.path().join("trusted_python.bat");
+    #[cfg(not(windows))]
     let fake_interp = tmp.path().join("trusted_python");
-    fs::write(&fake_interp, b"#!/bin/sh\n").unwrap();
+    #[cfg(windows)]
+    fs::write(&fake_interp, b"@echo Python 3.12.0\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::write(&fake_interp, b"#!/bin/sh\necho 'Python 3.12.0'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&fake_interp, fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let lead_dir = tmp.path().join("coordinator");
     fs::create_dir_all(lead_dir.join("skills")).unwrap();
