@@ -2,6 +2,20 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [0.5.0] - 2026-12-17
+
+### Added
+- **Opt-In Sandboxed Python Tool**: `python` tool for Worker bots that opt in via `bot.toml`, with mandatory script SHA-256 binding on the approval card, explicit interpreter allowlist, timeout/output caps, and no network. `argv_exec` still forbids interpreters.
+- **Daemon Bearer-Token Auth**: `NIRMATA_DAEMON_TOKEN` requires a bearer token on every API route except `/api/health`; binding a non-loopback interface without a token is refused at startup. CLI and GUI send the token when configured.
+- **SECURITY.md**: Threat model with every README security claim mapped to named tests/eval fixtures, plus honest limitations.
+- **Current-Date Injection**: Local date with UTC offset injected into the semi-static prompt layer, preserving the byte-stable static prefix.
+
+### Fixed
+- **Handoff Loop**: In-flight handoff dedupe, approvals actionable from the delegating bot's view with auto-report-back, per-turn handoff budget (3) against paraphrased re-delegation, and verified-means-success: a worker whose tool failed without recovery no longer reports verified.
+- **Interpreter Shim Rejection**: macOS `/usr/bin/python3` xcrun shim and other broken installs are rejected by a `--version` probe before approval, with plain-language failure instead of mid-run sandbox death.
+- **Sandbox Path Canonicalization**: Relative paths canonicalized on all three sandbox backends; identical tool failures hard-stop after two attempts.
+- **Transcript UX**: Plain-language activity rows with nested JSON disclosure and deduplicated handoff banners.
+
 ## [0.4.0] - 2026-12-16
 
 ### Added
