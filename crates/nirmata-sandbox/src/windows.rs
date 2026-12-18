@@ -671,13 +671,15 @@ mod win_impl {
                 return Err(SandboxError::Killed);
             }
 
-            // 1. Validate command line, cwd, and environment before creating OS resources.
-            let mut cmdline_wide = build_windows_command_line(&spec.program, &spec.args)?;
+            // 1. Canonicalize all paths against cwd, then validate command line, cwd, and environment.
+            let canonical_spec = spec.canonicalized()?;
+            let mut cmdline_wide =
+                build_windows_command_line(&canonical_spec.program, &canonical_spec.args)?;
             // Windows `CreateProcessW` with AppContainer requires `SystemRoot`, `LOCALAPPDATA`,
             // `TEMP`, and `TMP` to exist in the environment block (otherwise it fails with
             // ERROR_ENVVAR_NOT_FOUND = 203 when remapping AppContainer profile paths).
             // Populate safe, non-secret defaults only when absent from `env_allowlist`.
-            let mut effective_env = spec.env_allowlist.clone();
+            let mut effective_env = canonical_spec.env_allowlist.clone();
             let has_key = |env: &[(String, String)], name: &str| {
                 env.iter().any(|(k, _)| k.eq_ignore_ascii_case(name))
             };
@@ -692,14 +694,14 @@ mod win_impl {
                 }
             }
             let mut env_block = build_unicode_env_block(&effective_env)?;
-            let program_wide = to_wide_null(spec.program.as_os_str())?;
-            if !spec.cwd.exists() {
+            let program_wide = to_wide_null(canonical_spec.program.as_os_str())?;
+            if !canonical_spec.cwd.exists() {
                 return Err(SandboxError::SetupFailed(format!(
                     "working directory does not exist: {}",
-                    spec.cwd.display()
+                    canonical_spec.cwd.display()
                 )));
             }
-            let cwd_wide = to_wide_null(spec.cwd.as_os_str())?;
+            let cwd_wide = to_wide_null(canonical_spec.cwd.as_os_str())?;
 
             // 2. Create ephemeral AppContainer profile (zero capabilities => outbound network blocked).
             let ac_name = build_appcontainer_name(&Uuid::new_v4());
@@ -707,11 +709,11 @@ mod win_impl {
 
             // 3. Grant scoped DACLs to the AppContainer SID. Deduplicate & merge masks per path.
             let mut acl_plan: BTreeMap<PathBuf, u32> = BTreeMap::new();
-            *acl_plan.entry(spec.cwd.clone()).or_insert(0) |= READ_ACCESS_MASK;
-            for p in &spec.allowed_read_paths {
+            *acl_plan.entry(canonical_spec.cwd.clone()).or_insert(0) |= READ_ACCESS_MASK;
+            for p in &canonical_spec.allowed_read_paths {
                 *acl_plan.entry(p.clone()).or_insert(0) |= READ_ACCESS_MASK;
             }
-            for p in &spec.allowed_write_paths {
+            for p in &canonical_spec.allowed_write_paths {
                 *acl_plan.entry(p.clone()).or_insert(0) |= WRITE_ACCESS_MASK;
             }
 

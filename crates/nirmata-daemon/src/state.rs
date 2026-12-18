@@ -113,6 +113,36 @@ pub(crate) struct PendingApprovalRecord {
     pub run_id: Option<String>,
 }
 
+/// Tracks an in-flight 1-hop handoff paused awaiting human approval on `to_bot`,
+/// enabling deduplication, surfacing the worker's approval in `from_bot`'s session,
+/// and reporting the worker's final result back into `from_bot`'s transcript upon resolution.
+#[derive(Debug, Clone)]
+pub(crate) struct PendingHandoffRecord {
+    pub normalized_key: (String, String, String),
+    pub approval_token: String,
+    pub from_card_id: Option<String>,
+    pub start_seq: u64,
+    pub request: nirmata_core::HandoffRequest,
+}
+
+/// Normalizes `(from_bot, to_bot, assignment)` for in-flight handoff deduplication.
+pub(crate) fn normalize_handoff_key(
+    from_bot: &str,
+    to_bot: &str,
+    assignment: &str,
+) -> (String, String, String) {
+    let norm_assignment = assignment
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    (
+        from_bot.trim().to_ascii_lowercase(),
+        to_bot.trim().to_ascii_lowercase(),
+        norm_assignment,
+    )
+}
+
 /// Returns current UNIX epoch time in milliseconds.
 pub(crate) fn now_epoch_ms() -> u64 {
     std::time::SystemTime::now()
@@ -572,6 +602,8 @@ pub struct DaemonState {
     global_kill_revived: AtomicBool,
     /// Pending human approvals keyed by `token_id`.
     pub(crate) pending_approvals: RwLock<HashMap<String, PendingApprovalRecord>>,
+    /// In-flight 1-hop handoffs awaiting worker approval, keyed by `approval_token`.
+    pub(crate) pending_handoffs: RwLock<HashMap<String, PendingHandoffRecord>>,
     /// Broadcast channel streaming [`DaemonEvent`]s to WebSocket clients.
     pub event_tx: broadcast::Sender<DaemonEvent>,
     /// Per-bot recurring schedule manager with consecutive-failure auto-pause.
@@ -626,6 +658,7 @@ impl DaemonState {
             _global_kill_rx,
             global_kill_revived: AtomicBool::new(false),
             pending_approvals: RwLock::new(HashMap::new()),
+            pending_handoffs: RwLock::new(HashMap::new()),
             event_tx,
             scheduler: Arc::new(Scheduler::new()),
             bots_dir: RwLock::new(None),
@@ -1105,6 +1138,9 @@ impl DaemonState {
         if let Ok(mut pending) = self.pending_approvals.write() {
             pending.retain(|_, rec| rec.approval.bot_id != bot_id);
         }
+        if let Ok(mut handoffs) = self.pending_handoffs.write() {
+            handoffs.retain(|_, rec| rec.request.from_bot != bot_id && rec.request.to_bot != bot_id);
+        }
 
         self.emit(DaemonEvent::BotStatusChanged {
             bot_id: bot_id.to_string(),
@@ -1173,6 +1209,9 @@ impl DaemonState {
         if let Ok(mut pending) = self.pending_approvals.write() {
             pending.clear();
         }
+        if let Ok(mut handoffs) = self.pending_handoffs.write() {
+            handoffs.clear();
+        }
 
         killed_bots.sort();
         self.emit(DaemonEvent::KillSwitchTriggered {
@@ -1229,6 +1268,9 @@ impl DaemonState {
         // Remove any pending approvals belonging to this bot.
         if let Ok(mut pending) = self.pending_approvals.write() {
             pending.retain(|_, rec| rec.approval.bot_id != bot_id);
+        }
+        if let Ok(mut handoffs) = self.pending_handoffs.write() {
+            handoffs.retain(|_, rec| rec.request.from_bot != bot_id && rec.request.to_bot != bot_id);
         }
 
         self.emit(DaemonEvent::BotStatusChanged {
@@ -1361,11 +1403,35 @@ impl DaemonState {
         let Ok(guard) = self.pending_approvals.read() else {
             return Vec::new();
         };
-        guard
+        let mut results: Vec<PendingApproval> = guard
             .values()
             .filter(|rec| bot_id.is_none_or(|id| rec.approval.bot_id == id))
             .map(|rec| rec.approval.clone())
-            .collect()
+            .collect();
+
+        // When listing for a delegating bot (e.g. Coordinator), also surface any pending
+        // worker approvals belonging to its in-flight handoffs so the operator can approve
+        // or deny them directly from the delegating bot's view.
+        if let Some(id) = bot_id {
+            if let Ok(handoffs) = self.pending_handoffs.read() {
+                let mut seen: std::collections::HashSet<String> =
+                    results.iter().map(|a| a.token_id.clone()).collect();
+                for handoff_rec in handoffs.values() {
+                    if handoff_rec.request.from_bot == id && !seen.contains(&handoff_rec.approval_token) {
+                        if let Some(rec) = guard.get(&handoff_rec.approval_token) {
+                            let mut approval = rec.approval.clone();
+                            if handoff_rec.from_card_id.is_some() {
+                                approval.card_id = handoff_rec.from_card_id.clone();
+                            }
+                            seen.insert(approval.token_id.clone());
+                            results.push(approval);
+                        }
+                    }
+                }
+            }
+        }
+
+        results
     }
 
     /// Creates a content-addressed snapshot of the bot's workspace and logs

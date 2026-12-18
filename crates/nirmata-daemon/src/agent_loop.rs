@@ -22,8 +22,9 @@ use uuid::Uuid;
 
 use crate::error::DaemonError;
 use crate::state::{
-    now_epoch_ms, BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval,
-    PendingApprovalRecord, PromptLayerStats, ToolCard,
+    normalize_handoff_key, now_epoch_ms, BotRuntime, BotStatus, DaemonEvent, DaemonState,
+    FileDiff, PendingApproval, PendingApprovalRecord, PendingHandoffRecord, PromptLayerStats,
+    ToolCard,
 };
 
 /// Maximum number of characters included in a [`FileDiff`] preview.
@@ -538,6 +539,7 @@ pub async fn resolve_approval(
                 &record.approval.proposal,
                 Some(token_id),
                 record.is_delegated,
+                Some(&record.card_id),
             )
             .await
         } else {
@@ -566,6 +568,7 @@ pub async fn resolve_approval(
 
         if let Some(halted) = halt_opt {
             state.persist_bot_session(&bot_id);
+            complete_pending_handoff_after_approval(&state, token_id, &Ok(halted.clone())).await;
             return Ok(halted);
         }
     } else {
@@ -647,6 +650,7 @@ pub async fn resolve_approval(
     )
     .await;
     state.persist_bot_session(&bot_id);
+    complete_pending_handoff_after_approval(&state, token_id, &res).await;
     res
 }
 
@@ -1428,6 +1432,7 @@ async fn process_tool_calls(
                 &prepared_proposal,
                 None,
                 is_delegated,
+                Some(&card_id),
             )
             .await
         } else {
@@ -1616,7 +1621,9 @@ fn handle_tool_execution_result(
                 format!("Policy denied tool '{tool_name}': {reason}"),
             );
 
-            {
+            let mut halt_result: Option<TurnResult> = None;
+            let mut halt_assistant_msg: Option<ChatMessage> = None;
+            let merged_card = {
                 let mut bot = bot_arc
                     .lock()
                     .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
@@ -1637,18 +1644,78 @@ fn handle_tool_execution_result(
                     }),
                     &secret_refs,
                 )?;
-                bot.upsert_tool_card(card.clone());
+                let merged = bot.upsert_tool_card(card);
                 bot.messages.push(tool_msg.clone());
-            }
+                match bot.loop_breaker.record_failure(tool_name, &reason) {
+                    LoopAction::AttackPremise {
+                        tool_name: failed_tool,
+                        repeated_error,
+                        failure_count,
+                        ..
+                    } => {
+                        let _ = bot.log_tape(
+                            TapeEventType::PremiseCheckTriggered,
+                            json!({
+                                "tool_name": failed_tool,
+                                "repeated_error": repeated_error,
+                                "failure_count": failure_count,
+                            }),
+                            &secret_refs,
+                        );
+                        let halt_msg = format!(
+                            "Stopped after {failure_count} identical '{failed_tool}' failures: {repeated_error}"
+                        );
+                        let asst_msg = ChatMessage::assistant(&halt_msg);
+                        bot.messages.push(asst_msg.clone());
+                        bot.status = BotStatus::Idle;
+                        halt_assistant_msg = Some(asst_msg);
+                        halt_result = Some(TurnResult::Halted {
+                            reason: halt_msg,
+                            steps: bot.loop_breaker.steps_taken(),
+                        });
+                    }
+                    LoopAction::HaltMaxConsecutiveFailures {
+                        consecutive_failures,
+                        max_consecutive_failures,
+                    } => {
+                        let halt_msg = format!(
+                            "Stopped after {consecutive_failures} consecutive tool failures (limit {max_consecutive_failures})."
+                        );
+                        let asst_msg = ChatMessage::assistant(&halt_msg);
+                        bot.messages.push(asst_msg.clone());
+                        bot.status = BotStatus::Idle;
+                        halt_assistant_msg = Some(asst_msg);
+                        halt_result = Some(TurnResult::Halted {
+                            reason: halt_msg,
+                            steps: bot.loop_breaker.steps_taken(),
+                        });
+                    }
+                    _ => {}
+                }
+                merged
+            };
 
             state.emit(DaemonEvent::ToolCardUpdated {
                 bot_id: bot_id.to_string(),
-                card,
+                card: merged_card,
             });
             state.emit(DaemonEvent::ChatMessageAdded {
                 bot_id: bot_id.to_string(),
                 message: tool_msg,
             });
+            if let Some(asst_msg) = halt_assistant_msg {
+                state.emit(DaemonEvent::ChatMessageAdded {
+                    bot_id: bot_id.to_string(),
+                    message: asst_msg,
+                });
+            }
+            if let Some(halted) = halt_result {
+                state.emit(DaemonEvent::BotStatusChanged {
+                    bot_id: bot_id.to_string(),
+                    status: BotStatus::Idle,
+                });
+                return Ok(Some(halted));
+            }
             Ok(None)
         }
         Ok(ToolExecutionOutcome::NeedsApproval { reason, .. }) => {
@@ -1684,7 +1751,7 @@ fn handle_tool_execution_result(
                         tool_name: failed_tool,
                         repeated_error,
                         failure_count,
-                        prompt_injection,
+                        ..
                     } => {
                         let _ = bot.log_tape(
                             TapeEventType::PremiseCheckTriggered,
@@ -1695,8 +1762,15 @@ fn handle_tool_execution_result(
                             }),
                             &secret_refs,
                         );
-                        bot.messages.push(ChatMessage::system(prompt_injection));
-                        None
+                        let halt_msg = format!(
+                            "Stopped after {failure_count} identical '{failed_tool}' failures: {repeated_error}"
+                        );
+                        bot.messages.push(ChatMessage::assistant(&halt_msg));
+                        bot.status = BotStatus::Paused;
+                        Some(TurnResult::Halted {
+                            reason: halt_msg,
+                            steps: bot.loop_breaker.steps_taken(),
+                        })
                     }
                     LoopAction::HaltMaxConsecutiveFailures {
                         consecutive_failures,
@@ -1815,11 +1889,19 @@ fn record_executed_output(
 ) -> Result<Option<TurnResult>, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
 
+    let is_pending_handoff = tool_name.trim().eq_ignore_ascii_case("handoff")
+        && serde_json::from_str::<serde_json::Value>(&output.output)
+            .ok()
+            .and_then(|v| v.get("status").and_then(|s| s.as_str()).map(str::to_string))
+            .is_some_and(|s| s.eq_ignore_ascii_case("pending"));
+
     let card = ToolCard {
         id: card_id.to_string(),
         tool_name: tool_name.to_string(),
         args: args.clone(),
-        status: if output.success {
+        status: if is_pending_handoff {
+            "needs_approval".to_string()
+        } else if output.success {
             "completed".to_string()
         } else {
             "error".to_string()
@@ -1928,16 +2010,18 @@ fn record_executed_output(
         bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &[]);
 
         // 4. LoopBreaker: record successful call signature (prevents identical repeats in same turn);
-        // on failure #2 emit PremiseCheckTriggered.
-        if output.success {
-            bot.loop_breaker.record_successful_call(tool_name, args);
+        // on failure #2 emit PremiseCheckTriggered and hard-stop with a plain-language error.
+        if output.success || is_pending_handoff {
+            if output.success {
+                bot.loop_breaker.record_successful_call(tool_name, args);
+            }
         } else {
             match bot.loop_breaker.record_failure(tool_name, &output.output) {
                 LoopAction::AttackPremise {
                     tool_name: failed_tool,
                     repeated_error,
                     failure_count,
-                    prompt_injection,
+                    ..
                 } => {
                     bot.log_tape(
                         TapeEventType::PremiseCheckTriggered,
@@ -1948,9 +2032,17 @@ fn record_executed_output(
                         }),
                         secret_refs,
                     )?;
-                    let inj_msg = ChatMessage::system(prompt_injection);
-                    bot.messages.push(inj_msg.clone());
-                    premise_msg = Some(inj_msg);
+                    let halt_msg = format!(
+                        "Stopped after {failure_count} identical '{failed_tool}' failures: {repeated_error}"
+                    );
+                    let asst_msg = ChatMessage::assistant(&halt_msg);
+                    bot.messages.push(asst_msg.clone());
+                    bot.status = BotStatus::Idle;
+                    premise_msg = Some(asst_msg);
+                    halt_result = Some(TurnResult::Halted {
+                        reason: halt_msg,
+                        steps: bot.loop_breaker.steps_taken(),
+                    });
                 }
                 LoopAction::HaltMaxConsecutiveFailures {
                     consecutive_failures,
@@ -2070,6 +2162,7 @@ fn extract_optional_string_list(
 /// Intercepts an in-loop `handoff` tool call, enforces strict Lead-only & 1-hop ceiling,
 /// evaluates [`nirmata_policy::PolicyEngine`] (so repaired JSON pauses for human approval),
 /// and delegates to [`execute_handoff`] via `Box::pin`.
+#[allow(clippy::too_many_arguments)]
 async fn execute_handoff_tool_proposal(
     state: &Arc<DaemonState>,
     bot_id: &str,
@@ -2077,6 +2170,7 @@ async fn execute_handoff_tool_proposal(
     proposal: &ToolProposal,
     approval_token: Option<&str>,
     is_delegated: bool,
+    from_card_id: Option<&str>,
 ) -> Result<ToolExecutionOutcome, nirmata_tools::ToolError> {
     // 1. Strict 1-hop & Lead-only enforcement (fail-closed before policy or execution).
     if ctx.bot_config.bot.role != BotRole::Lead || is_delegated {
@@ -2162,9 +2256,13 @@ async fn execute_handoff_tool_proposal(
         result: None,
     };
 
-    let completed = Box::pin(execute_handoff(Arc::clone(state), req))
-        .await
-        .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
+    let completed = Box::pin(execute_handoff_with_card(
+        Arc::clone(state),
+        req,
+        from_card_id.map(str::to_string),
+    ))
+    .await
+    .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
 
     let res = completed.result.ok_or_else(|| {
         nirmata_tools::ToolError::ExecutionFailed(
@@ -2202,7 +2300,15 @@ async fn execute_handoff_tool_proposal(
 /// populates `req.result`, logs `HandoffCompleted`, and broadcasts [`DaemonEvent::HandoffCompleted`].
 pub async fn execute_handoff(
     state: Arc<DaemonState>,
+    req: HandoffRequest,
+) -> Result<HandoffRequest, DaemonError> {
+    execute_handoff_with_card(state, req, None).await
+}
+
+async fn execute_handoff_with_card(
+    state: Arc<DaemonState>,
     mut req: HandoffRequest,
+    from_card_id: Option<String>,
 ) -> Result<HandoffRequest, DaemonError> {
     req.validate()?;
 
@@ -2210,6 +2316,22 @@ pub async fn execute_handoff(
         return Err(DaemonError::BotKilled(
             "global kill switch is active".to_string(),
         ));
+    }
+
+    // Deduplicate in-flight handoffs: if an identical (from_bot, to_bot, assignment)
+    // handoff is already paused awaiting human approval, return the existing handoff
+    // without re-invoking the worker or creating a duplicate pending approval.
+    let norm_key = normalize_handoff_key(&req.from_bot, &req.to_bot, &req.assignment);
+    if let Ok(handoffs) = state.pending_handoffs.read() {
+        let approvals_guard = state.pending_approvals.read().ok();
+        if let Some(existing) = handoffs.values().find(|rec| {
+            rec.normalized_key == norm_key
+                && approvals_guard
+                    .as_ref()
+                    .is_some_and(|a| a.contains_key(&rec.approval_token))
+        }) {
+            return Ok(existing.request.clone());
+        }
     }
 
     let from_arc = state.get_bot(&req.from_bot)?;
@@ -2287,6 +2409,7 @@ pub async fn execute_handoff(
         end_seq.max(start_seq)
     ));
 
+    let mut pending_approval_token: Option<String> = None;
     let result = match turn_outcome {
         Ok(TurnResult::Completed {
             reply,
@@ -2316,15 +2439,18 @@ pub async fn execute_handoff(
             token_id,
             tool_name,
             reason,
-        }) => HandoffResult {
-            status: HandoffStatus::Pending,
-            summary: format!(
-                "Worker '{}' paused awaiting approval ({token_id}) for tool '{tool_name}': {reason}",
-                req.to_bot
-            ),
-            changed_paths: Vec::new(),
-            evidence_tape_ref: evidence_ref,
-        },
+        }) => {
+            pending_approval_token = Some(token_id.clone());
+            HandoffResult {
+                status: HandoffStatus::Pending,
+                summary: format!(
+                    "Worker '{}' paused awaiting approval ({token_id}) for tool '{tool_name}': {reason}",
+                    req.to_bot
+                ),
+                changed_paths: Vec::new(),
+                evidence_tape_ref: evidence_ref,
+            }
+        }
         Ok(TurnResult::Halted { reason, .. }) => HandoffResult {
             status: HandoffStatus::Failed,
             summary: reason,
@@ -2340,6 +2466,21 @@ pub async fn execute_handoff(
     };
 
     req.result = Some(result.clone());
+
+    if let Some(token_id) = pending_approval_token {
+        if let Ok(mut handoffs) = state.pending_handoffs.write() {
+            handoffs.insert(
+                token_id.clone(),
+                PendingHandoffRecord {
+                    normalized_key: norm_key,
+                    approval_token: token_id,
+                    from_card_id,
+                    start_seq,
+                    request: req.clone(),
+                },
+            );
+        }
+    }
 
     // Log HandoffCompleted on from_bot's tape.
     {
@@ -2365,6 +2506,174 @@ pub async fn execute_handoff(
     });
 
     Ok(req)
+}
+
+/// If `token_id` belonged to an in-flight handoff, updates the delegating bot's handoff card
+/// and appends the worker's completed result into the delegating bot's transcript automatically.
+async fn complete_pending_handoff_after_approval(
+    state: &Arc<DaemonState>,
+    token_id: &str,
+    turn_outcome: &Result<TurnResult, DaemonError>,
+) {
+    let Some(mut rec) = state
+        .pending_handoffs
+        .write()
+        .ok()
+        .and_then(|mut guard| guard.remove(token_id))
+    else {
+        return;
+    };
+
+    // If the worker paused again for another approval, re-register under the new token.
+    if let Ok(TurnResult::WaitingApproval {
+        token_id: next_token,
+        tool_name,
+        reason,
+    }) = turn_outcome
+    {
+        let next_summary = format!(
+            "Worker '{}' paused awaiting approval ({next_token}) for tool '{tool_name}': {reason}",
+            rec.request.to_bot
+        );
+        if let Some(ref mut res) = rec.request.result {
+            res.summary = next_summary;
+        }
+        rec.approval_token = next_token.clone();
+        if let Ok(mut guard) = state.pending_handoffs.write() {
+            guard.insert(next_token.clone(), rec.clone());
+        }
+        state.emit(DaemonEvent::HandoffCompleted {
+            handoff: rec.request,
+        });
+        return;
+    }
+
+    let end_seq = state
+        .get_bot(&rec.request.to_bot)
+        .ok()
+        .and_then(|arc| arc.lock().ok().map(|b| b.tape.events().len() as u64))
+        .unwrap_or(rec.start_seq);
+    let evidence_ref = Some(format!(
+        "{}#seq={}..{}",
+        rec.request.to_bot,
+        rec.start_seq,
+        end_seq.max(rec.start_seq)
+    ));
+
+    let final_result = match turn_outcome {
+        Ok(TurnResult::Completed {
+            reply,
+            changed_files,
+            ..
+        }) => {
+            if let Some(invoked_tool) = detect_raw_tool_call_summary(reply) {
+                HandoffResult {
+                    status: HandoffStatus::Failed,
+                    summary: format!(
+                        "Malformed summary: worker '{}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings.",
+                        rec.request.to_bot
+                    ),
+                    changed_paths: changed_files.clone(),
+                    evidence_tape_ref: evidence_ref,
+                }
+            } else {
+                HandoffResult {
+                    status: HandoffStatus::Verified,
+                    summary: reply.clone(),
+                    changed_paths: changed_files.clone(),
+                    evidence_tape_ref: evidence_ref,
+                }
+            }
+        }
+        Ok(TurnResult::Halted { reason, .. }) => HandoffResult {
+            status: HandoffStatus::Failed,
+            summary: reason.clone(),
+            changed_paths: Vec::new(),
+            evidence_tape_ref: evidence_ref,
+        },
+        Ok(TurnResult::WaitingApproval { .. }) => return,
+        Err(err) => HandoffResult {
+            status: HandoffStatus::Failed,
+            summary: err.to_string(),
+            changed_paths: Vec::new(),
+            evidence_tape_ref: evidence_ref,
+        },
+    };
+
+    rec.request.result = Some(final_result.clone());
+    let output_payload = json!({
+        "handoff_id": rec.request.handoff_id,
+        "from_bot": rec.request.from_bot,
+        "to_bot": rec.request.to_bot,
+        "status": final_result.status,
+        "summary": final_result.summary,
+        "changed_paths": final_result.changed_paths,
+        "evidence_tape_ref": final_result.evidence_tape_ref,
+    });
+    let output_str = serde_json::to_string_pretty(&output_payload)
+        .unwrap_or_else(|_| output_payload.to_string());
+
+    let status_label = match final_result.status {
+        HandoffStatus::Verified => "verified",
+        HandoffStatus::Pending => "pending",
+        HandoffStatus::Running => "running",
+        HandoffStatus::Denied => "denied",
+        HandoffStatus::Failed => "failed",
+    };
+    let report_msg = ChatMessage::assistant(format!(
+        "Handoff to {} ({status_label}):\n\n{}",
+        rec.request.to_bot, final_result.summary
+    ));
+
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mut updated_card: Option<ToolCard> = None;
+
+    if let Ok(from_arc) = state.get_bot(&rec.request.from_bot) {
+        if let Ok(mut from_bot) = from_arc.lock() {
+            let _ = from_bot.log_tape(
+                TapeEventType::HandoffCompleted,
+                json!({
+                    "handoff_id": rec.request.handoff_id,
+                    "to_bot": rec.request.to_bot,
+                    "status": final_result.status,
+                    "summary": final_result.summary,
+                    "changed_paths": final_result.changed_paths,
+                    "evidence_tape_ref": final_result.evidence_tape_ref,
+                }),
+                &secret_refs,
+            );
+            if let Some(ref cid) = rec.from_card_id {
+                if let Some(existing) = from_bot.tool_cards.iter_mut().find(|c| &c.id == cid) {
+                    existing.status = if matches!(final_result.status, HandoffStatus::Verified) {
+                        "completed".to_string()
+                    } else {
+                        "error".to_string()
+                    };
+                    existing.output = Some(output_str);
+                    existing.changed_files = final_result.changed_paths.clone();
+                    existing.completed_at_ms = Some(now_epoch_ms());
+                    updated_card = Some(existing.clone());
+                }
+            }
+            from_bot.messages.push(report_msg.clone());
+        }
+    }
+
+    if let Some(card) = updated_card {
+        state.emit(DaemonEvent::ToolCardUpdated {
+            bot_id: rec.request.from_bot.clone(),
+            card,
+        });
+    }
+    state.emit(DaemonEvent::ChatMessageAdded {
+        bot_id: rec.request.from_bot.clone(),
+        message: report_msg,
+    });
+    state.emit(DaemonEvent::HandoffCompleted {
+        handoff: rec.request.clone(),
+    });
+    state.persist_bot_session(&rec.request.from_bot);
 }
 
 /// Detects whether a worker bot's final reply is a raw JSON tool invocation (e.g.
@@ -2829,7 +3138,7 @@ allowed_paths = ["{ws_escaped}"]
         let res = run_bot_turn(Arc::clone(&state), "w1", "Edit sample.txt")
             .await
             .unwrap();
-        assert!(matches!(res, TurnResult::Completed { .. }));
+        assert!(matches!(res, TurnResult::Halted { .. }));
 
         let bot_arc = state.get_bot("w1").unwrap();
         let bot = bot_arc.lock().unwrap();
@@ -2841,8 +3150,7 @@ allowed_paths = ["{ws_escaped}"]
         assert!(bot.messages.iter().any(|m| m
             .content
             .as_deref()
-            .is_some_and(|c| c.contains("Attack the Premise"))));
-        assert_eq!(bot.workbench.reasoning_tokens, 10);
+            .is_some_and(|c| c.contains("Stopped after 2 identical"))));
         // Tool outputs stored in memory must be Untrusted.
         assert!(bot
             .memory

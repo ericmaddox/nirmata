@@ -586,7 +586,8 @@ mod linux_impl {
                 return Err(SandboxError::Killed);
             }
 
-            validate_linux_spec(spec)?;
+            let canonical_spec = spec.canonicalized()?;
+            validate_linux_spec(&canonical_spec)?;
 
             let (audit_arch, sys_socket) = TARGET_AUDIT_ARCH.ok_or_else(|| {
                 SandboxError::SetupFailed(format!(
@@ -596,20 +597,21 @@ mod linux_impl {
             })?;
 
             let abi_version = probe_landlock_abi().map_err(SandboxError::SetupFailed)?;
-            let ruleset = Self::build_landlock_ruleset(spec, abi_version)?;
+            let ruleset = Self::build_landlock_ruleset(&canonical_spec, abi_version)?;
             let ruleset_fd = ruleset.raw();
 
-            let bpf_filter = match spec.network {
+            let bpf_filter = match canonical_spec.network {
                 NetworkMode::Disabled => Some(build_network_deny_bpf(audit_arch, sys_socket)),
                 NetworkMode::LoopbackProxy { .. } => None,
             };
 
-            let mut cmd = Command::new(&spec.program);
-            cmd.args(&spec.args)
-                .current_dir(&spec.cwd)
+            let mut cmd = Command::new(&canonical_spec.program);
+            cmd.args(&canonical_spec.args)
+                .current_dir(&canonical_spec.cwd)
                 .env_clear()
                 .envs(
-                    spec.env_allowlist
+                    canonical_spec
+                        .env_allowlist
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_str())),
                 )

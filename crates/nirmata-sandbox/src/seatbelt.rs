@@ -245,25 +245,9 @@ mod macos_impl {
                 )));
             }
 
-            // Canonicalize existing paths on macOS so symlinks like `/var` -> `/private/var`
-            // and `/tmp` -> `/private/tmp` match Seatbelt kernel path evaluation.
-            let mut canonical_spec = spec.clone();
-            if let Ok(c) = std::fs::canonicalize(&spec.cwd) {
-                canonical_spec.cwd = c;
-            }
-            if let Ok(p) = std::fs::canonicalize(&spec.program) {
-                canonical_spec.program = p;
-            }
-            canonical_spec.allowed_read_paths = spec
-                .allowed_read_paths
-                .iter()
-                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                .collect();
-            canonical_spec.allowed_write_paths = spec
-                .allowed_write_paths
-                .iter()
-                .map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()))
-                .collect();
+            // Resolve relative paths against cwd and canonicalize symlinks (e.g. `/var` ->
+            // `/private/var`) so Seatbelt kernel path evaluation always receives absolute paths.
+            let canonical_spec = spec.canonicalized()?;
 
             let profile = generate_seatbelt_profile(&canonical_spec)?;
             let profile_guard = Self::write_temp_profile(&profile)?;
@@ -272,12 +256,13 @@ mod macos_impl {
             cmd.arg("-f")
                 .arg(&profile_guard.path)
                 .arg("--")
-                .arg(&spec.program)
-                .args(&spec.args)
-                .current_dir(&spec.cwd)
+                .arg(&canonical_spec.program)
+                .args(&canonical_spec.args)
+                .current_dir(&canonical_spec.cwd)
                 .env_clear()
                 .envs(
-                    spec.env_allowlist
+                    canonical_spec
+                        .env_allowlist
                         .iter()
                         .map(|(k, v)| (k.as_str(), v.as_str())),
                 )

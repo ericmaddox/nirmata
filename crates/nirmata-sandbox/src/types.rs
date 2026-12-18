@@ -1,6 +1,6 @@
 //! Core types, errors, kill handles, and the fail-closed `SandboxBackend` trait.
 
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -45,6 +45,133 @@ pub struct CommandSpec {
     pub network: NetworkMode,
     /// Hard wall-clock timeout in milliseconds (0 disables timeout, though callers should set a finite bound).
     pub timeout_ms: u64,
+}
+
+impl CommandSpec {
+    /// Resolves and canonicalizes `cwd`, `program`, `allowed_read_paths`, and
+    /// `allowed_write_paths` before OS sandbox setup on all backends (macOS Seatbelt,
+    /// Linux Landlock, Windows AppContainer).
+    ///
+    /// Relative `program` paths (such as `./hello_world.py`) and relative allowed paths
+    /// are resolved against `cwd` first, then canonicalized. Bare executable names
+    /// without path separators (such as `echo` or `git`) are searched on `PATH` before
+    /// falling back to `cwd`.
+    pub fn canonicalized(&self) -> Result<Self, SandboxError> {
+        if self.program.as_os_str().is_empty() {
+            return Err(SandboxError::SetupFailed(
+                "sandbox program path must not be empty".to_string(),
+            ));
+        }
+        if self.cwd.as_os_str().is_empty() {
+            return Err(SandboxError::SetupFailed(
+                "sandbox cwd must not be empty".to_string(),
+            ));
+        }
+
+        let base_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("/"));
+        let canonical_cwd = canonicalize_against(&self.cwd, &base_dir);
+        let canonical_program = resolve_program_path(&self.program, &canonical_cwd);
+
+        let allowed_read_paths = self
+            .allowed_read_paths
+            .iter()
+            .map(|p| canonicalize_against(p, &canonical_cwd))
+            .collect();
+        let allowed_write_paths = self
+            .allowed_write_paths
+            .iter()
+            .map(|p| canonicalize_against(p, &canonical_cwd))
+            .collect();
+
+        Ok(Self {
+            program: canonical_program,
+            args: self.args.clone(),
+            cwd: canonical_cwd,
+            allowed_read_paths,
+            allowed_write_paths,
+            env_allowlist: self.env_allowlist.clone(),
+            network: self.network,
+            timeout_ms: self.timeout_ms,
+        })
+    }
+}
+
+fn strip_windows_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        if let Some(s) = path.to_str() {
+            if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+                return PathBuf::from(format!(r"\\{rest}"));
+            }
+            if let Some(rest) = s.strip_prefix(r"\\?\") {
+                return PathBuf::from(rest);
+            }
+        }
+    }
+    path
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn canonicalize_against(path: &Path, base: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        base.join(path)
+    };
+    if let Ok(canon) = std::fs::canonicalize(&joined) {
+        strip_windows_verbatim_prefix(canon)
+    } else {
+        strip_windows_verbatim_prefix(normalize_lexical(&joined))
+    }
+}
+
+fn has_path_separator(path: &Path) -> bool {
+    let s = path.to_string_lossy();
+    s.contains('/') || s.contains('\\') || path.components().count() > 1
+}
+
+fn resolve_program_path(program: &Path, canonical_cwd: &Path) -> PathBuf {
+    if program.is_absolute() || has_path_separator(program) {
+        return canonicalize_against(program, canonical_cwd);
+    }
+
+    // Bare executable name: search PATH first, then fall back to cwd.
+    if let Some(path_env) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_env) {
+            let candidate = dir.join(program);
+            if candidate.is_file() {
+                return canonicalize_against(&candidate, canonical_cwd);
+            }
+            #[cfg(windows)]
+            {
+                if program.extension().is_none() {
+                    let pathext = std::env::var("PATHEXT")
+                        .unwrap_or_else(|_| ".COM;.EXE;.BAT;.CMD".to_string());
+                    for ext in pathext.split(';').filter(|e| !e.is_empty()) {
+                        let with_ext = dir.join(format!("{}{}", program.to_string_lossy(), ext));
+                        if with_ext.is_file() {
+                            return canonicalize_against(&with_ext, canonical_cwd);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    canonicalize_against(program, canonical_cwd)
 }
 
 /// Result captured from a completed sandboxed process.

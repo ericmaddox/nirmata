@@ -4290,3 +4290,337 @@ async fn handoff_rejects_raw_tool_call_json_as_summary_and_populates_run_metadat
 
     server_handle.abort();
 }
+
+/// Phase 1 regression test (Items 1 & 2):
+/// 1. Duplicate in-flight Coordinator -> Forge handoffs with identical assignment + target bot
+///    while one is awaiting approval return the existing handoff and never create a second
+///    pending approval.
+/// 2. The pending approval is surfaced in Coordinator's session (`GET /api/bots/coordinator/session`)
+///    so Coordinator's UI renders Approve/Deny bound to that token.
+/// 3. Approving the token resumes Forge and automatically reports Forge's completed result back
+///    into Coordinator's transcript and updates Coordinator's handoff card.
+#[tokio::test]
+async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_auto_report_back() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    // Forge uses `read_only_researcher` or `shell` (destructive -> requires approval) so
+    // `file_write` / `shell` triggers `NeedsApproval`. Using `shell` with `workspace_writer`
+    // always requires human approval (RiskClass::Destructive).
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_write", "shell"],
+        &[],
+    );
+
+    // Scripted turns:
+    // 1. Coordinator proposes handoff #1 to Forge ("create a python snippet").
+    // 2. Forge proposes `shell` -> pauses for human approval (`NeedsApproval`).
+    // 3. Coordinator (buggy small model) immediately proposes a DUPLICATE handoff #2 to Forge
+    //    with the exact same assignment while handoff #1 is still pending!
+    //    Dedup must return the existing handoff without invoking Forge again.
+    // 4. Coordinator finishes its turn waiting for operator approval.
+    // 5. Operator approves Forge's token -> Forge executes `shell` and finishes with prose summary.
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call(
+            "tc-h1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"create a python snippet","allowed_paths":["workspace"],"tool_scope":["file_write","shell"]}"#,
+        ),
+        ScriptedResponse::tool_call("tc-forge-shell", "shell", r#"{"command":"echo hi"}"#),
+        ScriptedResponse::tool_call(
+            "tc-h2-dup",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"  Create A Python Snippet  ","allowed_paths":["workspace"],"tool_scope":["file_write","shell"]}"#,
+        ),
+        ScriptedResponse::text("Waiting on your approval for Forge."),
+        ScriptedResponse::text("Created hello.py and verified output."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "pass off to forge to create a python snippet" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    // Item 1: Exactly ONE pending approval must exist globally (never duplicated), and both
+    // handoff calls must reference the exact same `handoff_id` (proving Forge was not re-invoked).
+    let all_pending = state.list_pending_approvals(None);
+    assert_eq!(
+        all_pending.len(),
+        1,
+        "duplicate in-flight handoff must not create a second pending approval: {all_pending:?}"
+    );
+    let token_id = all_pending[0].token_id.clone();
+
+    // Item 2a: Pending approval must be visible in Coordinator's session so UI can act on it.
+    let coord_session_before: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let handoff_ids: Vec<String> = coord_session_before
+        .tool_cards
+        .iter()
+        .filter(|c| c.tool_name == "handoff")
+        .filter_map(|c| {
+            serde_json::from_str::<serde_json::Value>(c.output.as_deref()?)
+                .ok()?
+                .get("handoff_id")?
+                .as_str()
+                .map(str::to_string)
+        })
+        .collect();
+    assert_eq!(handoff_ids.len(), 2, "expected 2 handoff tool cards (original + deduped)");
+    assert_eq!(
+        handoff_ids[0], handoff_ids[1],
+        "deduplicated in-flight handoff must return the exact same handoff_id"
+    );
+    assert_eq!(
+        coord_session_before.pending_approvals.len(),
+        1,
+        "Coordinator's session must surface Forge's pending handoff approval"
+    );
+    assert_eq!(coord_session_before.pending_approvals[0].token_id, token_id);
+
+    // Item 2b: Approving the token resumes Forge and automatically reports Forge's result
+    // back into Coordinator's transcript and updates Coordinator's handoff card.
+    let approve_resp: TurnResult = http
+        .post(format!("{base}/api/approvals/{token_id}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(approve_resp, TurnResult::Completed { ref reply, .. } if reply.contains("Created hello.py")),
+        "approving token must resume Forge to completion, got {approve_resp:?}"
+    );
+
+    let coord_session_after: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        coord_session_after.pending_approvals.is_empty(),
+        "approval should be cleared from Coordinator after resolution"
+    );
+    let has_reported_result = coord_session_after.messages.iter().any(|m| {
+        m.content
+            .as_deref()
+            .is_some_and(|c| c.contains("Created hello.py and verified output."))
+    });
+    assert!(
+        has_reported_result,
+        "Forge's completed result must be reported back into Coordinator's transcript: {:?}",
+        coord_session_after.messages
+    );
+    let updated_handoff_card = coord_session_after
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("Coordinator should have handoff card");
+    assert_eq!(
+        updated_handoff_card.status, "completed",
+        "Coordinator's handoff card should transition to completed after Forge finishes"
+    );
+
+    server_handle.abort();
+}
+
+/// Phase 1 regression test (Item 3):
+/// `argv_exec` with a relative executable path like `./hello_world.py` must resolve against
+/// the bot workspace and canonicalize before sandbox setup on all backends (never failing with
+/// `"seatbelt path must be absolute"`).
+#[tokio::test]
+async fn argv_exec_relative_program_resolves_against_workspace_and_passes_sandbox_setup() {
+    use nirmata_sandbox::{default_backend, CommandSpec, NetworkMode};
+
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    #[cfg(unix)]
+    let (rel_prog, expected_stdout) = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = ws.join("hello_world.sh");
+        fs::write(&script, "#!/bin/sh\necho relative-sandbox-ok\n").unwrap();
+        let mut perms = fs::metadata(&script).unwrap().permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).unwrap();
+        ("./hello_world.sh", "relative-sandbox-ok")
+    };
+
+    #[cfg(windows)]
+    let (rel_prog, expected_stdout) = {
+        let script = ws.join("hello_world.cmd");
+        fs::write(&script, "@echo relative-sandbox-ok\r\n").unwrap();
+        (".\\hello_world.cmd", "relative-sandbox-ok")
+    };
+
+    let backend = default_backend();
+    let (_tx, kill_rx) = watch::channel(false);
+    let spec = CommandSpec {
+        program: PathBuf::from(rel_prog),
+        args: Vec::new(),
+        cwd: ws.clone(),
+        allowed_read_paths: vec![ws.clone()],
+        allowed_write_paths: vec![ws.clone()],
+        env_allowlist: Vec::new(),
+        network: NetworkMode::Disabled,
+        timeout_ms: 10_000,
+    };
+
+    // Cross-platform verification: `canonicalized()` resolves relative paths against cwd on all OSes.
+    let canonical = spec.canonicalized().expect("canonicalized() must succeed");
+    assert!(
+        canonical.program.is_absolute(),
+        "canonicalized program must be absolute: {:?}",
+        canonical.program
+    );
+    #[cfg(unix)]
+    {
+        let profile = nirmata_sandbox::generate_seatbelt_profile(&canonical)
+            .expect("Seatbelt profile generation must accept canonicalized relative program");
+        assert!(profile.contains(canonical.program.to_str().unwrap()));
+    }
+
+    // On hosts with an enforced sandbox (macOS Seatbelt / Linux Landlock / Windows AppContainer),
+    // verify `backend.run(&spec, ...)` directly accepts the relative program without setup failure.
+    if matches!(backend.capability(), SandboxCapability::Enforced { .. }) {
+        let out = backend
+            .run(&spec, kill_rx)
+            .await
+            .expect("enforced sandbox run with relative program must not fail setup");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains(expected_stdout) || out.exit_code == 0,
+            "expected successful relative script execution, got exit={} stdout={stdout:?} stderr={:?}",
+            out.exit_code,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+}
+
+/// Phase 1 regression test (Item 4):
+/// After two identical tool failures in a run, the daemon must hard-stop that tool path and
+/// surface a plain-language error instead of looping a third time.
+#[tokio::test]
+async fn identical_repeated_tool_failures_hard_stop_at_two_with_plain_language_error() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let bot_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["argv_exec"],
+        &[],
+    );
+
+    // Script 3 identical failing `argv_exec` calls (python3 is forbidden by restricted argv).
+    // The daemon MUST hard-stop after the 2nd identical failure and NEVER issue a 3rd model call.
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("tc-1", "argv_exec", r#"{"argv":["python3","hello.py"]}"#),
+        ScriptedResponse::tool_call("tc-2", "argv_exec", r#"{"argv":["python3","hello.py"]}"#),
+        ScriptedResponse::tool_call("tc-3", "argv_exec", r#"{"argv":["python3","hello.py"]}"#),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client.clone(),
+    ));
+    state.load_bot_folder(&bot_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "Run hello.py" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match turn {
+        TurnResult::Halted { ref reason, .. } => {
+            assert!(
+                reason.contains("argv_exec") && reason.contains("2"),
+                "expected plain-language halt reason mentioning argv_exec and 2 failures, got: {reason}"
+            );
+        }
+        other => panic!("expected TurnResult::Halted after 2 identical failures, got {other:?}"),
+    }
+
+    let recorded = mock_client.recorded_requests().await;
+    assert_eq!(
+        recorded.len(),
+        2,
+        "daemon must stop after 2 identical failures and never make a 3rd model call"
+    );
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        session.tool_cards.len(),
+        2,
+        "exactly 2 failing tool cards should be recorded before hard-stop"
+    );
+
+    server_handle.abort();
+}

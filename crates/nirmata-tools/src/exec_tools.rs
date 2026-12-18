@@ -222,8 +222,19 @@ impl Tool for ArgvExecTool {
             allowed_paths.clone()
         };
 
+        let raw_program = PathBuf::from(&argv[0]);
+        let resolved_program = if raw_program.is_absolute()
+            || argv[0].contains('/')
+            || argv[0].contains('\\')
+        {
+            let anchored = anchor_path(&raw_program, &canonical_cwd);
+            fs::canonicalize(&anchored).unwrap_or(anchored)
+        } else {
+            raw_program
+        };
+
         let spec = CommandSpec {
-            program: PathBuf::from(&argv[0]),
+            program: resolved_program,
             args: argv[1..].to_vec(),
             cwd: canonical_cwd,
             allowed_read_paths: allowed_paths,
@@ -342,8 +353,19 @@ impl Tool for ShellTool {
         )?;
 
         let allowed_paths = canonical_allowed_paths(ctx);
+        let raw_program = PathBuf::from(&argv[0]);
+        let resolved_program = if raw_program.is_absolute()
+            || argv[0].contains('/')
+            || argv[0].contains('\\')
+        {
+            let anchored = anchor_path(&raw_program, &canonical_cwd);
+            fs::canonicalize(&anchored).unwrap_or(anchored)
+        } else {
+            raw_program
+        };
+
         let spec = CommandSpec {
-            program: PathBuf::from(&argv[0]),
+            program: resolved_program,
             args: argv[1..].to_vec(),
             cwd: canonical_cwd,
             allowed_read_paths: allowed_paths.clone(),
@@ -463,8 +485,19 @@ impl Tool for PythonTool {
         )?;
 
         let allowed_paths = canonical_allowed_paths(ctx);
+        let raw_program = PathBuf::from(&argv[0]);
+        let resolved_program = if raw_program.is_absolute()
+            || argv[0].contains('/')
+            || argv[0].contains('\\')
+        {
+            let anchored = anchor_path(&raw_program, &canonical_cwd);
+            fs::canonicalize(&anchored).unwrap_or(anchored)
+        } else {
+            raw_program
+        };
+
         let spec = CommandSpec {
-            program: PathBuf::from(&argv[0]),
+            program: resolved_program,
             args: argv[1..].to_vec(),
             cwd: canonical_cwd,
             allowed_read_paths: allowed_paths.clone(),
