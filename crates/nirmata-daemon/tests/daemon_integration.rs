@@ -5312,3 +5312,40 @@ async fn daemon_api_bearer_auth_ws_encoding_trim_and_case() {
 
     server_handle.abort();
 }
+
+/// CORS: local/Tauri origins allowed, arbitrary websites refused.
+#[tokio::test]
+async fn daemon_cors_restricts_origins() {
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    let (addr, handle) = serve(state, "127.0.0.1:0").await.unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}/api/health");
+    for origin in ["http://127.0.0.1:1420", "http://localhost:5173", "tauri://localhost"] {
+        let resp = http.get(&base).header("Origin", origin).send().await.unwrap();
+        assert_eq!(
+            resp.headers().get("access-control-allow-origin").unwrap(),
+            origin,
+            "origin {origin} must be allowed"
+        );
+    }
+    for origin in ["https://evil.example.com", "http://localhost.evil.example.com"] {
+        let resp = http.get(&base).header("Origin", origin).send().await.unwrap();
+        assert!(
+            resp.headers().get("access-control-allow-origin").is_none(),
+            "origin {origin} must be refused"
+        );
+    }
+    let resp = http
+        .get(&base)
+        .header("Origin", "https://evil.example.com")
+        .send()
+        .await
+        .unwrap();
+    assert!(resp.headers().get("access-control-allow-origin").is_none());
+    handle.abort();
+}
