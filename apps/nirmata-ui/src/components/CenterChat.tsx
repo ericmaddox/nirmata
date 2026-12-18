@@ -43,6 +43,7 @@ import {
   buildTranscriptLayout,
   detectMalformedToolCallSummary,
   formatBotDisplayName,
+  isHandoffIdInToolCards,
 } from "../toolActivity";
 
 interface CenterChatProps {
@@ -957,6 +958,38 @@ export function CenterChat({
                   );
                 }
 
+                if (msg.role === "assistant" && !hasToolCalls) {
+                  const leakedTool = detectMalformedToolCallSummary(trimmedContent);
+                  if (leakedTool) {
+                    return (
+                      <article
+                        key={`${idx}-${msg.role}`}
+                        className="msg-assistant"
+                      >
+                        <div className="handoff-malformed-banner" role="alert">
+                          <AlertTriangle
+                            size={14}
+                            strokeWidth={1.7}
+                            aria-hidden="true"
+                          />
+                          <span>
+                            Malformed response: model emitted a raw tool call (&quot;
+                            {leakedTool}&quot;) as text instead of a prose summary.
+                          </span>
+                        </div>
+                        <details className="tool-card" style={{ marginTop: 6 }}>
+                          <summary className="tool-card-header">
+                            <span className="tool-plain-summary">Raw response JSON</span>
+                          </summary>
+                          <div className="tool-card-body">
+                            <pre className="code-surface mono">{trimmedContent}</pre>
+                          </div>
+                        </details>
+                      </article>
+                    );
+                  }
+                }
+
                 return (
                   <article
                     key={`${idx}-${msg.role}`}
@@ -1127,7 +1160,9 @@ export function CenterChat({
                 </section>
               )}
 
-              {handoffResult && handoffResult.from_bot === bot.id && (
+              {handoffResult &&
+                handoffResult.from_bot === bot.id &&
+                !isHandoffIdInToolCards(handoffResult.handoff_id, toolCards) && (
                 <section
                   className="report-card"
                   aria-label="Handoff Verification Result"

@@ -16,6 +16,8 @@ import {
 } from "lucide-react";
 import {
   exceptionBadgeLabel,
+  formatBotDisplayName,
+  formatToolActionSummary,
   parseHandoffCard,
 } from "../toolActivity";
 import type { PendingApproval, ToolCard } from "../types";
@@ -47,36 +49,6 @@ function extractArgv(args: unknown): string[] | null {
         : [];
     return [obj.program, ...rest];
   }
-  return null;
-}
-
-function extractTargetPreview(card: ToolCard, argv: string[] | null): string | null {
-  if (card.changed_files.length > 0) {
-    const first = formatDisplayPath(card.changed_files[0].path);
-    const parts = first.split(/[\\/]/);
-    return parts[parts.length - 1] || first;
-  }
-
-  if (card.args && typeof card.args === "object") {
-    const obj = card.args as Record<string, unknown>;
-    for (const key of ["path", "file_path", "filepath", "file", "target", "dir", "directory"]) {
-      const val = obj[key];
-      if (typeof val === "string" && val.trim()) {
-        return formatDisplayPath(val.trim());
-      }
-    }
-    for (const key of ["url", "query", "pattern", "command", "cmd"]) {
-      const val = obj[key];
-      if (typeof val === "string" && val.trim()) {
-        return val.trim();
-      }
-    }
-  }
-
-  if (argv && argv.length > 0) {
-    return argv.join(" ");
-  }
-
   return null;
 }
 
@@ -186,9 +158,7 @@ export function ToolCardView({
   const [copiedHash, setCopiedHash] = useState<string | null>(null);
 
   useEffect(() => {
-    if (defaultExpanded) {
-      setExpanded(true);
-    }
+    setExpanded(defaultExpanded);
   }, [defaultExpanded]);
 
   const handleCopySha = async (sha: string) => {
@@ -203,14 +173,48 @@ export function ToolCardView({
 
   const handoff = parseHandoffCard(card, currentBotName, botNames);
   const argv = extractArgv(card.args) ?? pendingApproval?.argv ?? null;
-  const targetPreview = handoff ? null : extractTargetPreview(card, argv);
-  const badge = exceptionBadgeLabel(card, pendingApproval);
+  const plainToolLine = handoff
+    ? null
+    : formatToolActionSummary(card, formatDisplayPath);
+  const isStalePending =
+    !pendingApproval &&
+    (card.status === "needs_approval" || handoff?.status === "pending");
+  const badge = isStalePending
+    ? "Expired approval"
+    : exceptionBadgeLabel(card, pendingApproval);
   const badgeTone =
     card.status === "denied" || card.status === "error" || handoff?.status === "failed"
       ? "tool-badge-err"
       : "tool-badge-warn";
   const approvalBusy = Boolean(
     pendingApproval && resolvingToken === pendingApproval.token_id,
+  );
+  const plainExceptionMessage =
+    !handoff && !pendingApproval && (card.status === "denied" || card.status === "error")
+      ? card.output
+      : null;
+
+  const rawEvidenceBlocks = (
+    <>
+      {argv && argv.length > 0 && (
+        <div className="tool-section">
+          <div className="tool-section-label">Command</div>
+          <pre className="code-surface mono">{argv.join(" ")}</pre>
+        </div>
+      )}
+
+      <div className="tool-section">
+        <div className="tool-section-label">Arguments</div>
+        <pre className="code-surface mono">{formatJson(card.args)}</pre>
+      </div>
+
+      {card.output !== null && card.output.length > 0 && (
+        <div className="tool-section">
+          <div className="tool-section-label">Output</div>
+          <pre className="code-surface code-output mono">{card.output}</pre>
+        </div>
+      )}
+    </>
   );
 
   return (
@@ -247,14 +251,9 @@ export function ToolCardView({
               </span>
             </span>
           ) : (
-            <>
-              <span className="tool-name mono">{card.tool_name}</span>
-              {targetPreview && (
-                <span className="tool-target mono" title={targetPreview}>
-                  {targetPreview}
-                </span>
-              )}
-            </>
+            <span className="tool-plain-summary" title={plainToolLine ?? card.tool_name}>
+              {plainToolLine}
+            </span>
           )}
         </div>
 
@@ -296,7 +295,13 @@ export function ToolCardView({
                 className="approval-icon"
                 aria-hidden="true"
               />
-              <span>{pendingApproval.reason}</span>
+              <span>
+                <strong>
+                  {formatBotDisplayName(pendingApproval.bot_id, botNames)} requires
+                  approval for {pendingApproval.tool_name}:
+                </strong>{" "}
+                {pendingApproval.reason}
+              </span>
             </div>
 
             {pendingApproval.is_repaired && (
@@ -365,23 +370,22 @@ export function ToolCardView({
           </div>
         )}
 
-        {argv && argv.length > 0 && (
-          <div className="tool-section">
-            <div className="tool-section-label">Command</div>
-            <pre className="code-surface mono">{argv.join(" ")}</pre>
-          </div>
+        {plainExceptionMessage && (
+          <div className="handoff-prose">{plainExceptionMessage}</div>
         )}
 
-        <div className="tool-section">
-          <div className="tool-section-label">Arguments</div>
-          <pre className="code-surface mono">{formatJson(card.args)}</pre>
-        </div>
-
-        {card.output !== null && card.output.length > 0 && (
-          <div className="tool-section">
-            <div className="tool-section-label">Output</div>
-            <pre className="code-surface code-output mono">{card.output}</pre>
-          </div>
+        {defaultExpanded ? (
+          <details className="tool-raw-json-disclosure">
+            <summary className="tool-raw-json-summary">
+              <span className="disclosure-chevron" aria-hidden="true">
+                <ChevronRight size={13} strokeWidth={1.7} />
+              </span>
+              <span>Arguments &amp; output JSON</span>
+            </summary>
+            <div className="tool-raw-json-body">{rawEvidenceBlocks}</div>
+          </details>
+        ) : (
+          rawEvidenceBlocks
         )}
 
         {card.changed_files.length > 0 && (

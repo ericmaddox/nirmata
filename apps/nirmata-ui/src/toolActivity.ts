@@ -106,6 +106,125 @@ export function isHandoffCard(card: ToolCard): boolean {
   return card.tool_name.trim().toLowerCase() === "handoff";
 }
 
+/**
+ * Formats a non-handoff tool invocation as a single plain-language action line
+ * (e.g. "Write hello_world.py", "Run ./hello_world.sh", "Search web for \"trends\"").
+ * Raw JSON arguments remain accessible behind per-row disclosure.
+ */
+export function formatToolActionSummary(
+  card: ToolCard,
+  formatPath: (p: string) => string = (p) => p,
+): string {
+  const args =
+    card.args && typeof card.args === "object" && !Array.isArray(card.args)
+      ? (card.args as Record<string, unknown>)
+      : {};
+  const str = (keys: string[]): string | null => {
+    for (const k of keys) {
+      const v = args[k];
+      if (typeof v === "string" && v.trim()) return v.trim();
+    }
+    return null;
+  };
+  const pathVal = (): string | null => {
+    if (card.changed_files.length > 0) {
+      return formatPath(card.changed_files[0].path);
+    }
+    const raw = str(["path", "file_path", "filepath", "file", "target", "dir", "directory"]);
+    return raw ? formatPath(raw) : null;
+  };
+
+  const name = card.tool_name.trim().toLowerCase();
+  switch (name) {
+    case "file_read": {
+      const p = pathVal();
+      return p ? `Read ${p}` : "Read file";
+    }
+    case "file_write": {
+      const p = pathVal();
+      return p ? `Write ${p}` : "Write file";
+    }
+    case "file_edit": {
+      const p = pathVal();
+      return p ? `Edit ${p}` : "Edit file";
+    }
+    case "search_files": {
+      const q = str(["pattern", "query", "glob"]);
+      return q ? `Search files for "${q}"` : "Search files";
+    }
+    case "argv_exec": {
+      if (Array.isArray(args.argv) && args.argv.every((v) => typeof v === "string")) {
+        return `Run ${(args.argv as string[]).join(" ")}`;
+      }
+      if (typeof args.program === "string") {
+        const rest = Array.isArray(args.args)
+          ? (args.args as unknown[]).filter((v): v is string => typeof v === "string")
+          : [];
+        return `Run ${[args.program, ...rest].join(" ")}`;
+      }
+      return "Run command";
+    }
+    case "shell": {
+      const cmd = str(["command", "cmd"]);
+      return cmd ? `Run shell: ${cmd}` : "Run shell command";
+    }
+    case "python": {
+      return "Run Python snippet";
+    }
+    case "web_search": {
+      const q = str(["query", "q"]);
+      return q ? `Search web for "${q}"` : "Search web";
+    }
+    case "web_fetch": {
+      const u = str(["url"]);
+      return u ? `Fetch ${u}` : "Fetch web page";
+    }
+    case "load_skill": {
+      const s = str(["name", "skill"]);
+      return s ? `Load skill ${s}` : "Load skill";
+    }
+    case "tool_search": {
+      const q = str(["query"]);
+      return q ? `Search tools for "${q}"` : "Search tools";
+    }
+    case "browser_control": {
+      const action = str(["action"]) ?? "interact";
+      const target = str(["url", "selector", "text"]);
+      return target ? `Browser ${action}: ${target}` : `Browser ${action}`;
+    }
+    case "mcp_call": {
+      const server = str(["server"]);
+      const tool = str(["tool", "tool_name"]);
+      if (server && tool) return `MCP ${server}.${tool}`;
+      return tool ? `MCP ${tool}` : "Call MCP tool";
+    }
+    default: {
+      const humanName = card.tool_name.replace(/_/g, " ");
+      const capitalized = humanName.charAt(0).toUpperCase() + humanName.slice(1);
+      const preview = pathVal() ?? str(["url", "query", "pattern", "command", "cmd", "name"]);
+      return preview ? `${capitalized} ${preview}` : capitalized;
+    }
+  }
+}
+
+/**
+ * Returns `true` when `handoffId` is already represented inline by a `handoff` ToolCard
+ * so the UI does not render a duplicate bottom-pinned handoff banner.
+ */
+export function isHandoffIdInToolCards(
+  handoffId: string,
+  toolCards: ToolCard[],
+): boolean {
+  for (const card of toolCards) {
+    if (!isHandoffCard(card)) continue;
+    const parsed = parseHandoffCard(card);
+    if (parsed?.handoffId === handoffId) {
+      return true;
+    }
+  }
+  return false;
+}
+
 function parseJsonObject(raw: string | null): Record<string, unknown> | null {
   if (!raw) return null;
   try {
