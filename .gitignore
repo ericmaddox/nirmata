@@ -1,6 +1,5 @@
 # Rust and Tauri build artifacts
 target/
-Cargo.lock
 apps/nirmata-ui/src-tauri/gen/
 
 # Frontend dependencies and build output
