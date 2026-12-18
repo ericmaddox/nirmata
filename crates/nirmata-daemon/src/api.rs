@@ -579,6 +579,42 @@ fn token_matches(provided: &str, expected: &str) -> bool {
     a.iter().zip(b.iter()).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
+/// Strictly percent-decodes a query parameter value produced by `encodeURIComponent`.
+/// Literal `+` is preserved (not converted to space); malformed `%` escapes or
+/// invalid UTF-8 return `None` so callers fail closed.
+fn percent_decode_strict(raw: &str) -> Option<String> {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            let hi = (bytes[i + 1] as char).to_digit(16)?;
+            let lo = (bytes[i + 2] as char).to_digit(16)?;
+            out.push(((hi << 4) | lo) as u8);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+/// Parses a case-insensitive `Bearer <token>` Authorization header value.
+fn extract_bearer_header(raw: &str) -> Option<&str> {
+    let (scheme, token) = raw.split_once(' ')?;
+    if scheme.eq_ignore_ascii_case("bearer") {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed);
+        }
+    }
+    None
+}
+
 /// Bearer-token auth middleware. Active only when a token is configured;
 /// `/api/health` stays open for liveness checks. WebSocket clients, which
 /// cannot set headers, may pass `?token=` on `/api/ws` only.
@@ -597,20 +633,26 @@ async fn auth_middleware(
         .headers()
         .get(header::AUTHORIZATION)
         .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.strip_prefix("Bearer "))
-        .map(str::trim);
+        .and_then(extract_bearer_header)
+        .map(str::to_string);
     let query_token = if req.uri().path() == "/api/ws" {
-        req.uri().query().and_then(|q| {
+        match req.uri().query().and_then(|q| {
             q.split('&')
                 .filter_map(|pair| pair.split_once('='))
                 .find(|(k, _)| *k == "token")
                 .map(|(_, v)| v)
-        })
+        }) {
+            Some(raw) => match percent_decode_strict(raw) {
+                Some(decoded) => Some(decoded),
+                None => return Err(StatusCode::UNAUTHORIZED),
+            },
+            None => None,
+        }
     } else {
         None
     };
     match header_token.or(query_token) {
-        Some(provided) if token_matches(provided, &expected) => Ok(next.run(req).await),
+        Some(provided) if token_matches(&provided, &expected) => Ok(next.run(req).await),
         _ => Err(StatusCode::UNAUTHORIZED),
     }
 }

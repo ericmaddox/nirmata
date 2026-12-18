@@ -351,7 +351,9 @@ async fn run_daemon(bots_dir: &Path, bind: &str, endpoint: &str) -> Result<()> {
     state.set_bots_dir(bots_dir.to_path_buf());
     if let Ok(token) = std::env::var("NIRMATA_DAEMON_TOKEN") {
         state.set_auth_token(Some(token));
-        println!("Daemon API auth: bearer token required (NIRMATA_DAEMON_TOKEN)");
+        if state.auth_token().is_some() {
+            println!("Daemon API auth: bearer token required (NIRMATA_DAEMON_TOKEN)");
+        }
     }
 
     let loaded_bots = load_bots_from_dir(bots_dir, &state)?;
@@ -405,14 +407,17 @@ async fn run_chat(daemon: &str, bot_id: &str, message: Option<&str>) -> Result<(
 
     let mut client_builder = reqwest::Client::builder();
     if let Ok(token) = std::env::var("NIRMATA_DAEMON_TOKEN") {
-        if !token.trim().is_empty() {
+        let trimmed = token.trim();
+        if !trimmed.is_empty() {
             let mut headers = reqwest::header::HeaderMap::new();
-            if let Ok(value) =
-                reqwest::header::HeaderValue::from_str(&format!("Bearer {}", token.trim()))
-            {
-                headers.insert(reqwest::header::AUTHORIZATION, value);
-                client_builder = client_builder.default_headers(headers);
-            }
+            let value = reqwest::header::HeaderValue::from_str(&format!("Bearer {trimmed}"))
+                .map_err(|_| {
+                    anyhow::anyhow!(
+                        "NIRMATA_DAEMON_TOKEN contains invalid HTTP header characters (must be printable ASCII without control chars)"
+                    )
+                })?;
+            headers.insert(reqwest::header::AUTHORIZATION, value);
+            client_builder = client_builder.default_headers(headers);
         }
     }
     let client = client_builder.build()?;
