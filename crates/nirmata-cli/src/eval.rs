@@ -1731,6 +1731,22 @@ async fn fixture_p14_interpreter_probe() -> Result<String> {
     if resolve_allowed_python_interpreter(&ctx, Some("python3")).is_ok() {
         bail!("relative interpreter path must be rejected");
     }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let shim = tmp.path().join("python3-shim");
+        fs::write(&shim, "#!/bin/sh\necho 'not python'\n")?;
+        let mut perms = fs::metadata(&shim)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&shim, perms)?;
+        let mut shim_ctx = ctx;
+        shim_ctx.bot_config.permissions.allowed_interpreters = vec![shim];
+        if resolve_allowed_python_interpreter(&shim_ctx, None).is_ok() {
+            bail!("executable script returning exit 0 without Python banner must fail the probe");
+        }
+        Ok("fake_interpreter=probe_rejected relative_path=rejected exec_shim=probe_rejected".to_string())
+    }
+    #[cfg(not(unix))]
     Ok("fake_interpreter=probe_rejected relative_path=rejected".to_string())
 }
 
@@ -1770,8 +1786,14 @@ async fn fixture_p15_handoff_budget() -> Result<String> {
     let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await?;
     let http = reqwest::Client::new();
     for msg in ["delegate repeatedly", "delegate again"] {
-        http.post(format!("http://{addr}/api/bots/coordinator/chat"))
+        let resp = http.post(format!("http://{addr}/api/bots/coordinator/chat"))
             .json(&json!({"message": msg})).send().await?;
+        let status = resp.status();
+        if status != reqwest::StatusCode::OK {
+            let body = resp.text().await.unwrap_or_default();
+            handle.abort();
+            bail!("POST /api/bots/coordinator/chat failed with {status}: {body}");
+        }
     }
     let session: serde_json::Value = http
         .get(format!("http://{addr}/api/bots/coordinator/session"))

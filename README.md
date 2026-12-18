@@ -92,7 +92,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 
 ### 2. Run the 28-Fixture Evaluation Gate
 
-The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 12 permission/sandbox/security deny fixtures (`P01`-`P15`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, and MCP schema-hash pinning:
+The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 15 permission/sandbox/security deny fixtures (`P01`-`P15`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, and MCP schema-hash pinning:
 
 ```bash
 cargo run -p nirmata-cli -- eval
