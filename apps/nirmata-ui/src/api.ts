@@ -49,14 +49,30 @@ export function normalizeBaseUrl(raw: string): string {
   return `http://${trimmed}`;
 }
 
-/// Optional daemon bearer token (localStorage `nirmata_daemon_token`),
-/// required only when the daemon is bound non-loopback with auth enabled.
+export const DAEMON_TOKEN_STORAGE_KEY = "nirmata_daemon_token";
+
+/// Optional daemon bearer token (`localStorage` key `nirmata_daemon_token`).
+/// Auth applies whenever `NIRMATA_DAEMON_TOKEN` is set on the daemon, including on loopback.
 export function daemonToken(): string | null {
   try {
-    const t = window.localStorage.getItem("nirmata_daemon_token");
+    const t = window.localStorage.getItem(DAEMON_TOKEN_STORAGE_KEY);
     return t && t.trim() ? t.trim() : null;
   } catch {
     return null;
+  }
+}
+
+/// Saves the trimmed daemon bearer token, or removes the key when cleared.
+export function setDaemonToken(raw: string): void {
+  try {
+    const trimmed = raw.trim();
+    if (trimmed) {
+      window.localStorage.setItem(DAEMON_TOKEN_STORAGE_KEY, trimmed);
+    } else {
+      window.localStorage.removeItem(DAEMON_TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore storage write errors.
   }
 }
 
@@ -83,11 +99,12 @@ async function requestJson<T>(
   init?: RequestInit,
 ): Promise<T> {
   const url = `${normalizeBaseUrl(baseUrl)}${path}`;
+  const token = daemonToken();
   const res = await fetch(url, {
     ...init,
     headers: {
       "Content-Type": "application/json",
-      ...(daemonToken() ? { Authorization: `Bearer ${daemonToken()}` } : {}),
+      ...(token ? { Authorization: `Bearer ${token}` } : {}),
       ...(init?.headers ?? {}),
     },
   });
