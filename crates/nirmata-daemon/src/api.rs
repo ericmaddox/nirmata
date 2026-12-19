@@ -681,8 +681,16 @@ fn cors_layer() -> CorsLayer {
                 Some("localhost" | "127.0.0.1" | "[::1]" | "tauri.localhost")
             )
         }))
-        .allow_methods(tower_http::cors::Any)
-        .allow_headers(tower_http::cors::Any)
+        .allow_methods([
+            axum::http::Method::GET,
+            axum::http::Method::POST,
+            axum::http::Method::PATCH,
+            axum::http::Method::DELETE,
+        ])
+        .allow_headers([
+            axum::http::header::AUTHORIZATION,
+            axum::http::header::CONTENT_TYPE,
+        ])
 }
 
 /// Builds the Axum HTTP/WebSocket [`Router`] with restricted CORS for the local Tauri webview.
