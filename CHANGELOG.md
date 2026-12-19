@@ -2,6 +2,18 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [0.5.1] - 2026-12-19
+
+### Added
+- **RAM-Aware Onboarding Model Picker (PR #13)**: Detects physical RAM across Linux/macOS (`sysconf`) and Windows (`GlobalMemoryStatusEx`), serves `GET /api/onboarding/models` and `POST /api/onboarding/pull` from a curated bundled manifest of 6 Ollama models, respects `OLLAMA_HOST`, classifies unknown RAM as `Fit::Unknown` (`"RAM unknown"`), never auto-sets a bot's model, and embeds `OnboardingDrawer` at the top of the Models drawer with a provider-aware `In use` badge and validated custom tag escape hatch.
+
+### Fixed
+- **Pull Error Handling (PR #13)**: `POST /api/onboarding/pull` parses Ollama's JSON response body on HTTP `200` and fails with `502 Bad Gateway` when `error` is present or `status != "success"`. Tightened custom tag validation and added route integration tests.
+- **CORS Hardening (PR #12)**: Narrowed `allow_methods` to `GET`, `POST`, `PATCH`, `DELETE` and `allow_headers` to `Authorization`, `Content-Type`.
+
+### Changed
+- **CI Hygiene (PR #12)**: Bumped `actions/checkout` and `actions/setup-node` from `v4` to `v5` in `ci.yml` and `release.yml`, clearing all Node.js 20 deprecation warnings.
+
 ## [0.5.0] - 2026-12-17
 
 ### Added
