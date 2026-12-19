@@ -709,17 +709,15 @@ pub struct PullModelResponse {
     pub model: String,
 }
 
-/// Base URL of the local Ollama server (native API, no `/v1` suffix).
-const OLLAMA_BASE: &str = "http://127.0.0.1:11434";
-
 async fn onboarding_models_handler() -> Json<crate::onboarding::OnboardingModelsResponse> {
+    let ollama_url = crate::onboarding::resolve_ollama_base_url();
     let mut installed: Vec<String> = Vec::new();
     let mut reachable = false;
     if let Ok(client) = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(2))
         .build()
     {
-        if let Ok(resp) = client.get(format!("{OLLAMA_BASE}/api/tags")).send().await {
+        if let Ok(resp) = client.get(format!("{ollama_url}/api/tags")).send().await {
             if resp.status().is_success() {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
                     reachable = true;
@@ -736,6 +734,7 @@ async fn onboarding_models_handler() -> Json<crate::onboarding::OnboardingModels
     }
     let mut resp = crate::onboarding::build_options(crate::onboarding::total_ram_gb(), &installed);
     resp.ollama_reachable = reachable;
+    resp.ollama_url = ollama_url;
     Json(resp)
 }
 
@@ -749,6 +748,7 @@ async fn onboarding_pull_handler(
             Json(json!({"error": "invalid model tag"})),
         ));
     }
+    let ollama_url = crate::onboarding::resolve_ollama_base_url();
     let client = reqwest::Client::builder()
         .timeout(std::time::Duration::from_secs(3600))
         .build()
@@ -759,7 +759,7 @@ async fn onboarding_pull_handler(
             )
         })?;
     let resp = client
-        .post(format!("{OLLAMA_BASE}/api/pull"))
+        .post(format!("{ollama_url}/api/pull"))
         .json(&json!({"model": model, "stream": false}))
         .send()
         .await
@@ -776,6 +776,26 @@ async fn onboarding_pull_handler(
             StatusCode::BAD_GATEWAY,
             Json(json!({"error": format!("ollama pull failed ({status}): {text}")})),
         ));
+    }
+    let body: serde_json::Value = resp.json().await.map_err(|e| {
+        (
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("invalid ollama pull response: {e}")})),
+        )
+    })?;
+    if let Some(err_msg) = body.get("error").and_then(|v| v.as_str()) {
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("ollama pull failed: {err_msg}")})),
+        ));
+    }
+    if let Some(pull_status) = body.get("status").and_then(|v| v.as_str()) {
+        if pull_status != "success" {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("ollama pull returned status '{pull_status}'")})),
+            ));
+        }
     }
     Ok(Json(PullModelResponse { ok: true, model }))
 }

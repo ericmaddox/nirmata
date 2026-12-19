@@ -121,6 +121,8 @@ pub struct OnboardingModelsResponse {
     pub total_ram_gb: f64,
     /// Whether the local Ollama server answered.
     pub ollama_reachable: bool,
+    /// Resolved Ollama base URL (from `OLLAMA_HOST` or default loopback).
+    pub ollama_url: String,
     /// Curated options annotated for this machine, smallest first.
     pub models: Vec<ModelOption>,
     /// Tag of the recommended model, if any fits.
@@ -147,6 +149,9 @@ pub fn classify_fit(memory_gb: f64, total_ram_gb: f64) -> Fit {
 /// tight fit, then to none. Never returns a too-big model.
 #[must_use]
 pub fn recommend(total_ram_gb: f64) -> Option<&'static ManifestModel> {
+    if total_ram_gb <= 0.0 {
+        return None;
+    }
     MANIFEST
         .iter()
         .rev()
@@ -180,6 +185,7 @@ pub fn build_options(total_ram_gb: f64, installed_tags: &[String]) -> Onboarding
     OnboardingModelsResponse {
         total_ram_gb,
         ollama_reachable: false,
+        ollama_url: resolve_ollama_base_url(),
         models,
         recommended_tag: recommended.map(|m| m.tag.to_string()),
     }
@@ -196,7 +202,32 @@ pub fn validate_custom_tag(tag: &str) -> bool {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '/'))
         && !tag.starts_with(['.', '-', ':', '/'])
+        && !tag.ends_with([':', '/'])
         && !tag.contains("..")
+        && !tag.contains("//")
+}
+
+/// Default local Ollama base URL (native API, no `/v1` suffix).
+pub const DEFAULT_OLLAMA_BASE_URL: &str = "http://127.0.0.1:11434";
+
+/// Normalizes an optional `OLLAMA_HOST` value into an HTTP(S) base URL without trailing `/`.
+#[must_use]
+pub fn normalize_ollama_base_url(raw: Option<&str>) -> String {
+    let trimmed = raw.unwrap_or("").trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return DEFAULT_OLLAMA_BASE_URL.to_string();
+    }
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    }
+}
+
+/// Resolves the Ollama base URL from `OLLAMA_HOST`, falling back to `http://127.0.0.1:11434`.
+#[must_use]
+pub fn resolve_ollama_base_url() -> String {
+    normalize_ollama_base_url(std::env::var("OLLAMA_HOST").ok().as_deref())
 }
 
 /// Detects total physical RAM in gigabytes. Returns 0.0 when detection fails;
@@ -258,6 +289,12 @@ mod tests {
     }
 
     #[test]
+    fn unknown_ram_recommends_nothing() {
+        assert_eq!(recommend(0.0), None);
+        assert_eq!(recommend(-1.0), None);
+    }
+
+    #[test]
     fn fit_tiers() {
         assert_eq!(classify_fit(2.6, 8.0), Fit::Fits);
         assert_eq!(classify_fit(5.8, 8.0), Fit::Tight);
@@ -282,7 +319,24 @@ mod tests {
         assert!(!validate_custom_tag("model; rm -rf /"));
         assert!(!validate_custom_tag("../etc/passwd"));
         assert!(!validate_custom_tag("model name"));
+        assert!(!validate_custom_tag("foo:"));
+        assert!(!validate_custom_tag("foo/"));
+        assert!(!validate_custom_tag("foo//bar"));
         assert!(!validate_custom_tag(&"a".repeat(129)));
+    }
+
+    #[test]
+    fn ollama_base_url_normalization() {
+        assert_eq!(normalize_ollama_base_url(None), DEFAULT_OLLAMA_BASE_URL);
+        assert_eq!(normalize_ollama_base_url(Some("  ")), DEFAULT_OLLAMA_BASE_URL);
+        assert_eq!(
+            normalize_ollama_base_url(Some("127.0.0.1:11435/")),
+            "http://127.0.0.1:11435"
+        );
+        assert_eq!(
+            normalize_ollama_base_url(Some("https://ollama.local:8443/")),
+            "https://ollama.local:8443"
+        );
     }
 
     #[test]

@@ -575,6 +575,7 @@ export interface OnboardingModelOption {
 export interface OnboardingModelsResponse {
   total_ram_gb: number;
   ollama_reachable: boolean;
+  ollama_url?: string;
   models: OnboardingModelOption[];
   recommended_tag: string | null;
 }

@@ -98,7 +98,9 @@ export function OnboardingDrawer({
 
   const renderOption = (option: OnboardingModelOption) => {
     const busy = busyTag === option.tag;
-    const isCurrent = activeBot?.model === option.tag;
+    const isCurrent =
+      (activeBot?.provider === "ollama" || !activeBot?.provider) &&
+      activeBot?.model === option.tag;
     return (
       <div key={option.tag} className="provider-row">
         <div className="provider-row-top">
@@ -188,8 +190,8 @@ export function OnboardingDrawer({
         </p>
         {data && !data.ollama_reachable && (
           <div className="drawer-error-banner" role="alert">
-            Ollama is not reachable at 127.0.0.1:11434. Start Ollama to download or
-            detect installed models.
+            Ollama is not reachable at {data.ollama_url ?? "http://127.0.0.1:11434"}.
+            Start Ollama to download or detect installed models.
           </div>
         )}
         {error && (
