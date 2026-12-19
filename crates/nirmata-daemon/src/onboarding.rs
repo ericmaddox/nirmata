@@ -89,6 +89,8 @@ pub enum Fit {
     Tight,
     /// Expected memory exceeds 85% of total RAM; expect swapping or failure.
     TooBig,
+    /// Total RAM could not be detected.
+    Unknown,
 }
 
 /// A manifest model annotated for this machine.
@@ -133,7 +135,7 @@ pub struct OnboardingModelsResponse {
 #[must_use]
 pub fn classify_fit(memory_gb: f64, total_ram_gb: f64) -> Fit {
     if total_ram_gb <= 0.0 {
-        return Fit::Tight;
+        return Fit::Unknown;
     }
     let ratio = memory_gb / total_ram_gb;
     if ratio <= 0.65 {
@@ -299,7 +301,7 @@ mod tests {
         assert_eq!(classify_fit(2.6, 8.0), Fit::Fits);
         assert_eq!(classify_fit(5.8, 8.0), Fit::Tight);
         assert_eq!(classify_fit(10.5, 8.0), Fit::TooBig);
-        assert_eq!(classify_fit(5.8, 0.0), Fit::Tight);
+        assert_eq!(classify_fit(5.8, 0.0), Fit::Unknown);
     }
 
     #[test]

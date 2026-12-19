@@ -14,6 +14,7 @@ const FIT_LABELS: Record<ModelFit, string> = {
   fits: "Fits comfortably",
   tight: "Tight fit",
   too_big: "Too big for this machine",
+  unknown: "RAM unknown",
 };
 
 interface OnboardingDrawerProps {

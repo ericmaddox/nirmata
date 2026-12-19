@@ -558,7 +558,7 @@ export interface PinMcpToolResponse {
   schema_hash: string;
 }
 
-export type ModelFit = "fits" | "tight" | "too_big";
+export type ModelFit = "fits" | "tight" | "too_big" | "unknown";
 
 export interface OnboardingModelOption {
   tag: string;
