@@ -4,6 +4,7 @@ pub mod advisory_gate;
 pub mod agent_loop;
 pub mod api;
 pub mod error;
+pub mod onboarding;
 pub mod overnight;
 pub mod replay;
 pub mod scheduler;

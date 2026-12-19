@@ -24,6 +24,8 @@ import type {
   MemoryKind,
   MemorySearchResponse,
   MorningReport,
+  OnboardingModelsResponse,
+  PullModelResponse,
   PinMcpToolResponse,
   PromoteMemoryResponse,
   ProviderKeyResponse,
@@ -414,6 +416,20 @@ export class DaemonApiClient {
         method: "DELETE",
       },
     );
+  }
+
+  getOnboardingModels(): Promise<OnboardingModelsResponse> {
+    return requestJson<OnboardingModelsResponse>(
+      this.baseUrl,
+      "/api/onboarding/models",
+    );
+  }
+
+  pullModel(model: string): Promise<PullModelResponse> {
+    return requestJson<PullModelResponse>(this.baseUrl, "/api/onboarding/pull", {
+      method: "POST",
+      body: JSON.stringify({ model }),
+    });
   }
 
   getProvidersStatus(): Promise<ProvidersStatusResponse> {

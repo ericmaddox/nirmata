@@ -831,6 +831,16 @@ export function App() {
     [api, fetchTape],
   );
 
+  const handleGetOnboardingModels = useCallback(
+    () => api.getOnboardingModels(),
+    [api],
+  );
+
+  const handlePullModel = useCallback(
+    (model: string) => api.pullModel(model),
+    [api],
+  );
+
   const handleGetProvidersStatus = useCallback(
     (): Promise<ProvidersStatusResponse> => api.getProvidersStatus(),
     [api],
@@ -976,6 +986,8 @@ export function App() {
           onCloseMcpDrawer={() => setMcpDrawerOpen(false)}
           onCreateBot={handleCreateBot}
           onDraftWithLoom={handleDraftWithLoom}
+          onGetOnboardingModels={handleGetOnboardingModels}
+          onPullModel={handlePullModel}
           onGetProvidersStatus={handleGetProvidersStatus}
           onSetProviderKey={handleSetProviderKey}
           onDeleteProviderKey={handleDeleteProviderKey}

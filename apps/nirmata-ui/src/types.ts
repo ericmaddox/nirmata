@@ -557,3 +557,30 @@ export interface PinMcpToolResponse {
   tool_name: string;
   schema_hash: string;
 }
+
+export type ModelFit = "fits" | "tight" | "too_big" | "unknown";
+
+export interface OnboardingModelOption {
+  tag: string;
+  display_name: string;
+  download_gb: number;
+  memory_gb: number;
+  context_tokens: number;
+  note: string;
+  fit: ModelFit;
+  installed: boolean;
+  recommended: boolean;
+}
+
+export interface OnboardingModelsResponse {
+  total_ram_gb: number;
+  ollama_reachable: boolean;
+  ollama_url?: string;
+  models: OnboardingModelOption[];
+  recommended_tag: string | null;
+}
+
+export interface PullModelResponse {
+  ok: boolean;
+  model: string;
+}

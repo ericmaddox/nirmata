@@ -5352,3 +5352,58 @@ async fn daemon_cors_restricts_origins() {
     }
     handle.abort();
 }
+
+#[tokio::test]
+async fn onboarding_routes_enforce_auth_and_validate_tags() {
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::new(MockModelClient::new([])),
+    ));
+    state.set_auth_token(Some("onboarding-secret".to_string()));
+    let (addr, handle) = serve(state, "127.0.0.1:0").await.unwrap();
+    let http = reqwest::Client::new();
+    let base = format!("http://{addr}");
+
+    // Unauthenticated requests must be rejected with 401.
+    let models_unauth = http
+        .get(format!("{base}/api/onboarding/models"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    let pull_unauth = http
+        .post(format!("{base}/api/onboarding/pull"))
+        .json(&serde_json::json!({"model": "qwen2.5-coder:3b"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pull_unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // Invalid custom tag must return 400.
+    let pull_bad = http
+        .post(format!("{base}/api/onboarding/pull"))
+        .bearer_auth("onboarding-secret")
+        .json(&serde_json::json!({"model": "foo//bar:"}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(pull_bad.status(), reqwest::StatusCode::BAD_REQUEST);
+
+    // GET /api/onboarding/models succeeds cleanly even when Ollama is unreachable.
+    let models_ok = http
+        .get(format!("{base}/api/onboarding/models"))
+        .bearer_auth("onboarding-secret")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(models_ok.status(), reqwest::StatusCode::OK);
+    let body: serde_json::Value = models_ok.json().await.unwrap();
+    assert!(body.get("ollama_url").and_then(|v| v.as_str()).is_some());
+    assert!(body.get("ollama_reachable").and_then(|v| v.as_bool()).is_some());
+    assert!(body.get("models").and_then(|v| v.as_array()).is_some());
+
+    handle.abort();
+}

@@ -973,6 +973,7 @@ dependencies = [
  "chrono",
  "futures-util",
  "hex",
+ "libc",
  "nirmata-core",
  "nirmata-egress",
  "nirmata-model",
@@ -991,6 +992,7 @@ dependencies = [
  "tracing",
  "url",
  "uuid",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

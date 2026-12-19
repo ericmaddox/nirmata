@@ -9,10 +9,13 @@ import {
   Trash2,
   X,
 } from "lucide-react";
+import { OnboardingDrawer } from "./OnboardingDrawer";
 import type {
   BotSummary,
   ProviderKeyResponse,
+  OnboardingModelsResponse,
   ProviderKind,
+  PullModelResponse,
   ProvidersStatusResponse,
   UpdateBotModelRequest,
   UpdateBotModelResponse,
@@ -58,6 +61,8 @@ function formatTokens(tokens: number): string {
 
 interface ModelRoutingDrawerProps {
   activeBot: BotSummary | null;
+  onGetOnboardingModels: () => Promise<OnboardingModelsResponse>;
+  onPullModel: (model: string) => Promise<PullModelResponse>;
   onGetProvidersStatus: () => Promise<ProvidersStatusResponse>;
   onSetProviderKey: (
     provider: ProviderKind,
@@ -73,6 +78,8 @@ interface ModelRoutingDrawerProps {
 
 export function ModelRoutingDrawer({
   activeBot,
+  onGetOnboardingModels,
+  onPullModel,
   onGetProvidersStatus,
   onSetProviderKey,
   onDeleteProviderKey,
@@ -324,6 +331,14 @@ export function ModelRoutingDrawer({
             <span>{notice}</span>
           </div>
         )}
+
+        <OnboardingDrawer
+          activeBot={activeBot}
+          onGetOnboardingModels={onGetOnboardingModels}
+          onPullModel={onPullModel}
+          onUpdateBotModel={onUpdateBotModel}
+          onClose={onClose}
+        />
 
         {/* Section 1 — Provider Vault & Daily Spend */}
         <div className="model-drawer-section">
