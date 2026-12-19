@@ -693,6 +693,93 @@ fn cors_layer() -> CorsLayer {
         ])
 }
 
+/// Request body for `POST /api/onboarding/pull`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PullModelRequest {
+    /// Ollama model tag to download (manifest tag or validated custom tag).
+    pub model: String,
+}
+
+/// Response returned by `POST /api/onboarding/pull`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PullModelResponse {
+    /// Confirms Ollama reported the pull complete.
+    pub ok: bool,
+    /// Model tag that was pulled.
+    pub model: String,
+}
+
+/// Base URL of the local Ollama server (native API, no `/v1` suffix).
+const OLLAMA_BASE: &str = "http://127.0.0.1:11434";
+
+async fn onboarding_models_handler() -> Json<crate::onboarding::OnboardingModelsResponse> {
+    let mut installed: Vec<String> = Vec::new();
+    let mut reachable = false;
+    if let Ok(client) = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()
+    {
+        if let Ok(resp) = client.get(format!("{OLLAMA_BASE}/api/tags")).send().await {
+            if resp.status().is_success() {
+                if let Ok(body) = resp.json::<serde_json::Value>().await {
+                    reachable = true;
+                    if let Some(models) = body.get("models").and_then(|m| m.as_array()) {
+                        installed = models
+                            .iter()
+                            .filter_map(|m| m.get("name").and_then(|n| n.as_str()))
+                            .map(str::to_string)
+                            .collect();
+                    }
+                }
+            }
+        }
+    }
+    let mut resp = crate::onboarding::build_options(crate::onboarding::total_ram_gb(), &installed);
+    resp.ollama_reachable = reachable;
+    Json(resp)
+}
+
+async fn onboarding_pull_handler(
+    Json(req): Json<PullModelRequest>,
+) -> Result<Json<PullModelResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let model = req.model.trim().to_string();
+    if !crate::onboarding::validate_custom_tag(&model) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(json!({"error": "invalid model tag"})),
+        ));
+    }
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(3600))
+        .build()
+        .map_err(|e| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(json!({"error": e.to_string()})),
+            )
+        })?;
+    let resp = client
+        .post(format!("{OLLAMA_BASE}/api/pull"))
+        .json(&json!({"model": model, "stream": false}))
+        .send()
+        .await
+        .map_err(|e| {
+            (
+                StatusCode::BAD_GATEWAY,
+                Json(json!({"error": format!("ollama unreachable: {e}")})),
+            )
+        })?;
+    if !resp.status().is_success() {
+        let status = resp.status();
+        let text = resp.text().await.unwrap_or_default();
+        return Err((
+            StatusCode::BAD_GATEWAY,
+            Json(json!({"error": format!("ollama pull failed ({status}): {text}")})),
+        ));
+    }
+    Ok(Json(PullModelResponse { ok: true, model }))
+}
+
 /// Builds the Axum HTTP/WebSocket [`Router`] with restricted CORS for the local Tauri webview.
 pub fn build_router(state: Arc<DaemonState>) -> Router {
     Router::new()
@@ -750,6 +837,8 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             post(pin_bot_mcp_tool_handler),
         )
         .route("/api/providers/status", get(providers_status_handler))
+        .route("/api/onboarding/models", get(onboarding_models_handler))
+        .route("/api/onboarding/pull", post(onboarding_pull_handler))
         .route(
             "/api/providers/{provider}/key",
             post(set_provider_key_handler).delete(delete_provider_key_handler),
