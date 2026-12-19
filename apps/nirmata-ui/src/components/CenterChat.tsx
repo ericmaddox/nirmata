@@ -24,6 +24,8 @@ import type {
   DeleteScheduleResponse,
   HandoffRequest,
   MorningReport,
+  OnboardingModelsResponse,
+  PullModelResponse,
   PinMcpToolResponse,
   ProviderKeyResponse,
   ProviderKind,
@@ -69,6 +71,8 @@ interface CenterChatProps {
   onCloseMcpDrawer: () => void;
   onCreateBot: (req: CreateBotRequest) => Promise<BotSummary>;
   onDraftWithLoom: () => void;
+  onGetOnboardingModels: () => Promise<OnboardingModelsResponse>;
+  onPullModel: (model: string) => Promise<PullModelResponse>;
   onGetProvidersStatus: () => Promise<ProvidersStatusResponse>;
   onSetProviderKey: (
     provider: ProviderKind,
@@ -306,6 +310,8 @@ export function CenterChat({
   onCloseMcpDrawer,
   onCreateBot,
   onDraftWithLoom,
+  onGetOnboardingModels,
+  onPullModel,
   onGetProvidersStatus,
   onSetProviderKey,
   onDeleteProviderKey,
@@ -651,6 +657,8 @@ export function CenterChat({
       {modelDrawerOpen && (
         <ModelRoutingDrawer
           activeBot={bot}
+          onGetOnboardingModels={onGetOnboardingModels}
+          onPullModel={onPullModel}
           onGetProvidersStatus={onGetProvidersStatus}
           onSetProviderKey={onSetProviderKey}
           onDeleteProviderKey={onDeleteProviderKey}
