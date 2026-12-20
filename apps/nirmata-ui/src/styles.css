@@ -4138,6 +4138,7 @@ details[open] > summary .disclosure-chevron {
 /* Composer Ask / Turbo execution mode toggle */
 .composer-card {
   position: relative;
+  overflow: visible;
 }
 
 .composer-card-turbo {
