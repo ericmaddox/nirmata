@@ -39,6 +39,35 @@ pub fn validate_seatbelt_path(path: &Path) -> Result<String, SandboxError> {
     Ok(normalized.to_string())
 }
 
+/// If `program` is a macOS Python framework launcher binary
+/// (`.../Python*.framework/Versions/<ver>/bin/python*`), returns the sibling
+/// inner Mach-O executable (`.../Versions/<ver>/Resources/Python.app/Contents/MacOS/Python`)
+/// that the launcher `posix_spawn`s on macOS (python.org, Homebrew, and Command Line Tools).
+fn python_framework_exec_target(program: &Path) -> Option<std::path::PathBuf> {
+    let bin_dir = program.parent()?;
+    if bin_dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
+        return None;
+    }
+    let version_dir = bin_dir.parent()?;
+    let versions_dir = version_dir.parent()?;
+    if versions_dir.file_name().and_then(|n| n.to_str()) != Some("Versions") {
+        return None;
+    }
+    let framework_dir = versions_dir.parent()?;
+    let fw_name = framework_dir.file_name().and_then(|n| n.to_str())?;
+    if !fw_name.starts_with("Python") || !fw_name.ends_with(".framework") {
+        return None;
+    }
+    Some(
+        version_dir
+            .join("Resources")
+            .join("Python.app")
+            .join("Contents")
+            .join("MacOS")
+            .join("Python"),
+    )
+}
+
 /// Generates a fail-closed macOS Seatbelt (`.sb`) sandbox profile for `spec`.
 ///
 /// Always compiled on all platforms so profile generation invariants are tested
@@ -46,6 +75,9 @@ pub fn validate_seatbelt_path(path: &Path) -> Result<String, SandboxError> {
 pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxError> {
     let cwd = validate_seatbelt_path(&spec.cwd)?;
     let program = validate_seatbelt_path(&spec.program)?;
+    let framework_exec = python_framework_exec_target(&spec.program)
+        .map(|p| validate_seatbelt_path(&p))
+        .transpose()?;
 
     let mut read_paths = BTreeSet::new();
     read_paths.insert(cwd);
@@ -105,7 +137,12 @@ pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxEr
     profile.push_str("  (literal \"/dev/random\")\n");
     profile.push_str("  (literal \"/dev/zero\")\n");
     profile.push_str("  (literal \"/dev/dtracehelper\")\n");
-    profile.push_str(&format!("  (literal \"{program}\"))\n"));
+    if let Some(ref fw_exec) = framework_exec {
+        profile.push_str(&format!("  (literal \"{program}\")\n"));
+        profile.push_str(&format!("  (literal \"{fw_exec}\"))\n"));
+    } else {
+        profile.push_str(&format!("  (literal \"{program}\"))\n"));
+    }
     profile.push_str("(allow file-write* (literal \"/dev/null\"))\n");
     profile.push('\n');
 
@@ -475,5 +512,59 @@ mod tests {
                 "expected SetupFailed for path {bad:?}, got {err:?}"
             );
         }
+    }
+
+    #[test]
+    fn seatbelt_profile_grants_inner_python_app_for_macos_framework_launchers() {
+        let mut spec = sample_spec();
+        spec.program =
+            PathBuf::from("/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13");
+        let profile = generate_seatbelt_profile(&spec).unwrap();
+        assert!(profile.contains(
+            "(literal \"/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13\")"
+        ));
+        assert!(profile.contains(
+            "(literal \"/Library/Frameworks/Python.framework/Versions/3.13/Resources/Python.app/Contents/MacOS/Python\")"
+        ));
+
+        // Non-Python frameworks or normal binaries do NOT get any extra exec literal.
+        let mut normal = sample_spec();
+        normal.program = PathBuf::from("/usr/local/bin/other");
+        let normal_profile = generate_seatbelt_profile(&normal).unwrap();
+        assert!(!normal_profile.contains("Python.app"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[tokio::test]
+    async fn live_seatbelt_executes_macos_python_framework_cleanly() {
+        use crate::types::SandboxBackend;
+        let framework_bin =
+            PathBuf::from("/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13");
+        if !framework_bin.is_file() {
+            return;
+        }
+        let dir = tempfile::TempDir::new().unwrap();
+        let spec = CommandSpec {
+            program: framework_bin,
+            args: vec!["-c".to_string(), "print('hello seatbelt')".to_string()],
+            cwd: dir.path().to_path_buf(),
+            allowed_read_paths: vec![
+                dir.path().to_path_buf(),
+                PathBuf::from("/Library/Frameworks/Python.framework"),
+            ],
+            allowed_write_paths: vec![dir.path().to_path_buf()],
+            env_allowlist: Vec::new(),
+            network: NetworkMode::Disabled,
+            timeout_ms: 5_000,
+        };
+        let (_tx, rx) = tokio::sync::watch::channel(false);
+        let out = SeatbeltBackend::new().run(&spec, rx).await.unwrap();
+        assert_eq!(
+            out.exit_code,
+            0,
+            "stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8_lossy(&out.stdout).trim(), "hello seatbelt");
     }
 }

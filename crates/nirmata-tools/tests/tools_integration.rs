@@ -626,9 +626,24 @@ async fn shell_and_python_denied_without_enforced_sandbox_and_require_approval_w
     }
 
     let specs = sandbox.recorded_specs();
-    assert_eq!(specs.len(), 2);
-    assert_eq!(specs[0].network, NetworkMode::LoopbackProxy { port: 41234 });
-    assert_eq!(specs[1].network, NetworkMode::LoopbackProxy { port: 41234 });
+    let probe_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s.args == vec!["--version".to_string()])
+        .collect();
+    let exec_specs: Vec<_> = specs
+        .iter()
+        .filter(|s| s.args != vec!["--version".to_string()])
+        .collect();
+    assert!(
+        !probe_specs.is_empty(),
+        "expected sandboxed --version probes to run pre-approval"
+    );
+    for p in &probe_specs {
+        assert_eq!(p.network, NetworkMode::Disabled);
+    }
+    assert_eq!(exec_specs.len(), 2);
+    assert_eq!(exec_specs[0].network, NetworkMode::LoopbackProxy { port: 41234 });
+    assert_eq!(exec_specs[1].network, NetworkMode::LoopbackProxy { port: 41234 });
 
     // 3. FailingTestBackend (wrapper launch failure) -> returns SandboxError::LaunchFailed (no fallback)
     let failing_policy = Arc::new(PolicyEngine::new());

@@ -138,7 +138,10 @@ pub fn extract_content_tool_call(
         let serialized_args = serde_json::to_string(&args_val).ok()?;
         let id_prefix = if json_structurally_valid
             && args_already_object
-            && matches!(name, "file_read" | "load_skill")
+            && matches!(
+                name,
+                "file_read" | "load_skill" | "search_files" | "tool_search" | "handoff"
+            )
         {
             CONTENT_EXTRACTED_CALL_PREFIX
         } else {
@@ -608,7 +611,7 @@ mod tests {
 
         let bare_fenced = "```json\n{\n  \"to_bot\": \"forge\",\n  \"assignment\": \"Inspect README.md\",\n  \"allowed_paths\": [\"workspace\"],\n  \"tool_scope\": [\"file_read\"]\n}\n```";
 
-        // Lead bot with `handoff` registered recovers it with CONTENT_REPAIRED_CALL_PREFIX (is_repaired=true).
+        // Lead bot with `handoff` registered recovers bare object with CONTENT_REPAIRED_CALL_PREFIX (is_repaired=true).
         let tc = extract_content_tool_call(bare_fenced, &lead_tools)
             .expect("should recover bare handoff object for lead bot");
         assert!(tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
@@ -616,6 +619,19 @@ mod tests {
         let parsed: Value = serde_json::from_str(&tc.function.arguments).unwrap();
         assert_eq!(parsed["to_bot"], "forge");
         assert_eq!(parsed["assignment"], "Inspect README.md");
+
+        // Clean, structurally valid `{"name": "handoff", "arguments": {...}}` uses CONTENT_EXTRACTED_CALL_PREFIX.
+        let clean_handoff = r#"{"name": "handoff", "arguments": {"to_bot": "forge", "assignment": "Create hello.py"}}"#;
+        let tc_clean = extract_content_tool_call(clean_handoff, &lead_tools)
+            .expect("should extract clean handoff");
+        assert!(tc_clean.id.starts_with(CONTENT_EXTRACTED_CALL_PREFIX));
+        assert_eq!(tc_clean.function.name, "handoff");
+
+        // Prose-wrapped handoff still flags CONTENT_REPAIRED_CALL_PREFIX.
+        let prose_handoff = "Delegating now:\n```json\n{\"name\": \"handoff\", \"arguments\": {\"to_bot\": \"forge\", \"assignment\": \"Create hello.py\"}}\n```";
+        let tc_prose = extract_content_tool_call(prose_handoff, &lead_tools)
+            .expect("should extract prose-wrapped handoff");
+        assert!(tc_prose.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
 
         // Worker bot without `handoff` registered must NOT recover it (fail-closed).
         assert!(extract_content_tool_call(bare_fenced, &worker_tools).is_none());

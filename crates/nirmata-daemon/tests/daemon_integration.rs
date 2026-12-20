@@ -4330,11 +4330,12 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
     // Scripted turns:
     // 1. Coordinator proposes handoff #1 to Forge ("create a python snippet").
     // 2. Forge proposes `shell` -> pauses for human approval (`NeedsApproval`).
-    // 3. Coordinator (buggy small model) immediately proposes a DUPLICATE handoff #2 to Forge
-    //    with the exact same assignment while handoff #1 is still pending!
-    //    Dedup must return the existing handoff without invoking Forge again.
-    // 4. Coordinator finishes its turn waiting for operator approval.
-    // 5. Operator approves Forge's token -> Forge executes `shell` and finishes with prose summary.
+    //    Coordinator must immediately pause (`WaitingApproval`) with 1 handoff card and
+    //    1 pending approval (never looping back to the LLM to spam duplicate handoffs).
+    // 3. A second duplicate handoff dispatched via `execute_handoff` while pending must
+    //    deduplicate to the exact same `handoff_id` without invoking Forge again.
+    // 4. Operator approves Forge's token -> Forge executes `shell`, finishes with prose summary,
+    //    Coordinator receives `tool_result` + assistant report, and Coordinator returns to `Idle`.
     let mock_client = Arc::new(MockModelClient::new([
         ScriptedResponse::tool_call(
             "tc-h1",
@@ -4342,12 +4343,6 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
             r#"{"to_bot":"forge","assignment":"create a python snippet","allowed_paths":["workspace"],"tool_scope":["file_write","shell"]}"#,
         ),
         ScriptedResponse::tool_call("tc-forge-shell", "shell", r#"{"command":"echo hi"}"#),
-        ScriptedResponse::tool_call(
-            "tc-h2-dup",
-            "handoff",
-            r#"{"to_bot":"forge","assignment":"  Create A Python Snippet  ","allowed_paths":["workspace"],"tool_scope":["file_write","shell"]}"#,
-        ),
-        ScriptedResponse::text("Waiting on your approval for Forge."),
         ScriptedResponse::text("Created hello.py and verified output."),
     ]));
 
@@ -4373,15 +4368,17 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
         .json()
         .await
         .unwrap();
-    assert!(matches!(turn, TurnResult::Completed { .. }));
+    assert!(
+        matches!(turn, TurnResult::WaitingApproval { .. }),
+        "Coordinator must pause immediately when delegated worker awaits approval, got {turn:?}"
+    );
 
-    // Item 1: Exactly ONE pending approval must exist globally (never duplicated), and both
-    // handoff calls must reference the exact same `handoff_id` (proving Forge was not re-invoked).
+    // Item 1: Exactly ONE pending approval and ONE handoff card must exist.
     let all_pending = state.list_pending_approvals(None);
     assert_eq!(
         all_pending.len(),
         1,
-        "duplicate in-flight handoff must not create a second pending approval: {all_pending:?}"
+        "pending handoff must create exactly one pending approval: {all_pending:?}"
     );
     let token_id = all_pending[0].token_id.clone();
 
@@ -4394,6 +4391,7 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
         .json()
         .await
         .unwrap();
+    assert_eq!(coord_session_before.status, BotStatus::WaitingApproval);
     let handoff_ids: Vec<String> = coord_session_before
         .tool_cards
         .iter()
@@ -4406,11 +4404,34 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
                 .map(str::to_string)
         })
         .collect();
-    assert_eq!(handoff_ids.len(), 2, "expected 2 handoff tool cards (original + deduped)");
     assert_eq!(
-        handoff_ids[0], handoff_ids[1],
+        handoff_ids.len(),
+        1,
+        "Coordinator must not loop and emit duplicate handoff cards while waiting for approval"
+    );
+
+    // Direct duplicate handoff dispatch while pending must still deduplicate to the same handoff_id.
+    let dup_req = nirmata_core::HandoffRequest {
+        handoff_id: uuid::Uuid::new_v4(),
+        parent_session_id: uuid::Uuid::new_v4(),
+        from_bot: "coordinator".to_string(),
+        to_bot: "forge".to_string(),
+        assignment: "  Create A Python Snippet  ".to_string(),
+        allowed_paths: vec!["workspace".to_string()],
+        tool_scope: vec!["file_write".to_string(), "shell".to_string()],
+        deadline_utc: None,
+        claims_to_verify: Vec::new(),
+        result: None,
+    };
+    let dup_res = nirmata_daemon::agent_loop::execute_handoff(Arc::clone(&state), dup_req)
+        .await
+        .unwrap();
+    assert_eq!(
+        dup_res.handoff_id.to_string(),
+        handoff_ids[0],
         "deduplicated in-flight handoff must return the exact same handoff_id"
     );
+    assert_eq!(state.list_pending_approvals(None).len(), 1);
     assert_eq!(
         coord_session_before.pending_approvals.len(),
         1,
@@ -4419,7 +4440,8 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
     assert_eq!(coord_session_before.pending_approvals[0].token_id, token_id);
 
     // Item 2b: Approving the token resumes Forge and automatically reports Forge's result
-    // back into Coordinator's transcript and updates Coordinator's handoff card.
+    // back into Coordinator's transcript, appends the matching tool_result, and returns
+    // Coordinator to Idle.
     let approve_resp: TurnResult = http
         .post(format!("{base}/api/approvals/{token_id}/approve"))
         .send()
@@ -4441,6 +4463,14 @@ async fn handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_au
         .json()
         .await
         .unwrap();
+    assert_eq!(coord_session_after.status, BotStatus::Idle);
+    assert!(
+        coord_session_after
+            .messages
+            .iter()
+            .any(|m| m.role == nirmata_model::Role::Tool && m.tool_call_id.as_deref() == Some("tc-h1")),
+        "Coordinator transcript must contain matching tool_result for tc-h1 after approval"
+    );
     assert!(
         coord_session_after.pending_approvals.is_empty(),
         "approval should be cleared from Coordinator after resolution"

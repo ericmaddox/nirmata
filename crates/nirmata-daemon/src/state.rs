@@ -121,6 +121,7 @@ pub(crate) struct PendingHandoffRecord {
     pub normalized_key: (String, String, String),
     pub approval_token: String,
     pub from_card_id: Option<String>,
+    pub from_tool_call_id: Option<String>,
     pub start_seq: u64,
     /// Worker tool-card count when the handoff dispatched (failure scan base).
     pub cards_before: usize,

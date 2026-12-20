@@ -549,6 +549,7 @@ pub async fn resolve_approval(
                 Some(token_id),
                 record.is_delegated,
                 Some(&record.card_id),
+                Some(&record.tool_call_id),
             )
             .await
         } else {
@@ -1154,8 +1155,11 @@ async fn process_tool_calls(
         };
 
         // Prepare proposal before policy evaluation so PendingApproval carries resolved_paths/argv.
+        // Note: `ToolRegistry::execute` also calls `prepare_proposal_async` before policy evaluation
+        // (failing closed pre-approval on invalid arguments or failed interpreter probes), while
+        // falling back to `raw_proposal` here allows overnight mode to hold destructive calls.
         let prepared_proposal = match state.tool_registry.get(&tool_name) {
-            Some(tool) => match tool.prepare_proposal(&ctx, &raw_proposal) {
+            Some(tool) => match tool.prepare_proposal_async(&ctx, &raw_proposal).await {
                 Ok(p) => p,
                 Err(_) => raw_proposal,
             },
@@ -1485,6 +1489,7 @@ async fn process_tool_calls(
                 None,
                 is_delegated,
                 Some(&card_id),
+                Some(&tc.id),
             )
             .await
         } else {
@@ -1856,19 +1861,93 @@ fn handle_tool_execution_result(
             }
             Ok(None)
         }
-        Ok(ToolExecutionOutcome::Executed(output)) => record_executed_output(
-            state,
-            bot_id,
-            run_id,
-            tool_call_id,
-            card_id,
-            tool_name,
-            args,
-            is_repaired,
-            output,
-            &secret_refs,
-            collected_changed_files,
-        ),
+        Ok(ToolExecutionOutcome::Executed(output)) => {
+            // When a Lead bot's `handoff` pauses the worker awaiting human approval
+            // (`status == "pending"`), pause the Lead bot immediately in `WaitingApproval`
+            // instead of feeding "paused awaiting approval" back to the LLM (which caused
+            // small models to loop and spawn duplicate handoffs). `complete_pending_handoff_after_approval`
+            // will append the matching `tool_result`, update this card, and return the Lead
+            // bot to `Idle` once the operator resolves the worker's approval.
+            if tool_name.trim().eq_ignore_ascii_case("handoff") {
+                if let Ok(parsed_out) = serde_json::from_str::<serde_json::Value>(&output.output) {
+                    if parsed_out.get("status").and_then(|v| v.as_str()) == Some("pending") {
+                        let summary = parsed_out
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("Worker paused awaiting human approval")
+                            .to_string();
+                        let handoff_id_str = parsed_out
+                            .get("handoff_id")
+                            .and_then(|v| v.as_str())
+                            .map(str::to_string);
+                        let worker_token = state
+                            .pending_handoffs
+                            .read()
+                            .ok()
+                            .and_then(|guard| {
+                                guard
+                                    .values()
+                                    .find(|rec| {
+                                        handoff_id_str.as_deref()
+                                            == Some(&rec.request.handoff_id.to_string())
+                                            || rec.from_card_id.as_deref() == Some(card_id)
+                                    })
+                                    .map(|rec| rec.approval_token.clone())
+                            })
+                            .unwrap_or_else(|| card_id.to_string());
+
+                        let waiting_card = ToolCard {
+                            id: card_id.to_string(),
+                            tool_name: tool_name.to_string(),
+                            args: args.clone(),
+                            status: "needs_approval".to_string(),
+                            output: Some(output.output.clone()),
+                            exit_code: None,
+                            changed_files: Vec::new(),
+                            risk_class: output.risk_class,
+                            run_id: Some(run_id.to_string()),
+                            started_at_ms: None,
+                            completed_at_ms: Some(now_epoch_ms()),
+                            is_repaired,
+                            tool_call_id: Some(tool_call_id.to_string()),
+                        };
+                        let merged_card = {
+                            let mut bot = bot_arc.lock().map_err(|_| {
+                                DaemonError::Internal("bot lock poisoned".to_string())
+                            })?;
+                            bot.status = BotStatus::WaitingApproval;
+                            bot.upsert_tool_card(waiting_card)
+                        };
+                        state.emit(DaemonEvent::ToolCardUpdated {
+                            bot_id: bot_id.to_string(),
+                            card: merged_card,
+                        });
+                        state.emit(DaemonEvent::BotStatusChanged {
+                            bot_id: bot_id.to_string(),
+                            status: BotStatus::WaitingApproval,
+                        });
+                        return Ok(Some(TurnResult::WaitingApproval {
+                            token_id: worker_token,
+                            tool_name: tool_name.to_string(),
+                            reason: summary,
+                        }));
+                    }
+                }
+            }
+            record_executed_output(
+                state,
+                bot_id,
+                run_id,
+                tool_call_id,
+                card_id,
+                tool_name,
+                args,
+                is_repaired,
+                output,
+                &secret_refs,
+                collected_changed_files,
+            )
+        }
         Err(tool_err) => {
             if let nirmata_tools::ToolError::McpPin(ref pin_err) = tool_err {
                 if let Ok(mut bot) = bot_arc.lock() {
@@ -2223,6 +2302,7 @@ async fn execute_handoff_tool_proposal(
     approval_token: Option<&str>,
     is_delegated: bool,
     from_card_id: Option<&str>,
+    from_tool_call_id: Option<&str>,
 ) -> Result<ToolExecutionOutcome, nirmata_tools::ToolError> {
     // 1. Strict 1-hop & Lead-only enforcement (fail-closed before policy or execution).
     if ctx.bot_config.bot.role != BotRole::Lead || is_delegated {
@@ -2312,6 +2392,7 @@ async fn execute_handoff_tool_proposal(
         Arc::clone(state),
         req,
         from_card_id.map(str::to_string),
+        from_tool_call_id.map(str::to_string),
     ))
     .await
     .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
@@ -2410,13 +2491,14 @@ pub async fn execute_handoff(
     state: Arc<DaemonState>,
     req: HandoffRequest,
 ) -> Result<HandoffRequest, DaemonError> {
-    execute_handoff_with_card(state, req, None).await
+    execute_handoff_with_card(state, req, None, None).await
 }
 
 async fn execute_handoff_with_card(
     state: Arc<DaemonState>,
     mut req: HandoffRequest,
     from_card_id: Option<String>,
+    from_tool_call_id: Option<String>,
 ) -> Result<HandoffRequest, DaemonError> {
     req.validate()?;
 
@@ -2648,6 +2730,7 @@ async fn execute_handoff_with_card(
                     normalized_key: norm_key,
                     approval_token: token_id,
                     from_card_id,
+                    from_tool_call_id,
                     start_seq,
                     cards_before,
                     request: req.clone(),
@@ -2816,6 +2899,8 @@ async fn complete_pending_handoff_after_approval(
     let secrets = state.redaction_secrets_snapshot();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     let mut updated_card: Option<ToolCard> = None;
+    let mut appended_tool_msg: Option<ChatMessage> = None;
+    let mut returned_to_idle = false;
 
     if let Ok(from_arc) = state.get_bot(&rec.request.from_bot) {
         if let Ok(mut from_bot) = from_arc.lock() {
@@ -2838,13 +2923,28 @@ async fn complete_pending_handoff_after_approval(
                     } else {
                         "error".to_string()
                     };
-                    existing.output = Some(output_str);
+                    existing.output = Some(output_str.clone());
                     existing.changed_files = final_result.changed_paths.clone();
                     existing.completed_at_ms = Some(now_epoch_ms());
                     updated_card = Some(existing.clone());
                 }
             }
+            if let Some(ref tc_id) = rec.from_tool_call_id {
+                let already_has_tool_msg = from_bot
+                    .messages
+                    .iter()
+                    .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(tc_id));
+                if !already_has_tool_msg {
+                    let tool_msg = ChatMessage::tool_result(tc_id, "handoff", &output_str);
+                    from_bot.messages.push(tool_msg.clone());
+                    appended_tool_msg = Some(tool_msg);
+                }
+            }
             from_bot.messages.push(report_msg.clone());
+            if from_bot.status == BotStatus::WaitingApproval {
+                from_bot.status = BotStatus::Idle;
+                returned_to_idle = true;
+            }
         }
     }
 
@@ -2854,10 +2954,22 @@ async fn complete_pending_handoff_after_approval(
             card,
         });
     }
+    if let Some(tool_msg) = appended_tool_msg {
+        state.emit(DaemonEvent::ChatMessageAdded {
+            bot_id: rec.request.from_bot.clone(),
+            message: tool_msg,
+        });
+    }
     state.emit(DaemonEvent::ChatMessageAdded {
         bot_id: rec.request.from_bot.clone(),
         message: report_msg,
     });
+    if returned_to_idle {
+        state.emit(DaemonEvent::BotStatusChanged {
+            bot_id: rec.request.from_bot.clone(),
+            status: BotStatus::Idle,
+        });
+    }
     state.emit(DaemonEvent::HandoffCompleted {
         handoff: rec.request.clone(),
     });

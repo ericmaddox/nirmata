@@ -232,6 +232,17 @@ pub trait Tool: Send + Sync {
         Ok(proposal.clone())
     }
 
+    /// Async version of [`Tool::prepare_proposal`] invoked by [`ToolRegistry::execute`]
+    /// and the daemon agent loop before policy evaluation. Defaults to calling the
+    /// synchronous [`Tool::prepare_proposal`].
+    async fn prepare_proposal_async(
+        &self,
+        ctx: &ToolContext,
+        proposal: &ToolProposal,
+    ) -> Result<ToolProposal, ToolError> {
+        self.prepare_proposal(ctx, proposal)
+    }
+
     /// Executes the tool after policy approval has been granted.
     async fn execute(
         &self,
@@ -522,7 +533,7 @@ impl ToolRegistry {
         let tool_opt = self.get(&proposal.tool_name);
 
         let prepared = match &tool_opt {
-            Some(tool) => tool.prepare_proposal(ctx, proposal)?,
+            Some(tool) => tool.prepare_proposal_async(ctx, proposal).await?,
             None => proposal.clone(),
         };
 

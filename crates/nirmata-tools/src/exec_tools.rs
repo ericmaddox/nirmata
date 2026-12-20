@@ -251,6 +251,20 @@ fn drain_probe_pipe(
 
 type ProbeCacheKey = (PathBuf, u64, u128);
 type ProbeCache = std::sync::Mutex<std::collections::HashMap<ProbeCacheKey, bool>>;
+type SandboxProbeCacheKey = (PathBuf, u64, u128, String);
+type SandboxProbeCache = std::sync::Mutex<std::collections::HashMap<SandboxProbeCacheKey, bool>>;
+
+fn sandbox_probe_cache() -> &'static SandboxProbeCache {
+    static CACHE: std::sync::OnceLock<SandboxProbeCache> = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn is_real_sandbox_backend(backend: &str) -> bool {
+    matches!(
+        backend,
+        "macos-seatbelt" | "linux-sandbox" | "windows-appcontainer"
+    )
+}
 
 fn probe_cache_key(path: &Path) -> Option<ProbeCacheKey> {
     let meta = fs::metadata(path).ok()?;
@@ -451,20 +465,87 @@ pub fn resolve_allowed_python_interpreter(
     found.ok_or_else(|| probe_error(explicit_req.as_deref()))
 }
 
-/// Async variant that runs the blocking `--version` probe on Tokio's blocking pool.
-async fn resolve_allowed_python_interpreter_async(
+/// Async variant that runs the `--version` probe inside the enforced OS sandbox
+/// (when available) so any sandbox-blocked launcher or shim fails closed BEFORE
+/// an approval card is ever shown to the user.
+async fn resolve_allowed_python_interpreter_in_sandbox(
     ctx: &ToolContext,
     requested: Option<&str>,
 ) -> Result<PathBuf, ToolError> {
     let (candidates, explicit_req) = allowed_python_interpreter_candidates(ctx, requested)?;
-    let found = tokio::task::spawn_blocking(move || {
-        candidates
-            .into_iter()
-            .find(|canon| probe_python_interpreter(canon))
-    })
-    .await
-    .map_err(|err| ToolError::InvalidArguments(format!("python interpreter probe failed: {err}")))?;
-    found.ok_or_else(|| probe_error(explicit_req.as_deref()))
+    for canon in candidates {
+        if probe_python_interpreter_in_sandbox(ctx, &canon).await {
+            return Ok(canon);
+        }
+    }
+    Err(probe_error(explicit_req.as_deref()))
+}
+
+async fn probe_python_interpreter_in_sandbox(ctx: &ToolContext, path: &Path) -> bool {
+    // 1. Host probe first: rejects known macOS xcrun shims, non-Python binaries,
+    //    and hanging executables quickly (cached per file metadata).
+    let path_owned = path.to_path_buf();
+    let host_ok = tokio::task::spawn_blocking(move || probe_python_interpreter(&path_owned))
+        .await
+        .unwrap_or(false);
+    if !host_ok {
+        return false;
+    }
+
+    // 2. When an enforced sandbox is active, also run `--version` INSIDE the sandbox
+    //    using the same runtime read paths and disabled network so sandbox-blocked
+    //    launchers (e.g. macOS posix_spawn blocks) are caught pre-approval.
+    let SandboxCapability::Enforced { backend } = ctx.sandbox.capability() else {
+        return true;
+    };
+
+    let cache_key = if is_real_sandbox_backend(&backend) {
+        probe_cache_key(path).map(|(p, len, mtime)| (p, len, mtime, backend.clone()))
+    } else {
+        None
+    };
+    if let Some(ref key) = cache_key {
+        if let Ok(guard) = sandbox_probe_cache().lock() {
+            if let Some(&cached) = guard.get(key) {
+                return cached;
+            }
+        }
+    }
+
+    let cwd = fs::canonicalize(&ctx.workspace_root).unwrap_or_else(|_| ctx.workspace_root.clone());
+    let mut allowed_read_paths = canonical_allowed_paths(ctx);
+    allowed_read_paths.extend(interpreter_runtime_read_paths(path));
+
+    let spec = CommandSpec {
+        program: path.to_path_buf(),
+        args: vec!["--version".to_string()],
+        cwd,
+        allowed_read_paths,
+        allowed_write_paths: Vec::new(),
+        env_allowlist: Vec::new(),
+        network: nirmata_sandbox::NetworkMode::Disabled,
+        timeout_ms: 2_000,
+    };
+
+    let sandbox_ok = match ctx.sandbox.run(&spec, ctx.kill_rx.clone()).await {
+        Ok(out) if out.exit_code == 0 && !out.killed => {
+            if is_real_sandbox_backend(&out.sandbox_backend) {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                stdout.contains("Python") || stderr.contains("Python")
+            } else {
+                true
+            }
+        }
+        _ => false,
+    };
+
+    if let Some(key) = cache_key {
+        if let Ok(mut guard) = sandbox_probe_cache().lock() {
+            guard.insert(key, sandbox_ok);
+        }
+    }
+    sandbox_ok
 }
 
 /// Derives read-only runtime directories required by the allowlisted Python interpreter
@@ -774,6 +855,103 @@ impl Tool for ShellTool {
     }
 }
 
+fn prepare_python_proposal_with_interpreter(
+    ctx: &ToolContext,
+    proposal: &ToolProposal,
+    interpreter: PathBuf,
+) -> Result<ToolProposal, ToolError> {
+    let cwd_raw = extract_cwd(ctx, proposal);
+    let canonical_cwd = resolve_and_check_path(
+        &cwd_raw,
+        &ctx.bot_config.permissions.allowed_paths,
+        &ctx.bot_folder_root,
+        false,
+    )
+    .unwrap_or(cwd_raw);
+
+    let interpreter_str = interpreter.to_string_lossy().into_owned();
+    let timeout_ms = extract_python_timeout_ms(proposal);
+    let max_output_bytes = extract_python_max_output_bytes(proposal);
+
+    let script_path_raw = proposal
+        .raw_args
+        .get("script_path")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let code_raw = proposal
+        .raw_args
+        .get("code")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+
+    if script_path_raw.is_some() && code_raw.is_some() {
+        return Err(ToolError::InvalidArguments(
+            "specify either 'code' or 'script_path', not both".to_string(),
+        ));
+    }
+
+    let mut prepared = proposal.clone();
+    let mut bound_args = match prepared.raw_args {
+        serde_json::Value::Object(map) => map,
+        _ => serde_json::Map::new(),
+    };
+    bound_args.insert("interpreter".to_string(), json!(interpreter_str));
+    bound_args.insert("timeout_ms".to_string(), json!(timeout_ms));
+    bound_args.insert("max_output_bytes".to_string(), json!(max_output_bytes));
+
+    let mut resolved_paths = vec![canonical_cwd.clone()];
+
+    let argv = if let Some(sp) = script_path_raw {
+        let anchored = anchor_path(Path::new(sp), &canonical_cwd);
+        let canonical_script = resolve_and_check_path(
+            &anchored,
+            &ctx.bot_config.permissions.allowed_paths,
+            &ctx.bot_folder_root,
+            false,
+        )?;
+        let script_sha256 = compute_file_sha256(&canonical_script)?;
+        bound_args.insert("script_sha256".to_string(), json!(script_sha256));
+        resolved_paths.push(canonical_script.clone());
+
+        let mut cmd = vec![
+            interpreter_str,
+            canonical_script.to_string_lossy().into_owned(),
+        ];
+        if let Some(extra) = proposal.raw_args.get("args").and_then(|v| v.as_array()) {
+            for item in extra {
+                let s = item.as_str().ok_or_else(|| {
+                    ToolError::InvalidArguments(
+                        "all elements of 'args' must be strings".to_string(),
+                    )
+                })?;
+                cmd.push(s.to_string());
+            }
+        }
+        cmd
+    } else if let Some(code) = code_raw {
+        vec![interpreter_str, "-c".to_string(), code.to_string()]
+    } else if let Some(ref existing) = proposal.argv {
+        if existing.is_empty() {
+            return Err(ToolError::InvalidArguments(
+                "'argv' must not be empty".to_string(),
+            ));
+        }
+        existing.clone()
+    } else {
+        return Err(ToolError::InvalidArguments(
+            "missing required parameter 'code' or 'script_path'".to_string(),
+        ));
+    };
+
+    prepared.argv = Some(argv);
+    prepared.raw_args = serde_json::Value::Object(bound_args);
+    if prepared.resolved_paths.is_empty() {
+        prepared.resolved_paths = resolved_paths;
+    }
+    Ok(prepared)
+}
+
 /// Opt-in destructive Python executor strictly requiring an enforced OS sandbox and human approval.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct PythonTool;
@@ -783,7 +961,7 @@ impl Tool for PythonTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "python".to_string(),
-            description: "Opt-in destructive Python execution strictly requiring an enforced OS sandbox, an allowlisted interpreter path, and PolicyEngine human approval. Supports inline 'code' or a workspace-contained 'script_path' (bound by SHA-256 to prevent TOCTOU tampering)."
+            description: "Opt-in destructive Python execution strictly requiring an enforced OS sandbox, an allowlisted interpreter path, and PolicyEngine human approval. Supports inline 'code' or a workspace-contained 'script_path' (bound by SHA-256 to prevent TOCTOU tampering). Only invoke this tool when asked to execute or run Python code — do not invoke it merely to write or display a code block."
                 .to_string(),
             risk_class: RiskClass::Destructive,
             parameters_schema: json!({
@@ -843,102 +1021,26 @@ impl Tool for PythonTool {
         ctx: &ToolContext,
         proposal: &ToolProposal,
     ) -> Result<ToolProposal, ToolError> {
-        let cwd_raw = extract_cwd(ctx, proposal);
-        let canonical_cwd = resolve_and_check_path(
-            &cwd_raw,
-            &ctx.bot_config.permissions.allowed_paths,
-            &ctx.bot_folder_root,
-            false,
-        )
-        .unwrap_or(cwd_raw);
-
         let requested_interp = proposal
             .raw_args
             .get("interpreter")
             .and_then(|v| v.as_str());
         let interpreter = resolve_allowed_python_interpreter(ctx, requested_interp)?;
-        let interpreter_str = interpreter.to_string_lossy().into_owned();
+        prepare_python_proposal_with_interpreter(ctx, proposal, interpreter)
+    }
 
-        let timeout_ms = extract_python_timeout_ms(proposal);
-        let max_output_bytes = extract_python_max_output_bytes(proposal);
-
-        let script_path_raw = proposal
+    async fn prepare_proposal_async(
+        &self,
+        ctx: &ToolContext,
+        proposal: &ToolProposal,
+    ) -> Result<ToolProposal, ToolError> {
+        let requested_interp = proposal
             .raw_args
-            .get("script_path")
-            .and_then(|v| v.as_str())
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        let code_raw = proposal
-            .raw_args
-            .get("code")
-            .and_then(|v| v.as_str())
-            .filter(|s| !s.trim().is_empty());
-
-        if script_path_raw.is_some() && code_raw.is_some() {
-            return Err(ToolError::InvalidArguments(
-                "specify either 'code' or 'script_path', not both".to_string(),
-            ));
-        }
-
-        let mut prepared = proposal.clone();
-        let mut bound_args = match prepared.raw_args {
-            serde_json::Value::Object(map) => map,
-            _ => serde_json::Map::new(),
-        };
-        bound_args.insert("interpreter".to_string(), json!(interpreter_str));
-        bound_args.insert("timeout_ms".to_string(), json!(timeout_ms));
-        bound_args.insert("max_output_bytes".to_string(), json!(max_output_bytes));
-
-        let mut resolved_paths = vec![canonical_cwd.clone()];
-
-        let argv = if let Some(sp) = script_path_raw {
-            let anchored = anchor_path(Path::new(sp), &canonical_cwd);
-            let canonical_script = resolve_and_check_path(
-                &anchored,
-                &ctx.bot_config.permissions.allowed_paths,
-                &ctx.bot_folder_root,
-                false,
-            )?;
-            let script_sha256 = compute_file_sha256(&canonical_script)?;
-            bound_args.insert("script_sha256".to_string(), json!(script_sha256));
-            resolved_paths.push(canonical_script.clone());
-
-            let mut cmd = vec![
-                interpreter_str,
-                canonical_script.to_string_lossy().into_owned(),
-            ];
-            if let Some(extra) = proposal.raw_args.get("args").and_then(|v| v.as_array()) {
-                for item in extra {
-                    let s = item.as_str().ok_or_else(|| {
-                        ToolError::InvalidArguments(
-                            "all elements of 'args' must be strings".to_string(),
-                        )
-                    })?;
-                    cmd.push(s.to_string());
-                }
-            }
-            cmd
-        } else if let Some(code) = code_raw {
-            vec![interpreter_str, "-c".to_string(), code.to_string()]
-        } else if let Some(ref existing) = proposal.argv {
-            if existing.is_empty() {
-                return Err(ToolError::InvalidArguments(
-                    "'argv' must not be empty".to_string(),
-                ));
-            }
-            existing.clone()
-        } else {
-            return Err(ToolError::InvalidArguments(
-                "missing required parameter 'code' or 'script_path'".to_string(),
-            ));
-        };
-
-        prepared.argv = Some(argv);
-        prepared.raw_args = serde_json::Value::Object(bound_args);
-        if prepared.resolved_paths.is_empty() {
-            prepared.resolved_paths = resolved_paths;
-        }
-        Ok(prepared)
+            .get("interpreter")
+            .and_then(|v| v.as_str());
+        let interpreter =
+            resolve_allowed_python_interpreter_in_sandbox(ctx, requested_interp).await?;
+        prepare_python_proposal_with_interpreter(ctx, proposal, interpreter)
     }
 
     async fn execute(
@@ -962,7 +1064,8 @@ impl Tool for PythonTool {
             .get("interpreter")
             .and_then(|v| v.as_str())
             .or_else(|| argv.first().map(String::as_str));
-        let interpreter = resolve_allowed_python_interpreter_async(ctx, requested_interp).await?;
+        let interpreter =
+            resolve_allowed_python_interpreter_in_sandbox(ctx, requested_interp).await?;
 
         // Mandatory TOCTOU defense: if executing a script file, verify its SHA-256 still
         // matches the digest bound to the approval token before launching the sandbox.
@@ -1147,5 +1250,93 @@ mod tests {
         fs::write(&stderr_ver, "#!/bin/sh\necho 'Python 3.12.0' >&2\n").unwrap();
         fs::set_permissions(&stderr_ver, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(probe_python_interpreter(&stderr_ver));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn sandboxed_probe_rejects_interpreter_blocked_inside_sandbox_pre_approval() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::Arc;
+
+        struct BlockingSandbox;
+
+        #[async_trait]
+        impl nirmata_sandbox::SandboxBackend for BlockingSandbox {
+            fn name(&self) -> &'static str {
+                "blocking-test-sandbox"
+            }
+            fn capability(&self) -> SandboxCapability {
+                SandboxCapability::Enforced {
+                    backend: self.name().to_string(),
+                }
+            }
+            async fn run(
+                &self,
+                _spec: &CommandSpec,
+                _kill_rx: tokio::sync::watch::Receiver<bool>,
+            ) -> Result<SandboxOutput, nirmata_sandbox::SandboxError> {
+                Ok(SandboxOutput {
+                    exit_code: 1,
+                    stdout: Vec::new(),
+                    stderr: b"posix_spawn: sandbox blocked".to_vec(),
+                    killed: false,
+                    sandbox_backend: self.name().to_string(),
+                })
+            }
+        }
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let fake_py = dir.path().join("good_on_host_python");
+        fs::write(&fake_py, "#!/bin/sh\necho 'Python 3.13.0'\n").unwrap();
+        fs::set_permissions(&fake_py, fs::Permissions::from_mode(0o755)).unwrap();
+        // Passes host probe...
+        assert!(probe_python_interpreter(&fake_py));
+
+        let mut bot_cfg = nirmata_core::BotConfig::from_toml_str(
+            r#"
+[bot]
+id = "forge"
+name = "Forge"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:3b"
+
+[permissions]
+profile = "workspace_writer"
+"#,
+        )
+        .unwrap();
+        bot_cfg.tools.enabled = vec!["python".to_string()];
+        bot_cfg.permissions.allowed_paths = vec![ws.clone()];
+        bot_cfg.permissions.allowed_interpreters = vec![fake_py.clone()];
+
+        let (_tx, kill_rx) = tokio::sync::watch::channel(false);
+        let ctx = ToolContext::new(
+            bot_cfg,
+            dir.path().to_path_buf(),
+            ws,
+            Arc::new(nirmata_policy::PolicyEngine::new()),
+            Arc::new(BlockingSandbox),
+            kill_rx,
+        );
+        let registry = crate::ToolRegistry::with_default_tools();
+        let proposal = ToolProposal {
+            tool_name: "python".to_string(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: json!({ "code": "print('hi')" }),
+            is_repaired: false,
+        };
+        // ...but fails closed BEFORE approval because the sandbox probe exited 1.
+        let err = registry
+            .execute(&ctx, &proposal, None)
+            .await
+            .expect_err("sandbox-blocked interpreter must fail pre-approval");
+        assert!(matches!(err, ToolError::InvalidArguments(_)));
     }
 }
