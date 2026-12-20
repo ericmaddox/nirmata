@@ -709,6 +709,27 @@ async fn drive_agent_loop(
         // Collect available workers before locking `bot_arc` to avoid nested bot mutex locks.
         let available_workers = collect_available_workers(&state, bot_id);
 
+        // Probe Ollama's reported model context window outside the bot lock (cached per base URL + model).
+        let ollama_model_ctx = {
+            let probe_target = {
+                let bot = bot_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                if bot.folder.config.model.provider == ProviderKind::Ollama {
+                    Some(bot.folder.config.effective_model().to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(model_name) = probe_target {
+                let base_url = crate::onboarding::resolve_ollama_base_url();
+                nirmata_model::ollama::cached_model_context_length(&base_url, None, &model_name)
+                    .await
+            } else {
+                None
+            }
+        };
+
         let (chat_req, steps_after_record) = {
             let mut bot = bot_arc
                 .lock()
@@ -759,6 +780,28 @@ async fn drive_agent_loop(
                     });
                 }
                 _ => {}
+            }
+
+            // Recompute context budget from configured max_context_tokens every turn (clamped down
+            // for Ollama when /api/show reports a smaller window, restored when switching to a
+            // larger model or non-Ollama provider) so compaction fires before silent truncation
+            // without permanently locking the budget downward.
+            let configured_max_ctx = bot.folder.config.model.max_context_tokens;
+            let (target_budget_ctx, effective_num_ctx) = resolve_turn_context_budget(
+                bot.folder.config.model.provider,
+                configured_max_ctx,
+                ollama_model_ctx,
+            );
+            if target_budget_ctx != bot.context_budget.max_context_tokens {
+                tracing::info!(
+                    bot_id = %bot_id,
+                    previous_max_ctx = bot.context_budget.max_context_tokens,
+                    configured_max_ctx = configured_max_ctx,
+                    effective_max_ctx = target_budget_ctx,
+                    "updating bot context budget for active model window"
+                );
+                bot.context_budget.max_context_tokens = target_budget_ctx;
+                bot.workbench.max_context_tokens = target_budget_ctx;
             }
 
             // Compact conversation history if context budget >= 80%.
@@ -813,8 +856,8 @@ async fn drive_agent_loop(
             }
             // Pin the bot's context window explicitly: without it Ollama loads its server
             // default (4096 tokens) and silently truncates longer prompts.
-            if bot.folder.config.model.provider == ProviderKind::Ollama {
-                req.num_ctx = Some(bot.folder.config.model.max_context_tokens);
+            if let Some(num_ctx) = effective_num_ctx {
+                req.num_ctx = Some(num_ctx);
             }
 
             (req, bot.loop_breaker.steps_taken())
@@ -3100,6 +3143,20 @@ fn resolve_handoff_allowed_path(workspace_root: &Path, raw: &str) -> PathBuf {
     workspace_root.join(pb)
 }
 
+fn resolve_turn_context_budget(
+    provider: ProviderKind,
+    configured_max_ctx: usize,
+    ollama_reported_ctx: Option<usize>,
+) -> (usize, Option<usize>) {
+    if provider == ProviderKind::Ollama {
+        let clamped =
+            nirmata_model::ollama::clamp_context_window(configured_max_ctx, ollama_reported_ctx);
+        (clamped, Some(clamped))
+    } else {
+        (configured_max_ctx, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3710,5 +3767,39 @@ allowed_paths = ["{ws_escaped}"]
             None
         );
         assert_eq!(detect_raw_tool_call_summary(""), None);
+    }
+
+    #[test]
+    fn ollama_context_clamp_triggers_compaction_and_restores_on_model_swap() {
+        let mut budget = nirmata_model::ContextBudget::new(32_768);
+        budget.record_usage(&nirmata_model::TokenUsage {
+            prompt_tokens: 7_000,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 7_000,
+        });
+        assert!(!budget.needs_compaction());
+
+        // 8K Ollama model clamps budget down and triggers compaction (7000 >= 80% of 8192).
+        let (clamped_budget, clamped_num_ctx) =
+            resolve_turn_context_budget(ProviderKind::Ollama, 32_768, Some(8_192));
+        assert_eq!(clamped_budget, 8_192);
+        assert_eq!(clamped_num_ctx, Some(8_192));
+        budget.max_context_tokens = clamped_budget;
+        assert!(budget.needs_compaction());
+
+        // Switching to a 128K Ollama model restores the full configured budget (32K).
+        let (restored_budget, restored_num_ctx) =
+            resolve_turn_context_budget(ProviderKind::Ollama, 32_768, Some(131_072));
+        assert_eq!(restored_budget, 32_768);
+        assert_eq!(restored_num_ctx, Some(32_768));
+        budget.max_context_tokens = restored_budget;
+        assert!(!budget.needs_compaction());
+
+        // Switching to a non-Ollama provider also restores the configured budget and omits num_ctx.
+        let (cloud_budget, cloud_num_ctx) =
+            resolve_turn_context_budget(ProviderKind::OpenAi, 64_000, Some(8_192));
+        assert_eq!(cloud_budget, 64_000);
+        assert_eq!(cloud_num_ctx, None);
     }
 }
