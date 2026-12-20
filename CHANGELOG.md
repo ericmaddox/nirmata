@@ -2,6 +2,13 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.0.1] - 2026-12-20
+
+### Fixed
+- **Evidence-Backed `Verified` Handoffs (PR #29)**: When a delegated handoff includes an action tool in `tool_scope` (`python`, `shell`, `argv_exec`, `file_write`, `file_edit`, `browser_control`) and the worker replies without executing any scoped tool, the daemon now injects one bounded nudge and fails closed (`HandoffStatus::Failed`, never `Verified`) if zero tool executions occurred.
+- **Clean Transcript Bubbles (PR #29)**: Stripped raw extracted tool-call JSON from `msg.content` once promoted to `msg.tool_calls`, eliminating duplicate debug JSON blocks above `"Worked for Xs"` while preserving full arguments in `ToolCard` and the audit tape.
+- **Tool-First `required_fields` & Coordinator Guidance (PR #29)**: Updated the `required_fields` worker prompt suffix to require tool execution before JSON formatting and guided Coordinator to omit `required_fields` unless structured JSON was explicitly requested.
+
 ## [1.0.0] - 2026-12-20
 
 First stable production release of Nirmata across macOS, Windows, and Linux.
