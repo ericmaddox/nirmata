@@ -266,6 +266,14 @@ export function ToolCardView({
               {handoff.evidenceTapeRef}
             </span>
           )}
+          {card.auto_approved && (
+            <span
+              className="tool-badge tool-badge-turbo mono"
+              title="Automatically approved under Turbo mode inside the OS sandbox"
+            >
+              Turbo
+            </span>
+          )}
           {badge && <span className={`tool-badge ${badgeTone}`}>{badge}</span>}
           {card.exit_code !== null && card.exit_code !== 0 && (
             <span className="tool-meta-err mono tabular">

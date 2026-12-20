@@ -1,4 +1,5 @@
 import type {
+  ApprovalMode,
   BotKillResponse,
   BotMcpResponse,
   BotMemoryResponse,
@@ -32,6 +33,7 @@ import type {
   ProviderKind,
   ProvidersStatusResponse,
   RollbackSnapshotResponse,
+  SetApprovalModeResponse,
   ToggleSkillResponse,
   TurnResult,
   UpdateBotModelRequest,
@@ -167,6 +169,20 @@ export class DaemonApiClient {
       `/api/bots/${encodeURIComponent(botId)}/taint/clear`,
       {
         method: "POST",
+      },
+    );
+  }
+
+  setApprovalMode(
+    botId: string,
+    approvalMode: ApprovalMode,
+  ): Promise<SetApprovalModeResponse> {
+    return requestJson<SetApprovalModeResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/approval-mode`,
+      {
+        method: "POST",
+        body: JSON.stringify({ approval_mode: approvalMode }),
       },
     );
   }

@@ -5617,3 +5617,153 @@ async fn delegated_handoff_isolates_worker_prompt_and_syncs_chained_approvals() 
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn turbo_mode_auto_approves_ask_inside_sandbox_and_keeps_hard_denies() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["shell", "file_write"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // 1. Under Turbo, Forge's `shell` (Ask) executes automatically inside sandbox.
+        ScriptedResponse::tool_call("tc-turbo-sh", "shell", r#"{"command":"echo turbo"}"#),
+        // 2. Under Turbo, Forge's traversal write (Deny) MUST still be hard-denied.
+        ScriptedResponse::tool_call(
+            "tc-turbo-esc",
+            "file_write",
+            r#"{"path":"../escape.txt","content":"nope"}"#,
+        ),
+        ScriptedResponse::text("Turbo shell ran; escape write was denied."),
+        // 3. Under Turbo, Lead bot proposing `shell` (Deny) MUST still be hard-denied.
+        ScriptedResponse::tool_call("tc-lead-sh", "shell", r#"{"command":"echo bad"}"#),
+        ScriptedResponse::text("Shell is denied for lead bot."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Default mode is strictly `ask` (fail-closed).
+    let initial: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(initial.approval_mode, nirmata_daemon::state::ApprovalMode::Ask);
+
+    // Enable Turbo mode on Forge and Coordinator.
+    for id in ["forge", "coordinator"] {
+        let resp = http
+            .post(format!("{base}/api/bots/{id}/approval-mode"))
+            .json(&json!({ "approval_mode": "turbo" }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    }
+
+    let forge_turn: TurnResult = http
+        .post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "run echo turbo then try escape" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(forge_turn, TurnResult::Completed { .. }));
+
+    let forge_after: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(forge_after.approval_mode, nirmata_daemon::state::ApprovalMode::Turbo);
+
+    let sh_card = forge_after
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "shell")
+        .expect("shell card present");
+    assert_eq!(sh_card.status, "completed");
+    assert!(sh_card.auto_approved, "Turbo-approved card must set auto_approved=true");
+
+    let esc_card = forge_after
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "file_write")
+        .expect("escape write card present");
+    assert_eq!(esc_card.status, "denied", "Turbo must never bypass hard Deny");
+
+    // Confirm audit tape records `auto: true, mode: "turbo"`.
+    let forge_arc = state.get_bot("forge").unwrap();
+    let has_turbo_tape = forge_arc.lock().unwrap().tape.events().iter().any(|e| {
+        e.event_type == nirmata_core::TapeEventType::ToolApproved
+            && e.payload.get("auto").and_then(|v| v.as_bool()) == Some(true)
+            && e.payload.get("mode").and_then(|v| v.as_str()) == Some("turbo")
+    });
+    assert!(has_turbo_tape, "Turbo auto-approval must be logged on audit tape");
+
+    // Lead bot still cannot run `shell` even in Turbo mode.
+    let lead_turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "try shell" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(lead_turn, TurnResult::Completed { .. }));
+    let lead_after: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        lead_after
+            .tool_cards
+            .iter()
+            .any(|c| c.tool_name == "shell" && c.status == "denied"),
+        "Lead bot must still be denied shell in Turbo mode"
+    );
+
+    server_handle.abort();
+}

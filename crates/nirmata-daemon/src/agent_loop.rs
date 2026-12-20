@@ -602,6 +602,7 @@ pub async fn resolve_approval(
             &record.approval.tool_name,
             &record.approval.raw_args,
             record.approval.is_repaired,
+            false,
             exec_res,
             &mut collected_changed_files,
         )?;
@@ -634,6 +635,7 @@ pub async fn resolve_approval(
             completed_at_ms: Some(now_ms),
             is_repaired: record.approval.is_repaired,
             tool_call_id: Some(record.tool_call_id.clone()),
+            auto_approved: false,
         };
         let tool_msg =
             ChatMessage::tool_result(&record.tool_call_id, &record.approval.tool_name, &denial_msg);
@@ -966,9 +968,12 @@ async fn drive_agent_loop(
                         effective_enabled_tools(&bot, tool_scope_override.as_deref());
                     if let Some(extracted) = extract_content_tool_call(content, &allowed_names) {
                         tool_calls.push(extracted);
-                        msg.tool_calls = Some(tool_calls.clone());
                     }
                 }
+            }
+            if !tool_calls.is_empty() {
+                repair_turn_tool_call_ids(&mut tool_calls, &run_id);
+                msg.tool_calls = Some(tool_calls.clone());
             }
             bot.messages.push(msg.clone());
             bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
@@ -1017,7 +1022,74 @@ async fn drive_agent_loop(
         )
         .await?
         {
+            if matches!(early_return, TurnResult::Halted { .. }) {
+                if let Ok(mut bot) = bot_arc.lock() {
+                    close_open_tool_call_tail(
+                        &mut bot.messages,
+                        "Turn halted before this tool call executed.",
+                    );
+                }
+            }
             return Ok(early_return);
+        }
+    }
+}
+
+/// Ensures every [`ToolCall`] in a single assistant turn has a non-empty, unique ID
+/// while preserving `CONTENT_REPAIRED_CALL_PREFIX` / `CONTENT_EXTRACTED_CALL_PREFIX` semantics.
+fn repair_turn_tool_call_ids(tool_calls: &mut [ToolCall], run_id: &str) {
+    let mut seen = std::collections::HashSet::with_capacity(tool_calls.len());
+    for (idx, tc) in tool_calls.iter_mut().enumerate() {
+        if tc.id.trim().is_empty() {
+            tc.id = format!("call-{}-{idx}", &run_id[..run_id.len().min(8)]);
+        }
+        if !seen.insert(tc.id.clone()) {
+            let base = tc.id.clone();
+            let mut n = 1usize;
+            loop {
+                let candidate = format!("{base}-{n}");
+                if seen.insert(candidate.clone()) {
+                    tc.id = candidate;
+                    break;
+                }
+                n += 1;
+            }
+        }
+    }
+}
+
+/// Closes any unanswered `tool_calls` on the most recent assistant message with synthetic
+/// `Role::Tool` results so subsequent turns never violate `assistant(tool_calls) -> tool* -> user`
+/// alternation (mirroring Hermes Agent's `close_interrupted_tool_sequence`).
+fn close_open_tool_call_tail(messages: &mut Vec<ChatMessage>, reason: &str) {
+    let Some(last_asst_idx) = messages.iter().rposition(|m| m.role == Role::Assistant) else {
+        return;
+    };
+    let Some(calls) = messages[last_asst_idx].tool_calls.clone() else {
+        return;
+    };
+    if calls.is_empty() {
+        return;
+    }
+    let answered: std::collections::HashSet<&str> = messages[last_asst_idx + 1..]
+        .iter()
+        .filter(|m| m.role == Role::Tool)
+        .filter_map(|m| m.tool_call_id.as_deref())
+        .collect();
+    let missing: Vec<ChatMessage> = calls
+        .into_iter()
+        .filter(|tc| !answered.contains(tc.id.as_str()))
+        .map(|tc| ChatMessage::tool_result(tc.id, tc.function.name, reason))
+        .collect();
+    if !missing.is_empty() {
+        // Insert right after existing tool responses for this assistant turn so any final
+        // assistant summary message stays at the end.
+        let mut insert_at = last_asst_idx + 1;
+        while insert_at < messages.len() && messages[insert_at].role == Role::Tool {
+            insert_at += 1;
+        }
+        for (offset, msg) in missing.into_iter().enumerate() {
+            messages.insert(insert_at + offset, msg);
         }
     }
 }
@@ -1123,6 +1195,7 @@ async fn process_tool_calls(
                 completed_at_ms: Some(now_ms),
                 is_repaired: false,
                 tool_call_id: Some(tc.id.clone()),
+                auto_approved: false,
             };
             let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
             {
@@ -1174,6 +1247,7 @@ async fn process_tool_calls(
                     completed_at_ms: Some(now_ms),
                     is_repaired: false,
                     tool_call_id: Some(tc.id.clone()),
+                    auto_approved: false,
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &err_str);
                 {
@@ -1242,6 +1316,7 @@ async fn process_tool_calls(
             completed_at_ms: None,
             is_repaired: was_repaired,
             tool_call_id: Some(tc.id.clone()),
+            auto_approved: false,
         };
 
         {
@@ -1304,6 +1379,7 @@ async fn process_tool_calls(
                     completed_at_ms: Some(now_epoch_ms()),
                     is_repaired: was_repaired,
                     tool_call_id: Some(tc.id.clone()),
+                    auto_approved: false,
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &prompt_injection);
                 {
@@ -1341,6 +1417,7 @@ async fn process_tool_calls(
                     completed_at_ms: Some(now_epoch_ms()),
                     is_repaired: was_repaired,
                     tool_call_id: Some(tc.id.clone()),
+                    auto_approved: false,
                 };
                 let tool_msg = ChatMessage::tool_result(&tc.id, &tool_name, &summary);
                 let assistant_msg = ChatMessage::assistant(&summary);
@@ -1436,6 +1513,7 @@ async fn process_tool_calls(
                 completed_at_ms: Some(now_epoch_ms()),
                 is_repaired: was_repaired,
                 tool_call_id: Some(tc.id.clone()),
+                auto_approved: false,
             };
 
             {
@@ -1564,6 +1642,66 @@ async fn process_tool_calls(
                 approval_token,
                 reason,
             }) => {
+                // Turbo mode auto-approves `PolicyDecision::Ask` (never `Deny`) inside the
+                // enforced OS sandbox while preserving exact single-use token binding, TOCTOU
+                // SHA-256 verification, and full audit-tape provenance. Overnight mode stays
+                // conservative and always holds destructive/external actions for human review.
+                let is_turbo = !overnight_mode
+                    && bot_arc
+                        .lock()
+                        .ok()
+                        .is_some_and(|b| b.approval_mode == crate::state::ApprovalMode::Turbo);
+                if is_turbo && state.policy_engine.approvals().approve(&approval_token).is_ok() {
+                    if let Ok(mut bot) = bot_arc.lock() {
+                        let _ = bot.log_tape(
+                            TapeEventType::ToolApproved,
+                            json!({
+                                "token_id": approval_token,
+                                "tool_name": tool_name,
+                                "is_repaired": was_repaired,
+                                "auto": true,
+                                "mode": "turbo",
+                                "reason": reason,
+                            }),
+                            &secret_refs,
+                        );
+                    }
+                    let auto_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
+                        execute_handoff_tool_proposal(
+                            state,
+                            bot_id,
+                            &ctx,
+                            &prepared_proposal,
+                            Some(&approval_token),
+                            is_delegated,
+                            Some(&card_id),
+                            Some(&tc.id),
+                        )
+                        .await
+                    } else {
+                        state
+                            .tool_registry
+                            .execute(&ctx, &prepared_proposal, Some(&approval_token))
+                            .await
+                    };
+                    if let Some(halted) = handle_tool_execution_result(
+                        state,
+                        bot_id,
+                        run_id,
+                        &tc.id,
+                        &card_id,
+                        &tool_name,
+                        &parsed_args,
+                        was_repaired,
+                        true,
+                        auto_res,
+                        collected_changed_files,
+                    )? {
+                        return Ok(Some(halted));
+                    }
+                    continue;
+                }
+
                 let waiting_card = ToolCard {
                     id: card_id.clone(),
                     tool_name: tool_name.clone(),
@@ -1578,6 +1716,7 @@ async fn process_tool_calls(
                     completed_at_ms: Some(now_epoch_ms()),
                     is_repaired: was_repaired,
                     tool_call_id: Some(tc.id.clone()),
+                    auto_approved: false,
                 };
                 let next_status = if overnight_mode {
                     BotStatus::Paused
@@ -1681,6 +1820,7 @@ async fn process_tool_calls(
                     &tool_name,
                     &parsed_args,
                     was_repaired,
+                    false,
                     other,
                     collected_changed_files,
                 )? {
@@ -1705,6 +1845,7 @@ fn handle_tool_execution_result(
     tool_name: &str,
     args: &serde_json::Value,
     is_repaired: bool,
+    auto_approved: bool,
     exec_res: Result<ToolExecutionOutcome, nirmata_tools::ToolError>,
     collected_changed_files: &mut Vec<ChangedFile>,
 ) -> Result<Option<TurnResult>, DaemonError> {
@@ -1732,6 +1873,7 @@ fn handle_tool_execution_result(
                 completed_at_ms: Some(now_epoch_ms()),
                 is_repaired,
                 tool_call_id: Some(tool_call_id.to_string()),
+                auto_approved,
             };
             let tool_msg = ChatMessage::tool_result(
                 tool_call_id,
@@ -1852,6 +1994,7 @@ fn handle_tool_execution_result(
                 completed_at_ms: Some(now_epoch_ms()),
                 is_repaired,
                 tool_call_id: Some(tool_call_id.to_string()),
+                auto_approved,
             };
             let tool_msg = ChatMessage::tool_result(
                 tool_call_id,
@@ -1971,6 +2114,7 @@ fn handle_tool_execution_result(
                             completed_at_ms: Some(now_epoch_ms()),
                             is_repaired,
                             tool_call_id: Some(tool_call_id.to_string()),
+                            auto_approved,
                         };
                         let merged_card = {
                             let mut bot = bot_arc.lock().map_err(|_| {
@@ -2004,6 +2148,7 @@ fn handle_tool_execution_result(
                 tool_name,
                 args,
                 is_repaired,
+                auto_approved,
                 output,
                 &secret_refs,
                 collected_changed_files,
@@ -2057,6 +2202,7 @@ fn handle_tool_execution_result(
                 tool_name,
                 args,
                 is_repaired,
+                auto_approved,
                 output,
                 &secret_refs,
                 collected_changed_files,
@@ -2075,6 +2221,7 @@ fn record_executed_output(
     tool_name: &str,
     args: &serde_json::Value,
     is_repaired: bool,
+    auto_approved: bool,
     output: ToolOutput,
     secret_refs: &[&str],
     collected_changed_files: &mut Vec<ChangedFile>,
@@ -2107,6 +2254,7 @@ fn record_executed_output(
         completed_at_ms: Some(now_epoch_ms()),
         is_repaired,
         tool_call_id: Some(tool_call_id.to_string()),
+        auto_approved,
     };
 
     let tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &output.output);

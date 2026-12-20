@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use tracing::warn;
 
 use crate::error::DaemonError;
-use crate::state::{ToolCard, WorkbenchState};
+use crate::state::{ApprovalMode, ToolCard, WorkbenchState};
 
 /// Current on-disk schema version for `memory/session.json`.
 pub const SESSION_SCHEMA_VERSION: u32 = 1;
@@ -54,6 +54,9 @@ pub struct PersistedBotSession {
     /// Number of daily actions counted in this session.
     #[serde(default)]
     pub daily_actions: u32,
+    /// Interactive approval mode (`ask` default or `turbo`).
+    #[serde(default)]
+    pub approval_mode: ApprovalMode,
 }
 
 /// Returns the canonical path to `<memory_dir>/session.json`.
@@ -193,11 +196,13 @@ mod tests {
                 completed_at_ms: None,
                 is_repaired: false,
                 tool_call_id: None,
+                auto_approved: false,
             }],
             workbench: WorkbenchState::new(131_072),
             loaded_skills: loaded,
             taint_state: taint,
             daily_actions: 4,
+            approval_mode: ApprovalMode::Ask,
         }
     }
 

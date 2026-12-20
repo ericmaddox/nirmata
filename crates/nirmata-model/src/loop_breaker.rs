@@ -113,6 +113,57 @@ pub fn canonical_args_fingerprint(value: &Value) -> String {
     serde_json::to_string(&canonicalize(value)).unwrap_or_default()
 }
 
+/// Computes a deterministic semantic fingerprint for a tool invocation used by
+/// [`LoopBreaker::record_successful_call`] and [`LoopBreaker::check_repeated_success`].
+///
+/// - For `handoff`, ignores cosmetic `claims_to_verify` churn and keys on `(to_bot, assignment)`.
+/// - For `python`, ignores daemon/prepare-injected keys (`interpreter`, `timeout_ms`,
+///   `max_output_bytes`, `script_sha256`) so post-approval calls match subsequent model proposals.
+/// - For all other tools, falls back to [`canonical_args_fingerprint`].
+#[must_use]
+pub fn canonical_call_fingerprint(tool_name: &str, args: &Value) -> String {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    if tool == "handoff" {
+        let to_bot = args
+            .get("to_bot")
+            .and_then(Value::as_str)
+            .map(|s| s.trim().to_ascii_lowercase())
+            .unwrap_or_default();
+        let assignment = args
+            .get("assignment")
+            .and_then(Value::as_str)
+            .map(|s| {
+                s.split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .to_ascii_lowercase()
+            })
+            .unwrap_or_default();
+        if !to_bot.is_empty() && !assignment.is_empty() {
+            return format!(
+                "{{\"assignment\":{},\"to_bot\":{}}}",
+                serde_json::to_string(&assignment).unwrap_or_default(),
+                serde_json::to_string(&to_bot).unwrap_or_default()
+            );
+        }
+    } else if tool == "python" {
+        if let Some(map) = args.as_object() {
+            let mut filtered = serde_json::Map::new();
+            for (k, v) in map {
+                if matches!(
+                    k.as_str(),
+                    "interpreter" | "timeout_ms" | "max_output_bytes" | "script_sha256"
+                ) {
+                    continue;
+                }
+                filtered.insert(k.clone(), v.clone());
+            }
+            return canonical_args_fingerprint(&Value::Object(filtered));
+        }
+    }
+    canonical_args_fingerprint(args)
+}
+
 /// Normalizes an error string into a stable fingerprint for duplicate-failure detection.
 #[must_use]
 pub fn fingerprint_error(error: &str) -> String {
@@ -231,7 +282,7 @@ impl LoopBreaker {
         self.record_success();
         let sig = SuccessCallSignature {
             tool_name: tool_name.trim().to_ascii_lowercase(),
-            args_fingerprint: canonical_args_fingerprint(args),
+            args_fingerprint: canonical_call_fingerprint(tool_name, args),
         };
         self.completed_success_calls.insert(sig);
     }
@@ -243,7 +294,7 @@ impl LoopBreaker {
     pub fn check_repeated_success(&mut self, tool_name: &str, args: &Value) -> LoopAction {
         let sig = SuccessCallSignature {
             tool_name: tool_name.trim().to_ascii_lowercase(),
-            args_fingerprint: canonical_args_fingerprint(args),
+            args_fingerprint: canonical_call_fingerprint(tool_name, args),
         };
         if !self.completed_success_calls.contains(&sig) {
             return LoopAction::Continue;
@@ -474,5 +525,42 @@ mod tests {
                 repeat_count: 2,
             }
         );
+    }
+
+    #[test]
+    fn canonical_call_fingerprint_handles_handoff_claims_churn_and_python_injected_keys() {
+        let mut lb = LoopBreaker::new(10, 2);
+
+        // Handoff: varying `claims_to_verify` on same (to_bot, assignment) is detected as repeat.
+        let h1 = serde_json::json!({
+            "to_bot": "forge",
+            "assignment": "Create a hello world Python code block",
+            "claims_to_verify": ["claim A"]
+        });
+        let h2 = serde_json::json!({
+            "to_bot": "FORGE",
+            "assignment": "  create a   hello world python code block ",
+            "claims_to_verify": ["claim B", "claim C"]
+        });
+        lb.record_successful_call("handoff", &h1);
+        assert!(matches!(
+            lb.check_repeated_success("handoff", &h2),
+            LoopAction::RepeatSuccessNudge { .. }
+        ));
+
+        // Python: post-approval prepared raw_args (with injected keys) matches model's raw call.
+        let mut lb_py = LoopBreaker::new(10, 2);
+        let py_prepared = serde_json::json!({
+            "code": "print('Hello')",
+            "interpreter": "/Library/Frameworks/Python.framework/Versions/3.13/bin/python3.13",
+            "timeout_ms": 15000,
+            "max_output_bytes": 65536
+        });
+        let py_raw = serde_json::json!({ "code": "print('Hello')" });
+        lb_py.record_successful_call("python", &py_prepared);
+        assert!(matches!(
+            lb_py.check_repeated_success("python", &py_raw),
+            LoopAction::RepeatSuccessNudge { .. }
+        ));
     }
 }

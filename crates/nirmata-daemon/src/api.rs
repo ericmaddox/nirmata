@@ -94,6 +94,9 @@ pub struct BotSummary {
     pub daily_action_cap: u32,
     /// Current session taint state.
     pub taint_state: TaintState,
+    /// Current interactive approval mode (`ask` | `turbo`).
+    #[serde(default)]
+    pub approval_mode: crate::state::ApprovalMode,
 }
 
 /// Request body for `POST /api/bots` to scaffold, validate, and hot-load a new bot.
@@ -210,6 +213,25 @@ pub struct BotSessionResponse {
     pub daily_actions: u32,
     /// Current session taint state (`clean` or `tainted` with bounded source history).
     pub taint_state: TaintState,
+    /// Current interactive approval mode (`ask` | `turbo`).
+    #[serde(default)]
+    pub approval_mode: crate::state::ApprovalMode,
+}
+
+/// Request body for `POST /api/bots/{id}/approval-mode`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetApprovalModeRequest {
+    /// Desired interactive approval mode (`ask` or `turbo`).
+    pub approval_mode: crate::state::ApprovalMode,
+}
+
+/// Response returned by `POST /api/bots/{id}/approval-mode`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetApprovalModeResponse {
+    /// Bot identifier.
+    pub bot_id: String,
+    /// Active interactive approval mode.
+    pub approval_mode: crate::state::ApprovalMode,
 }
 
 /// Response returned by `POST /api/bots/{id}/taint/clear`.
@@ -817,6 +839,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/approvals/{token}/deny", post(deny_handler))
         .route("/api/bots/{id}/kill", post(kill_bot_handler))
         .route("/api/bots/{id}/reset", post(reset_bot_handler))
+        .route("/api/bots/{id}/approval-mode", post(set_approval_mode_handler))
         .route("/api/kill-all", post(kill_all_handler))
         .route("/api/reset-all", post(reset_all_handler))
         .route("/api/bots/{id}/tape", get(tape_handler))
@@ -977,6 +1000,7 @@ async fn list_bots_handler(
             daily_actions: bot.daily_actions,
             daily_action_cap: bot.folder.config.budgets.daily_action_cap,
             taint_state: bot.taint_state.clone(),
+            approval_mode: bot.approval_mode,
         });
     }
     summaries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1183,6 +1207,7 @@ async fn create_bot_handler(
             daily_actions: bot.daily_actions,
             daily_action_cap: bot.folder.config.budgets.daily_action_cap,
             taint_state: bot.taint_state.clone(),
+            approval_mode: bot.approval_mode,
         }
     };
 
@@ -1238,6 +1263,41 @@ async fn session_handler(
         pending_approvals,
         daily_actions: bot.daily_actions,
         taint_state: bot.taint_state.clone(),
+        approval_mode: bot.approval_mode,
+    }))
+}
+
+async fn set_approval_mode_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SetApprovalModeRequest>,
+) -> Result<Json<SetApprovalModeResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let mode = req.approval_mode;
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.approval_mode = mode;
+        let _ = bot.log_tape(
+            nirmata_core::TapeEventType::PolicyEvaluated,
+            json!({
+                "event": "approval_mode_changed",
+                "approval_mode": mode,
+            }),
+            &secret_refs,
+        );
+    }
+    state.emit(DaemonEvent::ApprovalModeChanged {
+        bot_id: id.clone(),
+        approval_mode: mode,
+    });
+    state.persist_bot_session(&id);
+    Ok(Json(SetApprovalModeResponse {
+        bot_id: id,
+        approval_mode: mode,
     }))
 }
 

@@ -12,6 +12,13 @@ export type BotStatus =
   | "paused"
   | "killed";
 
+export type ApprovalMode = "ask" | "turbo";
+
+export interface SetApprovalModeResponse {
+  bot_id: string;
+  approval_mode: ApprovalMode;
+}
+
 export type PermissionProfile =
   | "read_only"
   | "workspace_writer"
@@ -111,6 +118,7 @@ export interface BotSummary {
   daily_actions: number;
   daily_action_cap: number;
   taint_state: TaintState;
+  approval_mode?: ApprovalMode;
 }
 
 export interface CreateBotRequest {
@@ -223,6 +231,7 @@ export interface ToolCard {
   completed_at_ms?: number | null;
   is_repaired?: boolean;
   tool_call_id?: string | null;
+  auto_approved?: boolean;
 }
 
 export interface FileDiff {
@@ -257,6 +266,7 @@ export interface BotSessionResponse {
   pending_approvals: PendingApproval[];
   daily_actions: number;
   taint_state: TaintState;
+  approval_mode?: ApprovalMode;
 }
 
 export interface BotKillResponse {
@@ -397,6 +407,11 @@ export type DaemonEvent =
       type: "bot_status_changed";
       bot_id: string;
       status: BotStatus;
+    }
+  | {
+      type: "approval_mode_changed";
+      bot_id: string;
+      approval_mode: ApprovalMode;
     }
   | {
       type: "chat_message_added";

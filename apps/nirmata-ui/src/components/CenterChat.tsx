@@ -12,9 +12,12 @@ import {
   OctagonX,
   RotateCcw,
   ShieldAlert,
+  ShieldCheck,
   X,
+  Zap,
 } from "lucide-react";
 import type {
+  ApprovalMode,
   BotMcpResponse,
   BotSchedule,
   BotSessionResponse,
@@ -103,6 +106,7 @@ interface CenterChatProps {
   onDeny: (tokenId: string) => void;
   onResetBot: (botId: string) => void;
   onClearTaint: (botId: string) => void;
+  onSetApprovalMode: (botId: string, mode: ApprovalMode) => Promise<void>;
   onRunOvernight: (botId: string, tasks: string[]) => Promise<void>;
   onDispatchHandoff: (req: HandoffRequest) => Promise<void>;
 }
@@ -331,10 +335,12 @@ export function CenterChat({
   onDeny,
   onResetBot,
   onClearTaint,
+  onSetApprovalMode,
   onRunOvernight,
   onDispatchHandoff,
 }: CenterChatProps) {
   const [input, setInput] = useState("");
+  const [turboConfirmOpen, setTurboConfirmOpen] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<
     "none" | "overnight" | "handoff" | "schedules"
   >("none");
@@ -1330,46 +1336,140 @@ export function CenterChat({
       </div>
 
       <div className="composer-dock">
-        <form className="composer-card" onSubmit={handleSubmit}>
-          <textarea
-            ref={composerRef}
-            id="chat-composer"
-            name="message"
-            className="composer-input"
-            rows={2}
-            value={input}
-            onChange={(e) => setInput(e.target.value)}
-            onKeyDown={handleKeyDown}
-            disabled={inputDisabled}
-            placeholder={
-              !bot
-                ? "Select an agent to begin…"
-                : isKilled
-                  ? "Agent is stopped — click Revive to resume"
-                  : isWaitingApproval
-                    ? "Resolve the pending approval above before continuing…"
-                    : `Message ${bot.name}…`
-            }
-          />
-          <div className="composer-footer">
-            <span className="composer-hint">
-              Enter to send · Shift+Enter newline
-            </span>
-            <button
-              type="submit"
-              className="composer-send-btn"
-              disabled={inputDisabled || !input.trim()}
-              aria-label="Send message"
-              title="Send message (Enter)"
+        {(() => {
+          const approvalMode: ApprovalMode =
+            session?.approval_mode ?? bot?.approval_mode ?? "ask";
+          const isTurbo = approvalMode === "turbo";
+          return (
+            <form
+              className={`composer-card ${isTurbo ? "composer-card-turbo" : ""}`}
+              onSubmit={handleSubmit}
             >
-              {sending ? (
-                <Loader2 size={15} strokeWidth={2} className="spin-icon" />
-              ) : (
-                <ArrowUp size={15} strokeWidth={2} />
+              {turboConfirmOpen && bot && !isTurbo && (
+                <div
+                  className="turbo-confirm-popover"
+                  role="dialog"
+                  aria-label={`Enable Turbo mode for ${bot.name}`}
+                >
+                  <div className="turbo-confirm-body">
+                    <div className="turbo-confirm-title">
+                      <Zap size={13} strokeWidth={2} aria-hidden="true" />
+                      <span>Enable Turbo for {bot.name}?</span>
+                    </div>
+                    <p className="turbo-confirm-copy">
+                      Auto-approves tool prompts inside the OS sandbox. Path
+                      containment, <code>SOUL.md</code> protection, allowlists,
+                      and the kill switch stay enforced.
+                    </p>
+                  </div>
+                  <div className="turbo-confirm-actions">
+                    <button
+                      type="button"
+                      className="btn-ghost"
+                      onClick={() => setTurboConfirmOpen(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="btn-turbo-confirm"
+                      onClick={() => {
+                        setTurboConfirmOpen(false);
+                        void onSetApprovalMode(bot.id, "turbo");
+                      }}
+                    >
+                      Enable Turbo
+                    </button>
+                  </div>
+                </div>
               )}
-            </button>
-          </div>
-        </form>
+              <textarea
+                ref={composerRef}
+                id="chat-composer"
+                name="message"
+                className="composer-input"
+                rows={2}
+                value={input}
+                onChange={(e) => setInput(e.target.value)}
+                onKeyDown={handleKeyDown}
+                disabled={inputDisabled}
+                placeholder={
+                  !bot
+                    ? "Select an agent to begin…"
+                    : isKilled
+                      ? "Agent is stopped — click Revive to resume"
+                      : isWaitingApproval
+                        ? "Resolve the pending approval above before continuing…"
+                        : `Message ${bot.name}…`
+                }
+              />
+              <div className="composer-footer">
+                <div className="composer-footer-left">
+                  <div
+                    className="approval-mode-switch"
+                    role="radiogroup"
+                    aria-label="Execution approval mode"
+                  >
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={!isTurbo}
+                      disabled={!bot || isKilled}
+                      className={`approval-mode-btn ${!isTurbo ? "active" : ""}`}
+                      title="Ask for human approval on destructive or escalated tool calls"
+                      onClick={() => {
+                        setTurboConfirmOpen(false);
+                        if (bot && isTurbo) {
+                          void onSetApprovalMode(bot.id, "ask");
+                        }
+                      }}
+                    >
+                      <ShieldCheck size={12} strokeWidth={1.8} aria-hidden="true" />
+                      <span>Ask</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={isTurbo}
+                      disabled={!bot || isKilled}
+                      className={`approval-mode-btn approval-mode-btn-turbo ${
+                        isTurbo ? "active" : ""
+                      }`}
+                      title="Auto-approve Ask prompts inside the OS sandbox (hard denies remain enforced)"
+                      onClick={() => {
+                        if (!bot) return;
+                        if (isTurbo) {
+                          void onSetApprovalMode(bot.id, "ask");
+                        } else {
+                          setTurboConfirmOpen((v) => !v);
+                        }
+                      }}
+                    >
+                      <Zap size={12} strokeWidth={1.9} aria-hidden="true" />
+                      <span>Turbo</span>
+                    </button>
+                  </div>
+                  <span className="composer-hint">
+                    Enter to send · Shift+Enter newline
+                  </span>
+                </div>
+                <button
+                  type="submit"
+                  className="composer-send-btn"
+                  disabled={inputDisabled || !input.trim()}
+                  aria-label="Send message"
+                  title="Send message (Enter)"
+                >
+                  {sending ? (
+                    <Loader2 size={15} strokeWidth={2} className="spin-icon" />
+                  ) : (
+                    <ArrowUp size={15} strokeWidth={2} />
+                  )}
+                </button>
+              </div>
+            </form>
+          );
+        })()}
       </div>
     </main>
   );

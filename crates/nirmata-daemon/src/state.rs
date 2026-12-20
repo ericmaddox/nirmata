@@ -72,6 +72,23 @@ pub enum BotStatus {
     Killed,
 }
 
+/// Operator-selected approval mode for a bot's interactive runs.
+///
+/// - `Ask` (default): `PolicyDecision::Ask` prompts pause for explicit human approval.
+/// - `Turbo`: `PolicyDecision::Ask` prompts are automatically approved and executed inside
+///   the enforced OS sandbox (with full audit-tape provenance). Hard `PolicyDecision::Deny`
+///   boundaries (path containment, `SOUL.md` protection, Lead-bot ceiling, allowlists,
+///   MCP schema pinning, and OS sandbox enforcement) remain strictly enforced.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ApprovalMode {
+    /// Prompt the user for explicit approval on `PolicyDecision::Ask` (fail-closed default).
+    #[default]
+    Ask,
+    /// Auto-approve `PolicyDecision::Ask` inside the OS sandbox while keeping all hard denies.
+    Turbo,
+}
+
 /// Human-reviewable approval request bound to an exact [`ToolProposal`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingApproval {
@@ -190,6 +207,9 @@ pub struct ToolCard {
     /// Optional model `tool_call.id` linking this card to the exact assistant message in the transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_call_id: Option<String>,
+    /// `true` when this tool call was automatically approved under Turbo mode.
+    #[serde(default)]
+    pub auto_approved: bool,
 }
 
 /// Preview of a file modified during a bot session.
@@ -284,6 +304,13 @@ pub enum DaemonEvent {
         bot_id: String,
         /// New lifecycle status.
         status: BotStatus,
+    },
+    /// A bot's interactive approval mode (`ask` | `turbo`) changed.
+    ApprovalModeChanged {
+        /// Bot identifier.
+        bot_id: String,
+        /// New approval mode.
+        approval_mode: ApprovalMode,
     },
     /// A new message was appended to a bot's conversation history.
     ChatMessageAdded {
@@ -396,6 +423,8 @@ pub struct BotRuntime {
     egress_proxy: Option<EgressProxy>,
     /// Session-level taint state tracking exposure to untrusted external data.
     pub taint_state: TaintState,
+    /// Interactive approval mode (`ask` default or `turbo` auto-approve inside OS sandbox).
+    pub approval_mode: ApprovalMode,
 }
 
 impl BotRuntime {
@@ -485,6 +514,7 @@ impl BotRuntime {
             egress_proxy_port: None,
             egress_proxy: None,
             taint_state: TaintState::Clean,
+            approval_mode: ApprovalMode::Ask,
         };
         if let Ok(Some(persisted)) = crate::session_store::load_session(&runtime.folder.memory_dir)
         {
@@ -495,6 +525,7 @@ impl BotRuntime {
             runtime.loaded_skills = persisted.loaded_skills;
             runtime.taint_state = persisted.taint_state;
             runtime.daily_actions = persisted.daily_actions;
+            runtime.approval_mode = persisted.approval_mode;
         }
         runtime.workbench.prompt_layers =
             crate::agent_loop::compute_prompt_layer_stats(&runtime, &[]);
@@ -513,6 +544,7 @@ impl BotRuntime {
             loaded_skills: self.loaded_skills.clone(),
             taint_state: self.taint_state.clone(),
             daily_actions: self.daily_actions,
+            approval_mode: self.approval_mode,
         };
         crate::session_store::save_session_atomic(&self.folder.memory_dir, &snapshot, secrets)
     }
@@ -1703,6 +1735,7 @@ allowed_paths = ["{ws_escaped}"]
                 completed_at_ms: None,
                 is_repaired: false,
                 tool_call_id: None,
+                auto_approved: false,
             });
             bot.workbench.upsert_diff(FileDiff {
                 path: "a.txt".to_string(),

@@ -239,6 +239,27 @@ export function App() {
           });
           break;
         }
+        case "approval_mode_changed": {
+          setBots((prev) =>
+            prev.map((b) =>
+              b.id === event.bot_id
+                ? { ...b, approval_mode: event.approval_mode }
+                : b,
+            ),
+          );
+          setSessions((prev) => {
+            const existing = prev[event.bot_id];
+            if (!existing) return prev;
+            return {
+              ...prev,
+              [event.bot_id]: {
+                ...existing,
+                approval_mode: event.approval_mode,
+              },
+            };
+          });
+          break;
+        }
         case "chat_message_added": {
           setStreamingReplies((prev) => {
             if (!(event.bot_id in prev)) return prev;
@@ -612,6 +633,36 @@ export function App() {
       );
     } finally {
       setResettingBotId(null);
+    }
+  };
+
+  const handleSetApprovalMode = async (
+    botId: string,
+    mode: "ask" | "turbo",
+  ) => {
+    setErrorMessage(null);
+    try {
+      const res = await api.setApprovalMode(botId, mode);
+      setBots((prev) =>
+        prev.map((b) =>
+          b.id === botId ? { ...b, approval_mode: res.approval_mode } : b,
+        ),
+      );
+      setSessions((prev) => {
+        const existing = prev[botId];
+        if (!existing) return prev;
+        return {
+          ...prev,
+          [botId]: {
+            ...existing,
+            approval_mode: res.approval_mode,
+          },
+        };
+      });
+    } catch (err) {
+      setErrorMessage(
+        `Failed to update approval mode for ${botId}: ${err instanceof Error ? err.message : String(err)}`,
+      );
     }
   };
 
@@ -1007,6 +1058,7 @@ export function App() {
           onDeny={handleDeny}
           onResetBot={handleResetBot}
           onClearTaint={handleClearTaint}
+          onSetApprovalMode={handleSetApprovalMode}
           onRunOvernight={handleRunOvernight}
           onDispatchHandoff={handleDispatchHandoff}
         />
