@@ -1,0 +1,303 @@
+//! Regression tests for v1.0.1 handoff execution evidence & clean transcript UX:
+//! 1. Action-scoped handoff nudges a worker once when it skips calling tools, and verifies on recovery.
+//! 2. Action-scoped handoff fails closed (never `verified`) if the worker still executes zero tools.
+//! 3. Extracted content tool calls clear raw JSON from `msg.content` while keeping `msg.tool_calls` and `ToolCard` intact.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use async_trait::async_trait;
+use nirmata_core::HandoffStatus;
+use nirmata_daemon::{serve, BotSessionResponse, DaemonState, TurnResult};
+use nirmata_model::{MockModelClient, ScriptedResponse};
+use nirmata_policy::PolicyEngine;
+use nirmata_sandbox::{CommandSpec, SandboxBackend, SandboxCapability, SandboxError, SandboxOutput};
+use nirmata_tools::ToolRegistry;
+use serde_json::json;
+use tempfile::TempDir;
+use tokio::sync::watch;
+
+#[derive(Debug, Default)]
+struct MockEnforcedSandbox;
+
+#[async_trait]
+impl SandboxBackend for MockEnforcedSandbox {
+    fn name(&self) -> &'static str {
+        "mock-enforced-sandbox"
+    }
+
+    fn capability(&self) -> SandboxCapability {
+        SandboxCapability::Enforced {
+            backend: self.name().to_string(),
+        }
+    }
+
+    async fn run(
+        &self,
+        _spec: &CommandSpec,
+        _kill_rx: watch::Receiver<bool>,
+    ) -> Result<SandboxOutput, SandboxError> {
+        Ok(SandboxOutput {
+            exit_code: 0,
+            stdout: b"Hello, World!\n".to_vec(),
+            stderr: Vec::new(),
+            killed: false,
+            sandbox_backend: self.name().to_string(),
+        })
+    }
+}
+
+fn setup_lead_and_worker(tmp: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    let coord_dir = tmp.join("coordinator");
+    let coord_ws = coord_dir.join("workspace");
+    fs::create_dir_all(&coord_ws).unwrap();
+    fs::create_dir_all(coord_dir.join("skills")).unwrap();
+    fs::create_dir_all(coord_dir.join("memory")).unwrap();
+
+    let forge_dir = tmp.join("forge");
+    let forge_ws = forge_dir.join("workspace");
+    fs::create_dir_all(&forge_ws).unwrap();
+    fs::create_dir_all(forge_dir.join("skills")).unwrap();
+    fs::create_dir_all(forge_dir.join("memory")).unwrap();
+
+    let coord_ws_esc = coord_ws.to_string_lossy().replace('\\', "\\\\");
+    let forge_ws_esc = forge_ws.to_string_lossy().replace('\\', "\\\\");
+
+    fs::write(
+        coord_dir.join("bot.toml"),
+        format!(
+            r#"[bot]
+id = "coordinator"
+name = "Coordinator"
+role = "lead"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "mock-model"
+max_context_tokens = 16384
+
+[tools]
+enabled = ["handoff"]
+
+[permissions]
+profile = "lead_coordinator"
+allowed_paths = ["{coord_ws_esc}"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(coord_dir.join("SOUL.md"), "# Coordinator\n").unwrap();
+
+    fs::write(
+        forge_dir.join("bot.toml"),
+        format!(
+            r#"[bot]
+id = "forge"
+name = "Forge"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "mock-model"
+max_context_tokens = 16384
+
+[tools]
+enabled = ["file_read", "file_write"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = ["{forge_ws_esc}"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(forge_dir.join("SOUL.md"), "# Forge\n").unwrap();
+
+    (coord_dir, forge_dir, forge_ws)
+}
+
+#[tokio::test]
+async fn action_handoff_nudges_once_strips_extracted_json_and_verifies_on_recovery() {
+    let tmp = TempDir::new().unwrap();
+    let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
+
+    // Scripted sequence:
+    // 1. Coordinator emits bare JSON handoff in content (must be stripped from msg.content!).
+    // 2. Forge skips calling file_write and returns premature JSON/prose -> triggers one-shot nudge.
+    // 3. Forge responds to nudge by calling file_write -> succeeds under delegated Turbo.
+    // 4. Forge summarizes completion.
+    // 5. Coordinator summarizes to user.
+    let mock = Arc::new(MockModelClient::new(vec![
+        ScriptedResponse::text(
+            r#"{"to_bot":"forge","assignment":"Write hello.py","allowed_paths":["."],"tool_scope":["file_write"]}"#,
+        ),
+        ScriptedResponse::text(r#"{"program":"print('Hello, World!')"}"#),
+        ScriptedResponse::tool_call(
+            "tc-fw-1",
+            "file_write",
+            r#"{"path":"hello.py","content":"print('Hello, World!')"}"#,
+        ),
+        ScriptedResponse::text("Wrote hello.py cleanly."),
+        ScriptedResponse::text("Forge created hello.py."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock,
+    ));
+    state.set_bots_dir(tmp.path().to_path_buf());
+    state
+        .load_bot_folder(&coord_dir, coord_dir.join("workspace"))
+        .unwrap();
+    state
+        .load_bot_folder(&forge_dir, forge_ws.clone())
+        .unwrap();
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Enable Turbo on Coordinator so delegated file_write auto-approves cleanly.
+    http.post(format!("{base}/api/bots/coordinator/approval-mode"))
+        .json(&json!({ "approval_mode": "turbo" }))
+        .send()
+        .await
+        .unwrap();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "Ask forge to write hello.py" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    // File must actually have been written after the one-shot nudge.
+    assert!(forge_ws.join("hello.py").is_file());
+
+    // Coordinator's extracted handoff message must have content: None (no raw JSON chat bubble),
+    // while tool_calls and the handoff tool card retain full arguments and Verified status.
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let extracted_msg = session
+        .messages
+        .iter()
+        .find(|m| {
+            m.tool_calls
+                .as_ref()
+                .is_some_and(|tcs| tcs.iter().any(|tc| tc.function.name == "handoff"))
+        })
+        .expect("expected assistant message with extracted handoff tool_call");
+    assert!(
+        extracted_msg.content.is_none(),
+        "extracted tool-call JSON must be stripped from msg.content, got {:?}",
+        extracted_msg.content
+    );
+
+    let handoff_card = session
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("expected handoff tool card");
+    let out_json: serde_json::Value =
+        serde_json::from_str(handoff_card.output.as_deref().unwrap()).unwrap();
+    assert_eq!(out_json["status"], json!(HandoffStatus::Verified));
+
+    handle.abort();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn action_handoff_fails_closed_when_worker_refuses_to_call_tool_after_nudge() {
+    let tmp = TempDir::new().unwrap();
+    let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
+
+    // Forge skips calling file_write both initially AND after the one-shot nudge.
+    let mock = Arc::new(MockModelClient::new(vec![
+        ScriptedResponse::tool_call(
+            "tc-ho-1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Write hello.py","allowed_paths":["."],"tool_scope":["file_write"]}"#,
+        ),
+        ScriptedResponse::text("print('Hello, World!')"),
+        ScriptedResponse::text("Still just prose, no tool executed."),
+        ScriptedResponse::text("Forge did not execute file_write."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock,
+    ));
+    state.set_bots_dir(tmp.path().to_path_buf());
+    state
+        .load_bot_folder(&coord_dir, coord_dir.join("workspace"))
+        .unwrap();
+    state
+        .load_bot_folder(&forge_dir, forge_ws.clone())
+        .unwrap();
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "Ask forge to write hello.py" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::Completed { .. }));
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let handoff_card = session
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("expected handoff tool card");
+    let out_json: serde_json::Value =
+        serde_json::from_str(handoff_card.output.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        out_json["status"],
+        json!(HandoffStatus::Failed),
+        "0-tool worker reply on action tool_scope must NEVER be verified"
+    );
+    assert!(
+        out_json["summary"]
+            .as_str()
+            .unwrap_or("")
+            .contains("without executing any requested tool"),
+        "expected missing tool evidence message, got: {}",
+        out_json["summary"]
+    );
+
+    handle.abort();
+    let _ = handle.await;
+}
