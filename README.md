@@ -197,6 +197,22 @@ max_consecutive_failures = 3
 # url = "https://mcp.example.com/rpc"
 ```
 
+## Installing Desktop Releases & Verifying Integrity
+
+Prebuilt installers for macOS (`.dmg`), Windows (`.msi`/`.exe`), and Linux (`.deb`/`.AppImage`) are published on the [GitHub Releases](https://github.com/ericmaddox/nirmata/releases) page alongside a combined `SHA256SUMS.txt` and GitHub Build Provenance Attestations:
+
+```bash
+sha256sum -c SHA256SUMS.txt --ignore-missing
+gh attestation verify <installer-file> --repo ericmaddox/nirmata
+```
+
+Because release installers are currently unsigned:
+- **macOS**: Right-click `Nirmata.app` → **Open** (or approve in *System Settings → Privacy & Security*).
+- **Windows**: On SmartScreen, click **More info → Run anyway**.
+- **Linux**: Run `chmod +x Nirmata_*.AppImage && ./Nirmata_*.AppImage` (or `sudo apt install ./Nirmata_*.deb`).
+
+See [docs/api.md](docs/api.md) for the frozen `v1.0` daemon HTTP/WebSocket/CLI contract and [docs/releasing.md](docs/releasing.md) for release & signing instructions.
+
 ## Cross-Platform OS Sandboxing
 
 - **Windows**: `WindowsSandboxBackend` creates an ephemeral AppContainer profile per command with `CapabilityCount = 0` (blocking outbound sockets at the kernel level), grants scoped DACLs only to allowed workspace paths (revoked via RAII on drop), restricts inherited handles with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and attaches a Job Object while `CREATE_SUSPENDED` for instant process-tree termination.
