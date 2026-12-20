@@ -49,7 +49,7 @@ impl Tool for HandoffTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "handoff".to_string(),
-            description: "Delegate a scoped task to a Worker bot (1-hop Lead-to-Worker handoff) and receive its evidenced result.".to_string(),
+            description: "Delegate a scoped task to a Worker bot (1-hop Lead-to-Worker handoff) and receive its evidenced result. Workers know nothing of your conversation: pass all user constraints verbatim in 'assignment' (such as 'do not execute') and pass the minimal 'tool_scope' needed (omit 'python', 'shell', or 'browser_control' unless execution or browsing was explicitly requested).".to_string(),
             risk_class: RiskClass::ReadOnly,
             parameters_schema: json!({
                 "type": "object",
@@ -60,7 +60,7 @@ impl Tool for HandoffTool {
                     },
                     "assignment": {
                         "type": "string",
-                        "description": "Clear, self-contained task instructions for the target Worker bot."
+                        "description": "Clear, self-contained task instructions for the target Worker bot, preserving any explicit user constraints (e.g. 'do not execute') verbatim."
                     },
                     "allowed_paths": {
                         "type": "array",
@@ -70,7 +70,7 @@ impl Tool for HandoffTool {
                     "tool_scope": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional subset of the worker's enabled tools permitted for this handoff."
+                        "description": "Minimal subset of the worker's enabled tools permitted for this handoff (e.g. omit 'python' when only asking for a code block; include 'python' only when execution is requested)."
                     },
                     "claims_to_verify": {
                         "type": "array",

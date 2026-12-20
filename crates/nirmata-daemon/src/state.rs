@@ -111,6 +111,9 @@ pub(crate) struct PendingApprovalRecord {
     pub tool_scope_override: Option<Vec<String>>,
     pub is_delegated: bool,
     pub run_id: Option<String>,
+    /// Start index into `bot.messages` for isolated delegated handoff turns so
+    /// resuming after approval keeps the exact same scoped prompt window.
+    pub message_start_idx: Option<usize>,
 }
 
 /// Tracks an in-flight 1-hop handoff paused awaiting human approval on `to_bot`,
@@ -1745,6 +1748,7 @@ allowed_paths = ["{ws_escaped}"]
                 tool_scope_override: None,
                 is_delegated: false,
                 run_id: None,
+                message_start_idx: None,
             },
         );
         state.trigger_bot_kill("bot-1", "test kill").unwrap();

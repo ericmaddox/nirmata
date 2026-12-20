@@ -376,6 +376,22 @@ pub(crate) async fn run_overnight_turn(
     run_scoped_bot_turn(state, bot_id, user_message, None, None, true, false).await
 }
 
+/// Maximum steps permitted for a single delegated worker handoff turn so small local models
+/// cannot wander across unrelated tools indefinitely (clamped by `budgets.max_steps_per_run`).
+const DELEGATED_MAX_STEPS: u32 = 8;
+
+/// Scoped-handoff directive appended to the worker system prompt during delegated runs.
+const DELEGATED_HANDOFF_DIRECTIVE: &str = "\n\n# Scoped Handoff Execution Rules\n\
+- You are executing a single delegated assignment. Complete ONLY what was explicitly requested.\n\
+- Do NOT perform unrequested side tasks (do not browse the web, create extra files, or edit README.md unless explicitly asked).\n\
+- If the assignment asks for a code block or says not to execute, reply directly with the code block in prose without invoking execution tools.\n\
+- As soon as you have satisfied the assignment or observed the requested tool output, STOP calling tools and reply directly with a concise plain-language summary.";
+
+/// One-shot wrap-up notice injected on the penultimate step of a delegated turn (mirroring
+/// Hermes Agent's `RUN_BUDGET_WRAPUP_NOTICE`).
+const DELEGATED_WRAPUP_NOTICE: &str = "[SYSTEM NOTICE — delegated step budget nearly exhausted] \
+Stop calling tools now and reply directly with a concise plain-language summary of what you completed or why it could not be completed.";
+
 /// Internal entry point shared by [`run_bot_turn`], [`run_overnight_turn`], and [`execute_handoff`].
 async fn run_scoped_bot_turn(
     state: Arc<DaemonState>,
@@ -400,7 +416,7 @@ async fn run_scoped_bot_turn(
         BotStatus::Working
     };
 
-    {
+    let message_start_idx = {
         let mut bot = bot_arc
             .lock()
             .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
@@ -411,13 +427,26 @@ async fn run_scoped_bot_turn(
         }
 
         // Reset per-run loop breaker for a fresh turn while preserving daily_actions.
-        bot.loop_breaker = LoopBreaker::from_budgets(&bot.folder.config.budgets);
-        if !is_delegated {
+        let mut effective_budgets = bot.folder.config.budgets.clone();
+        let start_idx = if is_delegated {
+            effective_budgets.max_steps_per_run =
+                effective_budgets.max_steps_per_run.min(DELEGATED_MAX_STEPS);
+            // Isolate delegated handoffs (like Hermes subagents): start prompt assembly from
+            // this assignment and reset stale context_budget counters from earlier runs while
+            // preserving Forge's full UI transcript and audit tape.
+            let idx = bot.messages.len();
+            let max_ctx = bot.context_budget.max_context_tokens;
+            bot.context_budget = nirmata_model::ContextBudget::new(max_ctx);
+            Some(idx)
+        } else {
             bot.handoffs_this_turn = 0;
-        }
+            None
+        };
+        bot.loop_breaker = LoopBreaker::from_budgets(&effective_budgets);
         bot.status = active_status;
         bot.messages.push(user_msg.clone());
-    }
+        start_idx
+    };
 
     state.emit(DaemonEvent::BotStatusChanged {
         bot_id: bot_id.to_string(),
@@ -439,6 +468,7 @@ async fn run_scoped_bot_turn(
         tool_scope_override,
         overnight_mode,
         is_delegated,
+        message_start_idx,
     )
     .await;
     state.persist_bot_session(bot_id);
@@ -657,6 +687,7 @@ pub async fn resolve_approval(
         record.tool_scope_override,
         false,
         record.is_delegated,
+        record.message_start_idx,
     )
     .await;
     state.persist_bot_session(&bot_id);
@@ -676,6 +707,7 @@ async fn drive_agent_loop(
     tool_scope_override: Option<Vec<String>>,
     overnight_mode: bool,
     is_delegated: bool,
+    message_start_idx: Option<usize>,
 ) -> Result<TurnResult, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
 
@@ -693,6 +725,7 @@ async fn drive_agent_loop(
                 tool_scope_override.as_ref(),
                 overnight_mode,
                 is_delegated,
+                message_start_idx,
             )
             .await?
             {
@@ -806,46 +839,70 @@ async fn drive_agent_loop(
             }
 
             // Compact conversation history if context budget >= 80%.
-            let sys_prompt = build_system_prompt_with_workers(&bot, &available_workers);
-            let mut full_messages = Vec::with_capacity(bot.messages.len() + 1);
+            let mut sys_prompt = build_system_prompt_with_workers(&bot, &available_workers);
+            if is_delegated {
+                sys_prompt.push_str(DELEGATED_HANDOFF_DIRECTIVE);
+            }
+            let slice_start = message_start_idx.unwrap_or(0).min(bot.messages.len());
+            let active_slice = &bot.messages[slice_start..];
+            let mut full_messages = Vec::with_capacity(active_slice.len() + 2);
             full_messages.push(ChatMessage::system(sys_prompt));
-            full_messages.extend(bot.messages.iter().cloned());
+            full_messages.extend(active_slice.iter().cloned());
 
             if bot.context_budget.needs_compaction() {
                 let compacted = compact_messages(&full_messages, COMPACTION_KEEP_RECENT);
                 if compacted != full_messages {
-                    let first_non_sys = compacted
+                    let summary_msg = compacted
                         .iter()
-                        .position(|m| m.role != Role::System)
-                        .unwrap_or(compacted.len());
-                    if first_non_sys > 1 {
-                        if let Some(summary_text) = compacted[first_non_sys - 1]
-                            .content
-                            .as_deref()
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
-                            let tape_seq = bot.tape.events().last().map_or(0, |e| e.seq);
-                            let _ = bot.memory.append_entry(
-                                summary_text.to_string(),
-                                MemoryKind::Episodic,
-                                MemoryProvenance::ToolOutput {
-                                    tool: "compaction".to_string(),
-                                    tape_seq,
-                                },
-                                vec!["compaction".to_string()],
-                                TrustLevel::Untrusted,
-                                None,
-                            );
-                        }
+                        .skip(1)
+                        .find(|m| m.role == Role::System);
+                    if let Some(summary_text) = summary_msg
+                        .and_then(|m| m.content.as_deref())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        let tape_seq = bot.tape.events().last().map_or(0, |e| e.seq);
+                        let _ = bot.memory.append_entry(
+                            summary_text.to_string(),
+                            MemoryKind::Episodic,
+                            MemoryProvenance::ToolOutput {
+                                tool: "compaction".to_string(),
+                                tape_seq,
+                            },
+                            vec!["compaction".to_string()],
+                            TrustLevel::Untrusted,
+                            None,
+                        );
                     }
                 }
                 bot.context_budget.reset_after_compaction(&compacted);
-                // Persist compacted non-leading-system messages back into bot.messages.
+                // Persist compacted non-leading-system messages back into bot.messages
+                // without deleting any messages prior to `slice_start`.
                 if compacted.len() > 1 {
-                    bot.messages = compacted[1..].to_vec();
+                    if let Some(start_idx) = message_start_idx {
+                        let safe_start = start_idx.min(bot.messages.len());
+                        bot.messages.truncate(safe_start);
+                        bot.messages.extend(compacted[1..].iter().cloned());
+                    } else {
+                        bot.messages = compacted[1..].to_vec();
+                    }
                 }
                 full_messages = compacted;
+            }
+
+            // On the penultimate step of a delegated turn, inject a one-shot wrap-up notice
+            // (not persisted in `bot.messages`) so the worker produces its final summary cleanly.
+            let delegated_cap = bot
+                .folder
+                .config
+                .budgets
+                .max_steps_per_run
+                .min(DELEGATED_MAX_STEPS);
+            if is_delegated
+                && delegated_cap >= 2
+                && bot.loop_breaker.steps_taken() + 1 >= delegated_cap
+            {
+                full_messages.push(ChatMessage::system(DELEGATED_WRAPUP_NOTICE));
             }
 
             let effective_enabled = effective_enabled_tools(&bot, tool_scope_override.as_deref());
@@ -956,6 +1013,7 @@ async fn drive_agent_loop(
             tool_scope_override.as_ref(),
             overnight_mode,
             is_delegated,
+            message_start_idx,
         )
         .await?
         {
@@ -978,6 +1036,7 @@ async fn process_tool_calls(
     tool_scope_override: Option<&Vec<String>>,
     overnight_mode: bool,
     is_delegated: bool,
+    message_start_idx: Option<usize>,
 ) -> Result<Option<TurnResult>, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
     let secrets = state.redaction_secrets_snapshot();
@@ -1443,6 +1502,7 @@ async fn process_tool_calls(
                         tool_scope_override: tool_scope_override.cloned(),
                         is_delegated,
                         run_id: Some(run_id.to_string()),
+                        message_start_idx,
                     },
                 );
             }
@@ -1590,6 +1650,7 @@ async fn process_tool_calls(
                             tool_scope_override: tool_scope_override.cloned(),
                             is_delegated,
                             run_id: Some(run_id.to_string()),
+                            message_start_idx,
                         },
                     );
                 }
@@ -2781,7 +2842,8 @@ async fn complete_pending_handoff_after_approval(
         return;
     };
 
-    // If the worker paused again for another approval, re-register under the new token.
+    // If the worker paused again for another approval, re-register under the new token
+    // and sync the delegating bot's handoff card so the UI never freezes on the old token.
     if let Ok(TurnResult::WaitingApproval {
         token_id: next_token,
         tool_name,
@@ -2793,11 +2855,48 @@ async fn complete_pending_handoff_after_approval(
             rec.request.to_bot
         );
         if let Some(ref mut res) = rec.request.result {
-            res.summary = next_summary;
+            res.summary = next_summary.clone();
         }
         rec.approval_token = next_token.clone();
         if let Ok(mut guard) = state.pending_handoffs.write() {
             guard.insert(next_token.clone(), rec.clone());
+        }
+        let updated_payload = json!({
+            "handoff_id": rec.request.handoff_id,
+            "from_bot": rec.request.from_bot,
+            "to_bot": rec.request.to_bot,
+            "status": HandoffStatus::Pending,
+            "summary": next_summary,
+            "changed_paths": rec
+                .request
+                .result
+                .as_ref()
+                .map_or_else(Vec::new, |r| r.changed_paths.clone()),
+            "evidence_tape_ref": rec
+                .request
+                .result
+                .as_ref()
+                .and_then(|r| r.evidence_tape_ref.clone()),
+        });
+        let updated_output = serde_json::to_string_pretty(&updated_payload)
+            .unwrap_or_else(|_| updated_payload.to_string());
+        let mut updated_card: Option<ToolCard> = None;
+        if let Some(ref cid) = rec.from_card_id {
+            if let Ok(from_arc) = state.get_bot(&rec.request.from_bot) {
+                if let Ok(mut from_bot) = from_arc.lock() {
+                    if let Some(existing) = from_bot.tool_cards.iter_mut().find(|c| &c.id == cid) {
+                        existing.status = "needs_approval".to_string();
+                        existing.output = Some(updated_output);
+                        updated_card = Some(existing.clone());
+                    }
+                }
+            }
+        }
+        if let Some(card) = updated_card {
+            state.emit(DaemonEvent::ToolCardUpdated {
+                bot_id: rec.request.from_bot.clone(),
+                card,
+            });
         }
         state.emit(DaemonEvent::HandoffCompleted {
             handoff: rec.request,

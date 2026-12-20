@@ -5437,3 +5437,183 @@ async fn onboarding_routes_enforce_auth_and_validate_tags() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn delegated_handoff_isolates_worker_prompt_and_syncs_chained_approvals() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["shell"],
+        &[],
+    );
+
+    // 1. Forge runs an earlier interactive turn ("STALE_PRIOR_INTERACTIVE_PROMPT").
+    // 2. Coordinator delegates to Forge -> Forge pauses on shell #1 (token 1).
+    // 3. Operator approves token 1 -> Forge pauses on shell #2 (token 2).
+    //    Coordinator's handoff card MUST update to show token 2.
+    // 4. Operator approves token 2 -> Forge finishes and Coordinator returns to Idle.
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::text("Handled prior interactive prompt."),
+        ScriptedResponse::tool_call(
+            "tc-handoff-chained",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Run two shell checks","tool_scope":["shell"]}"#,
+        ),
+        ScriptedResponse::tool_call("tc-sh-1", "shell", r#"{"command":"echo one"}"#),
+        ScriptedResponse::tool_call("tc-sh-2", "shell", r#"{"command":"echo two"}"#),
+        ScriptedResponse::text("Both shell checks succeeded."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        Arc::clone(&mock_client) as Arc<dyn nirmata_model::ModelClient>,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Seed Forge with an unrelated earlier interactive turn.
+    let prior: TurnResult = http
+        .post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "STALE_PRIOR_INTERACTIVE_PROMPT" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(prior, TurnResult::Completed { .. }));
+
+    // Coordinator delegates to Forge -> pauses on shell #1.
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "delegate to forge" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(turn, TurnResult::WaitingApproval { .. }));
+
+    let pending1 = state.list_pending_approvals(Some("coordinator"));
+    assert_eq!(pending1.len(), 1);
+    let token1 = pending1[0].token_id.clone();
+
+    // Approve token 1 -> Forge pauses on shell #2 (chained approval).
+    let after1: TurnResult = http
+        .post(format!("{base}/api/approvals/{token1}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(after1, TurnResult::WaitingApproval { .. }));
+
+    let pending2 = state.list_pending_approvals(Some("coordinator"));
+    assert_eq!(pending2.len(), 1);
+    let token2 = pending2[0].token_id.clone();
+    assert_ne!(token1, token2);
+
+    // Coordinator's handoff card must be synced to token2 (never frozen on token1).
+    let coord_mid: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let handoff_card = coord_mid
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("handoff card present");
+    assert!(
+        handoff_card
+            .output
+            .as_deref()
+            .unwrap_or("")
+            .contains(&token2),
+        "Coordinator handoff card must update to chained approval token {token2}, got: {:?}",
+        handoff_card.output
+    );
+
+    // Approve token 2 -> Forge completes and Coordinator returns to Idle.
+    let after2: TurnResult = http
+        .post(format!("{base}/api/approvals/{token2}/approve"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(matches!(after2, TurnResult::Completed { .. }));
+
+    let coord_end: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(coord_end.status, BotStatus::Idle);
+
+    // Verify Forge's delegated model requests NEVER included the stale prior interactive prompt,
+    // while Forge's persisted UI transcript still retains it.
+    let recorded = mock_client.recorded_requests().await;
+    // Request 0 = prior interactive Forge turn; Request 1 = Coordinator; Requests 2..=4 = delegated Forge turns.
+    for req in &recorded[2..] {
+        let joined: String = req
+            .messages
+            .iter()
+            .filter_map(|m| m.content.as_deref())
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            !joined.contains("STALE_PRIOR_INTERACTIVE_PROMPT"),
+            "delegated worker prompt must be isolated from prior interactive turns"
+        );
+    }
+
+    let forge_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        forge_session
+            .messages
+            .iter()
+            .any(|m| m.content.as_deref() == Some("STALE_PRIOR_INTERACTIVE_PROMPT")),
+        "Forge UI transcript must preserve prior interactive history"
+    );
+
+    server_handle.abort();
+}

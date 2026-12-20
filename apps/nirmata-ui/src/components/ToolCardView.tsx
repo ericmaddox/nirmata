@@ -308,7 +308,7 @@ export function ToolCardView({
               <div className="repaired-notice">
                 <AlertTriangle size={14} strokeWidth={1.6} aria-hidden="true" />
                 <span>
-                  Model emitted malformed JSON arguments that were repaired prior
+                  Arguments were extracted or repaired from model output prior
                   to policy binding. Verify the exact bound values below.
                 </span>
               </div>

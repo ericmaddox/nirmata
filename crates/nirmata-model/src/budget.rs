@@ -45,11 +45,18 @@ impl ContextBudget {
     }
 
     /// Records token usage from a completed model turn (including reasoning tokens).
+    ///
+    /// Provider APIs (Ollama, OpenAI, Anthropic, Gemini) report `prompt_tokens` as the
+    /// total prompt occupancy of that request, not a delta from the previous turn. Replace
+    /// `used_prompt_tokens` / `used_completion_tokens` when non-zero so multi-turn tool loops
+    /// do not cumulatively inflate context occupancy and trigger premature compaction.
     pub fn record_usage(&mut self, usage: &TokenUsage) {
-        self.used_prompt_tokens = self.used_prompt_tokens.saturating_add(usage.prompt_tokens);
-        self.used_completion_tokens = self
-            .used_completion_tokens
-            .saturating_add(usage.completion_tokens);
+        if usage.prompt_tokens > 0 {
+            self.used_prompt_tokens = usage.prompt_tokens;
+        }
+        if usage.completion_tokens > 0 {
+            self.used_completion_tokens = usage.completion_tokens;
+        }
         self.used_reasoning_tokens = self
             .used_reasoning_tokens
             .saturating_add(usage.reasoning_tokens);
@@ -138,11 +145,12 @@ pub fn estimate_messages_tokens(messages: &[ChatMessage]) -> usize {
         .sum()
 }
 
-/// Compacts a conversation history while preserving leading system prompts and the most
+/// Compacts a conversation history while preserving leading system prompts, the initial
+/// user task brief (protected head, mirroring Hermes's `pin_task_turn`), and the most
 /// recent `keep_recent` non-system turns intact.
 ///
-/// Older messages (including verbose `Role::Tool` outputs) are collapsed into a single
-/// compact summary message inserted right after the preserved system prompt(s).
+/// Older middle turns (including verbose `Role::Tool` outputs) are collapsed into a single
+/// compact summary message inserted between the protected head and recent tail.
 #[must_use]
 pub fn compact_messages(messages: &[ChatMessage], keep_recent: usize) -> Vec<ChatMessage> {
     if messages.is_empty() {
@@ -158,18 +166,25 @@ pub fn compact_messages(messages: &[ChatMessage], keep_recent: usize) -> Vec<Cha
     let system_prefix = &messages[..first_non_system];
     let body = &messages[first_non_system..];
 
-    if body.len() <= keep_recent {
+    // Protect the leading user task message so compaction never erases the active assignment.
+    let protected_head_len = usize::from(body.first().is_some_and(|m| m.role == Role::User));
+    let protected_head = &body[..protected_head_len];
+    let middle_and_tail = &body[protected_head_len..];
+
+    if middle_and_tail.len() <= keep_recent {
         return messages.to_vec();
     }
 
-    let split_idx = body.len() - keep_recent;
-    let older = &body[..split_idx];
-    let recent = &body[split_idx..];
+    let split_idx = middle_and_tail.len() - keep_recent;
+    let older = &middle_and_tail[..split_idx];
+    let recent = &middle_and_tail[split_idx..];
 
     let summary_text = summarize_older_messages(older);
 
-    let mut compacted = Vec::with_capacity(system_prefix.len() + 1 + recent.len());
+    let mut compacted =
+        Vec::with_capacity(system_prefix.len() + protected_head.len() + 1 + recent.len());
     compacted.extend_from_slice(system_prefix);
+    compacted.extend_from_slice(protected_head);
     compacted.push(ChatMessage::system(summary_text));
     compacted.extend_from_slice(recent);
     compacted
@@ -291,6 +306,26 @@ mod tests {
     }
 
     #[test]
+    fn record_usage_tracks_latest_prompt_occupancy_without_cumulative_inflation() {
+        let mut budget = ContextBudget::new(16_384);
+        for prompt in [4_500, 4_600, 4_700] {
+            budget.record_usage(&TokenUsage {
+                prompt_tokens: prompt,
+                completion_tokens: 50,
+                reasoning_tokens: 0,
+                total_tokens: prompt + 50,
+            });
+        }
+        assert_eq!(budget.used_prompt_tokens, 4_700);
+        assert_eq!(budget.used_completion_tokens, 50);
+        assert_eq!(budget.total_used_tokens(), 4_750);
+        assert!(
+            !budget.needs_compaction(),
+            "3 turns of ~4.6k prompt tokens on a 16k window must not prematurely trigger compaction"
+        );
+    }
+
+    #[test]
     fn compact_messages_preserves_system_and_recent_and_collapses_old_tool_outputs() {
         let huge_output = "line of verbose compiler output\n".repeat(200);
         let messages = vec![
@@ -306,16 +341,17 @@ mod tests {
         ];
 
         let compacted = compact_messages(&messages, 2);
-        // 1 system + 1 compacted summary + 2 recent = 4 messages.
-        assert_eq!(compacted.len(), 4);
+        // 1 system + 1 protected head user brief + 1 compacted summary + 2 recent = 5 messages.
+        assert_eq!(compacted.len(), 5);
         assert_eq!(compacted[0], messages[0]);
-        assert_eq!(compacted[1].role, Role::System);
-        let summary = compacted[1].content.as_deref().unwrap();
-        assert!(summary.contains("3 older messages (1 tool outputs) collapsed"));
+        assert_eq!(compacted[1], messages[1]);
+        assert_eq!(compacted[2].role, Role::System);
+        let summary = compacted[2].content.as_deref().unwrap();
+        assert!(summary.contains("2 older messages (1 tool outputs) collapsed"));
         assert!(summary.contains("tool(read_file"));
         assert!(summary.len() < huge_output.len());
-        assert_eq!(compacted[2], messages[4]);
-        assert_eq!(compacted[3], messages[5]);
+        assert_eq!(compacted[3], messages[4]);
+        assert_eq!(compacted[4], messages[5]);
 
         let before_tokens = estimate_messages_tokens(&messages);
         let after_tokens = estimate_messages_tokens(&compacted);
