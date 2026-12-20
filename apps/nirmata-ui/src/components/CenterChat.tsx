@@ -1357,9 +1357,20 @@ export function CenterChat({
                       <span>Enable Turbo for {bot.name}?</span>
                     </div>
                     <p className="turbo-confirm-copy">
-                      Auto-approves tool prompts inside the OS sandbox. Path
-                      containment, <code>SOUL.md</code> protection, allowlists,
-                      and the kill switch stay enforced.
+                      {bot.role === "lead" ? (
+                        <>
+                          Auto-approves Ask prompts for {bot.name} and tasks it
+                          delegates, inside the OS sandbox. Path containment,{" "}
+                          <code>SOUL.md</code> protection, allowlists, and the
+                          kill switch stay enforced.
+                        </>
+                      ) : (
+                        <>
+                          Auto-approves tool prompts inside the OS sandbox. Path
+                          containment, <code>SOUL.md</code> protection,
+                          allowlists, and the kill switch stay enforced.
+                        </>
+                      )}
                     </p>
                   </div>
                   <div className="turbo-confirm-actions">

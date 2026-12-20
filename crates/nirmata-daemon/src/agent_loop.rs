@@ -359,7 +359,7 @@ pub async fn run_bot_turn(
     bot_id: &str,
     user_message: &str,
 ) -> Result<TurnResult, DaemonError> {
-    run_scoped_bot_turn(state, bot_id, user_message, None, None, false, false).await
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, false, false, None).await
 }
 
 /// Executes a single autonomous overnight turn on `bot_id`.
@@ -373,7 +373,7 @@ pub(crate) async fn run_overnight_turn(
     bot_id: &str,
     user_message: &str,
 ) -> Result<TurnResult, DaemonError> {
-    run_scoped_bot_turn(state, bot_id, user_message, None, None, true, false).await
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, true, false, None).await
 }
 
 /// Maximum steps permitted for a single delegated worker handoff turn so small local models
@@ -393,6 +393,7 @@ const DELEGATED_WRAPUP_NOTICE: &str = "[SYSTEM NOTICE — delegated step budget 
 Stop calling tools now and reply directly with a concise plain-language summary of what you completed or why it could not be completed.";
 
 /// Internal entry point shared by [`run_bot_turn`], [`run_overnight_turn`], and [`execute_handoff`].
+#[allow(clippy::too_many_arguments)]
 async fn run_scoped_bot_turn(
     state: Arc<DaemonState>,
     bot_id: &str,
@@ -401,6 +402,7 @@ async fn run_scoped_bot_turn(
     tool_scope_override: Option<Vec<String>>,
     overnight_mode: bool,
     is_delegated: bool,
+    delegated_turbo_from: Option<String>,
 ) -> Result<TurnResult, DaemonError> {
     if state.is_global_killed() {
         return Err(DaemonError::BotKilled(
@@ -469,6 +471,7 @@ async fn run_scoped_bot_turn(
         overnight_mode,
         is_delegated,
         message_start_idx,
+        delegated_turbo_from,
     )
     .await;
     state.persist_bot_session(bot_id);
@@ -690,6 +693,7 @@ pub async fn resolve_approval(
         false,
         record.is_delegated,
         record.message_start_idx,
+        record.delegated_turbo_from,
     )
     .await;
     state.persist_bot_session(&bot_id);
@@ -710,6 +714,7 @@ async fn drive_agent_loop(
     overnight_mode: bool,
     is_delegated: bool,
     message_start_idx: Option<usize>,
+    delegated_turbo_from: Option<String>,
 ) -> Result<TurnResult, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
 
@@ -728,6 +733,7 @@ async fn drive_agent_loop(
                 overnight_mode,
                 is_delegated,
                 message_start_idx,
+                delegated_turbo_from.as_deref(),
             )
             .await?
             {
@@ -1020,6 +1026,7 @@ async fn drive_agent_loop(
             overnight_mode,
             is_delegated,
             message_start_idx,
+            delegated_turbo_from.as_deref(),
         )
         .await?
         {
@@ -1187,6 +1194,7 @@ async fn process_tool_calls(
     overnight_mode: bool,
     is_delegated: bool,
     message_start_idx: Option<usize>,
+    delegated_turbo_from: Option<&str>,
 ) -> Result<Option<TurnResult>, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
     let secrets = state.redaction_secrets_snapshot();
@@ -1659,6 +1667,7 @@ async fn process_tool_calls(
                         is_delegated,
                         run_id: Some(run_id.to_string()),
                         message_start_idx,
+                        delegated_turbo_from: delegated_turbo_from.map(str::to_string),
                     },
                 );
             }
@@ -1725,10 +1734,11 @@ async fn process_tool_calls(
                 // SHA-256 verification, and full audit-tape provenance. Overnight mode stays
                 // conservative and always holds destructive/external actions for human review.
                 let is_turbo = !overnight_mode
-                    && bot_arc
-                        .lock()
-                        .ok()
-                        .is_some_and(|b| b.approval_mode == crate::state::ApprovalMode::Turbo);
+                    && (delegated_turbo_from.is_some()
+                        || bot_arc
+                            .lock()
+                            .ok()
+                            .is_some_and(|b| b.approval_mode == crate::state::ApprovalMode::Turbo));
                 if is_turbo && state.policy_engine.approvals().approve(&approval_token).is_ok() {
                     if let Ok(mut bot) = bot_arc.lock() {
                         let _ = bot.log_tape(
@@ -1739,6 +1749,7 @@ async fn process_tool_calls(
                                 "is_repaired": was_repaired,
                                 "auto": true,
                                 "mode": "turbo",
+                                "delegated_from": delegated_turbo_from,
                                 "reason": reason,
                             }),
                             &secret_refs,
@@ -1868,6 +1879,7 @@ async fn process_tool_calls(
                             is_delegated,
                             run_id: Some(run_id.to_string()),
                             message_start_idx,
+                            delegated_turbo_from: delegated_turbo_from.map(str::to_string),
                         },
                     );
                 }
@@ -2936,6 +2948,12 @@ async fn execute_handoff_with_card(
         Some(req.tool_scope.clone())
     };
 
+    let delegated_turbo_from = from_arc
+        .lock()
+        .ok()
+        .filter(|b| b.approval_mode == crate::state::ApprovalMode::Turbo)
+        .map(|_| req.from_bot.clone());
+
     let turn_outcome = run_scoped_bot_turn(
         Arc::clone(&state),
         &req.to_bot,
@@ -2944,6 +2962,7 @@ async fn execute_handoff_with_card(
         tool_scope_override,
         false,
         true,
+        delegated_turbo_from,
     )
     .await;
 

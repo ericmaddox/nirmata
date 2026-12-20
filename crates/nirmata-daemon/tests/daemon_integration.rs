@@ -5767,3 +5767,142 @@ async fn turbo_mode_auto_approves_ask_inside_sandbox_and_keeps_hard_denies() {
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn coordinator_turbo_propagates_to_single_delegated_handoff_and_keeps_denies() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["shell", "file_write"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([
+        // 1. Coordinator (Turbo) delegates to Forge (still Ask).
+        ScriptedResponse::tool_call(
+            "tc-coord-h1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Run shell check and reject escape","tool_scope":["shell","file_write"]}"#,
+        ),
+        // 2. Forge runs `shell` (Ask -> auto-approved via delegated_turbo_from="coordinator")
+        //    and attempts traversal write (Deny -> still hard-denied!).
+        ScriptedResponse::tool_call("tc-forge-sh", "shell", r#"{"command":"echo delegated-turbo"}"#),
+        ScriptedResponse::tool_call(
+            "tc-forge-esc",
+            "file_write",
+            r#"{"path":"../escape.txt","content":"nope"}"#,
+        ),
+        ScriptedResponse::text("Ran shell under delegated turbo; escape denied."),
+        // 3. Coordinator finishes its turn without ever pausing for approval.
+        ScriptedResponse::text("Forge completed the delegated check."),
+        // 4. Subsequent direct interactive chat to Forge MUST still pause in Ask mode.
+        ScriptedResponse::tool_call("tc-forge-direct-sh", "shell", r#"{"command":"echo direct"}"#),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Enable Turbo ONLY on Coordinator; leave Forge in Ask mode.
+    let resp = http
+        .post(format!("{base}/api/bots/coordinator/approval-mode"))
+        .json(&json!({ "approval_mode": "turbo" }))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+    // Coordinator -> Forge handoff must complete without pausing for approval.
+    let coord_turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "delegate to forge" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(coord_turn, TurnResult::Completed { .. }),
+        "Turbo Coordinator handoff must not pause for approval, got {coord_turn:?}"
+    );
+    assert!(state.list_pending_approvals(None).is_empty());
+
+    // Forge ran shell with auto_approved=true, denied ../escape.txt, and kept approval_mode=ask.
+    let forge_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        forge_session.approval_mode,
+        nirmata_daemon::state::ApprovalMode::Ask,
+        "delegated turbo must not permanently mutate worker's approval_mode"
+    );
+    assert!(forge_session
+        .tool_cards
+        .iter()
+        .any(|c| c.tool_name == "shell" && c.status == "completed" && c.auto_approved));
+    assert!(forge_session
+        .tool_cards
+        .iter()
+        .any(|c| c.tool_name == "file_write" && c.status == "denied"));
+
+    // Confirm audit tape records delegated_from="coordinator".
+    let forge_arc = state.get_bot("forge").unwrap();
+    let has_delegated_turbo_tape = forge_arc.lock().unwrap().tape.events().iter().any(|e| {
+        e.event_type == nirmata_core::TapeEventType::ToolApproved
+            && e.payload.get("auto").and_then(|v| v.as_bool()) == Some(true)
+            && e.payload.get("mode").and_then(|v| v.as_str()) == Some("turbo")
+            && e.payload.get("delegated_from").and_then(|v| v.as_str()) == Some("coordinator")
+    });
+    assert!(
+        has_delegated_turbo_tape,
+        "delegated Turbo auto-approval must log delegated_from='coordinator' on Forge's audit tape"
+    );
+
+    // Direct interactive chat to Forge must still pause for approval (Ask mode preserved).
+    let direct_turn: TurnResult = http
+        .post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "run shell directly" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        matches!(direct_turn, TurnResult::WaitingApproval { .. }),
+        "direct chat to Forge must still require approval in Ask mode, got {direct_turn:?}"
+    );
+
+    server_handle.abort();
+}
