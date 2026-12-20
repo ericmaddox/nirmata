@@ -38,6 +38,18 @@ const DAEMON_START_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct EmbeddedDaemon {
     shutdown_tx: Mutex<Option<oneshot::Sender<()>>>,
     thread: Mutex<Option<JoinHandle<()>>>,
+    /// Ephemeral per-launch 256-bit bearer token enforced on the embedded daemon.
+    /// `None` when attached to an externally managed daemon.
+    auth_token: Option<String>,
+}
+
+/// Generates a 256-bit CSPRNG hex bearer token for the embedded loopback daemon.
+fn generate_ephemeral_token() -> String {
+    format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    )
 }
 
 impl EmbeddedDaemon {
@@ -47,7 +59,15 @@ impl EmbeddedDaemon {
         Self {
             shutdown_tx: Mutex::new(None),
             thread: Mutex::new(None),
+            auth_token: None,
         }
+    }
+
+    /// Returns the ephemeral per-launch bearer token for the embedded daemon, or
+    /// `None` when attached to an external daemon.
+    #[must_use]
+    pub fn auth_token(&self) -> Option<&str> {
+        self.auth_token.as_deref()
     }
 
     /// Starts an embedded `nirmata-daemon` bound to `bind_addr` on a dedicated background
@@ -59,6 +79,8 @@ impl EmbeddedDaemon {
     ) -> Result<(Self, SocketAddr, usize), String> {
         let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
         let (ready_tx, ready_rx) = mpsc::channel::<Result<(SocketAddr, usize), String>>();
+        let auth_token = generate_ephemeral_token();
+        let daemon_auth_token = auth_token.clone();
 
         let handle = thread::Builder::new()
             .name("nirmata-embedded-daemon".to_string())
@@ -94,6 +116,7 @@ impl EmbeddedDaemon {
                         sandbox,
                         model_client,
                     ));
+                    state.set_auth_token(Some(daemon_auth_token));
                     state.set_bots_dir(bots_dir.clone());
 
                     let loaded_count = load_bots_from_dir(&bots_dir, &state);
@@ -120,6 +143,7 @@ impl EmbeddedDaemon {
                 Self {
                     shutdown_tx: Mutex::new(Some(shutdown_tx)),
                     thread: Mutex::new(Some(handle)),
+                    auth_token: Some(auth_token),
                 },
                 addr,
                 loaded_count,
@@ -465,9 +489,17 @@ fn resolve_model_endpoint() -> String {
         .unwrap_or_else(|| DEFAULT_MODEL_ENDPOINT.to_string())
 }
 
+/// Returns the ephemeral bearer token for the embedded desktop daemon, or `None`
+/// when attached to an external daemon. Never written to disk or `localStorage`.
+#[tauri::command]
+fn get_embedded_daemon_token(daemon: tauri::State<'_, EmbeddedDaemon>) -> Option<String> {
+    daemon.auth_token().map(str::to_string)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
+        .invoke_handler(tauri::generate_handler![get_embedded_daemon_token])
         .setup(|app| {
             if is_daemon_listening(DEFAULT_DAEMON_BIND, DAEMON_PROBE_TIMEOUT) {
                 eprintln!("External nirmata-daemon detected on {DEFAULT_DAEMON_BIND}; attaching");
@@ -619,6 +651,63 @@ mod tests {
             "embedded daemon should accept TCP connections on {addr}"
         );
 
+        let token = daemon
+            .auth_token()
+            .expect("embedded daemon must issue an ephemeral bearer token");
+        assert_eq!(token.len(), 64, "expected 256-bit hex bearer token");
+
+        // /api/health stays accessible without auth.
+        let health_status = http_get_status(addr, "/api/health", None);
+        assert_eq!(health_status, 200, "/api/health must return 200 without auth");
+
+        // /api/bots rejects missing or invalid bearer tokens.
+        let unauth_status = http_get_status(addr, "/api/bots", None);
+        assert_eq!(
+            unauth_status, 401,
+            "/api/bots must return 401 without bearer token"
+        );
+        let wrong_status = http_get_status(addr, "/api/bots", Some("wrong-token"));
+        assert_eq!(
+            wrong_status, 401,
+            "/api/bots must return 401 with invalid bearer token"
+        );
+
+        // /api/bots succeeds with the ephemeral embedded daemon token.
+        let auth_status = http_get_status(addr, "/api/bots", Some(token));
+        assert_eq!(
+            auth_status, 200,
+            "/api/bots must return 200 with embedded ephemeral bearer token"
+        );
+
+        // External attachment carries no embedded token.
+        assert!(EmbeddedDaemon::attached_external().auth_token().is_none());
+
         daemon.shutdown();
+    }
+
+    fn http_get_status(addr: SocketAddr, path: &str, bearer: Option<&str>) -> u16 {
+        use std::io::{Read, Write};
+
+        let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+            .expect("connect to embedded daemon");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set read timeout");
+        let auth_header = bearer
+            .map(|t| format!("Authorization: Bearer {t}\r\n"))
+            .unwrap_or_default();
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {addr}\r\n{auth_header}Connection: close\r\n\r\n"
+        );
+        stream.write_all(req.as_bytes()).expect("write request");
+        let mut buf = String::new();
+        stream.read_to_string(&mut buf).expect("read response");
+        let status_line = buf.lines().next().expect("HTTP status line");
+        status_line
+            .split_whitespace()
+            .nth(1)
+            .expect("HTTP status code")
+            .parse::<u16>()
+            .expect("numeric status code")
     }
 }

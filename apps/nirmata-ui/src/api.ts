@@ -55,8 +55,47 @@ export function normalizeBaseUrl(raw: string): string {
 
 export const DAEMON_TOKEN_STORAGE_KEY = "nirmata_daemon_token";
 
-/// Optional daemon bearer token (`localStorage` key `nirmata_daemon_token`).
-/// Auth applies whenever `NIRMATA_DAEMON_TOKEN` is set on the daemon, including on loopback.
+interface TauriInternals {
+  invoke?: <T>(cmd: string, args?: Record<string, unknown>) => Promise<T>;
+}
+
+declare global {
+  interface Window {
+    __TAURI_INTERNALS__?: TauriInternals;
+  }
+}
+
+/// Ephemeral per-launch bearer token fetched once from the embedded Tauri daemon.
+/// Held strictly in memory (never written to `localStorage` or disk) and only sent
+/// to `DEFAULT_DAEMON_URL`.
+let embeddedDaemonToken: string | null = null;
+let embeddedTokenPromise: Promise<string | null> | null = null;
+
+export function initEmbeddedDaemonToken(): Promise<string | null> {
+  if (embeddedTokenPromise) {
+    return embeddedTokenPromise;
+  }
+  const invoke =
+    typeof window !== "undefined" ? window.__TAURI_INTERNALS__?.invoke : undefined;
+  if (typeof invoke !== "function") {
+    embeddedTokenPromise = Promise.resolve(null);
+    return embeddedTokenPromise;
+  }
+  embeddedTokenPromise = invoke<string | null>("get_embedded_daemon_token")
+    .then((token) => {
+      const trimmed = typeof token === "string" ? token.trim() : "";
+      embeddedDaemonToken = trimmed || null;
+      return embeddedDaemonToken;
+    })
+    .catch(() => {
+      embeddedDaemonToken = null;
+      return null;
+    });
+  return embeddedTokenPromise;
+}
+
+/// Optional user-configured daemon bearer token (`localStorage` key `nirmata_daemon_token`).
+/// Auth applies whenever `NIRMATA_DAEMON_TOKEN` is set on an external daemon, including on loopback.
 export function daemonToken(): string | null {
   try {
     const t = window.localStorage.getItem(DAEMON_TOKEN_STORAGE_KEY);
@@ -64,6 +103,15 @@ export function daemonToken(): string | null {
   } catch {
     return null;
   }
+}
+
+/// Returns the effective bearer token for `baseUrl`: the in-memory embedded Tauri
+/// token when targeting `DEFAULT_DAEMON_URL`, otherwise any user-configured token.
+function effectiveDaemonToken(baseUrl: string): string | null {
+  if (normalizeBaseUrl(baseUrl) === DEFAULT_DAEMON_URL && embeddedDaemonToken) {
+    return embeddedDaemonToken;
+  }
+  return daemonToken();
 }
 
 /// Saves the trimmed daemon bearer token, or removes the key when cleared.
@@ -93,7 +141,7 @@ export function deriveWsUrl(baseUrl: string): string {
 
 function wsUrlWithToken(baseUrl: string): string {
   const url = deriveWsUrl(baseUrl);
-  const token = daemonToken();
+  const token = effectiveDaemonToken(baseUrl);
   return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }
 
@@ -102,8 +150,9 @@ async function requestJson<T>(
   path: string,
   init?: RequestInit,
 ): Promise<T> {
+  await initEmbeddedDaemonToken();
   const url = `${normalizeBaseUrl(baseUrl)}${path}`;
-  const token = daemonToken();
+  const token = effectiveDaemonToken(baseUrl);
   const res = await fetch(url, {
     ...init,
     headers: {
@@ -114,6 +163,11 @@ async function requestJson<T>(
   });
 
   if (!res.ok) {
+    if (res.status === 401) {
+      throw new Error(
+        "Daemon authentication required (401). Click the daemon URL in the top bar to enter NIRMATA_DAEMON_TOKEN.",
+      );
+    }
     let detail = `${res.status} ${res.statusText}`;
     try {
       const text = await res.text();
@@ -527,7 +581,7 @@ export interface DaemonWsCallbacks {
 }
 
 export class DaemonWsClient {
-  private readonly wsUrl: string;
+  private readonly baseUrl: string;
   private readonly callbacks: DaemonWsCallbacks;
   private socket: WebSocket | null = null;
   private closed = false;
@@ -535,7 +589,7 @@ export class DaemonWsClient {
   private reconnectTimer: number | null = null;
 
   constructor(baseUrl: string, callbacks: DaemonWsCallbacks) {
-    this.wsUrl = wsUrlWithToken(baseUrl);
+    this.baseUrl = baseUrl;
     this.callbacks = callbacks;
   }
 
@@ -578,10 +632,22 @@ export class DaemonWsClient {
       return;
     }
     this.callbacks.onStateChange("connecting");
+    void initEmbeddedDaemonToken().then(() => {
+      if (this.closed) {
+        return;
+      }
+      this.openSocketNow();
+    });
+  }
+
+  private openSocketNow(): void {
+    if (this.closed) {
+      return;
+    }
 
     let ws: WebSocket;
     try {
-      ws = new WebSocket(this.wsUrl);
+      ws = new WebSocket(wsUrlWithToken(this.baseUrl));
     } catch {
       this.scheduleReconnect();
       return;
