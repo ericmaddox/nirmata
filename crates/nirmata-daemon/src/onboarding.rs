@@ -70,6 +70,14 @@ pub const MANIFEST: &[ManifestModel] = &[
         note: "MoE, fast for its size; the 36 GB Studio class pick.",
     },
     ManifestModel {
+        tag: "muse-glimmer-1.5",
+        display_name: "Muse Glimmer 1.5 (30B)",
+        download_gb: 19.0,
+        memory_gb: 24.0,
+        context_tokens: 32_768,
+        note: "Apache 2.0 coding/agent model; requires Ollama 0.40.25+.",
+    },
+    ManifestModel {
         tag: "qwen2.5-coder:32b",
         display_name: "Qwen2.5 Coder 32B",
         download_gb: 20.0,
@@ -282,6 +290,19 @@ mod tests {
     #[test]
     fn thirty_six_gb_recommends_30b() {
         assert_eq!(recommend(36.0).map(|m| m.tag), Some("qwen3-coder:30b"));
+    }
+
+    #[test]
+    fn manifest_includes_muse_glimmer_1_5() {
+        let model = MANIFEST
+            .iter()
+            .find(|m| m.tag == "muse-glimmer-1.5")
+            .expect("muse-glimmer-1.5 missing from MANIFEST");
+        assert_eq!(model.download_gb, 19.0);
+        assert_eq!(model.memory_gb, 24.0);
+        assert_eq!(classify_fit(model.memory_gb, 32.0), Fit::Tight);
+        assert_eq!(classify_fit(model.memory_gb, 48.0), Fit::Fits);
+        assert!(validate_custom_tag(model.tag));
     }
 
     #[test]
