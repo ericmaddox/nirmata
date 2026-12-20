@@ -76,11 +76,6 @@ impl Tool for HandoffTool {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional list of specific claims or deliverables the worker should verify and report."
-                    },
-                    "required_fields": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "Optional JSON object keys required in the worker's final reply. Omit for normal prose tasks; set ONLY when strict JSON output is required."
                     }
                 },
                 "required": ["to_bot", "assignment"],
