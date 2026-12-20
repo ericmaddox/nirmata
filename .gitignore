@@ -6,6 +6,8 @@ apps/nirmata-ui/src-tauri/gen/
 **/node_modules/
 **/dist/
 **/.vite/
+**/test-results/
+**/playwright-report/
 
 # Runtime bot state, tapes, and temporary files
 bots/dorothy/
