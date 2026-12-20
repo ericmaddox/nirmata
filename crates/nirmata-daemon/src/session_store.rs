@@ -129,6 +129,16 @@ pub fn load_session(memory_dir: &Path) -> Result<Option<PersistedBotSession>, Da
 
     match serde_json::from_str::<PersistedBotSession>(&raw) {
         Ok(mut session) => {
+            if session.schema_version > SESSION_SCHEMA_VERSION {
+                return Err(DaemonError::InvalidRequest(format!(
+                    "unsupported session.json schema_version {} (supported: <= {SESSION_SCHEMA_VERSION}); refusing to overwrite newer session",
+                    session.schema_version
+                )));
+            }
+            if session.schema_version == 0 {
+                let _ = nirmata_core::backup_file_before_migrate(&path);
+                session.schema_version = SESSION_SCHEMA_VERSION;
+            }
             if session.was_waiting_approval {
                 session.messages.push(ChatMessage::system(
                     "Daemon restarted while a tool approval was pending; please re-issue or continue if you still want to run it.",

@@ -595,6 +595,7 @@ mod tests {
 
     fn sample_bot_config(workspace: &Path) -> BotConfig {
         BotConfig {
+            schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
             bot: BotMetadata {
                 id: "coder-1".to_string(),
                 name: "Coder 1".to_string(),

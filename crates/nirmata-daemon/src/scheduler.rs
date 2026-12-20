@@ -186,6 +186,16 @@ impl Scheduler {
             }
         };
 
+        if persisted.schema_version > SCHEDULES_SCHEMA_VERSION {
+            return Err(DaemonError::InvalidRequest(format!(
+                "unsupported schedules.json schema_version {} (supported: <= {SCHEDULES_SCHEMA_VERSION}); refusing to overwrite newer schedules",
+                persisted.schema_version
+            )));
+        }
+        if persisted.schema_version == 0 {
+            let _ = nirmata_core::backup_file_before_migrate(&path);
+        }
+
         let mut guard = self
             .schedules
             .write()

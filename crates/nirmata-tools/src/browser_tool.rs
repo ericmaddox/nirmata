@@ -1907,6 +1907,7 @@ mod tests {
         let kill = KillHandle::new();
 
         let cfg = BotConfig {
+            schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
             bot: BotMetadata {
                 id: "browser-bot".to_string(),
                 name: "Browser Bot".to_string(),

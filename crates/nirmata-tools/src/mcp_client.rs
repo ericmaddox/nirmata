@@ -981,6 +981,7 @@ mod tests {
 
         let mcp_url = format!("http://{addr}/mcp");
         let mut cfg = BotConfig {
+            schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
             bot: BotMetadata {
                 id: "mcp-worker".to_string(),
                 name: "MCP Worker".to_string(),

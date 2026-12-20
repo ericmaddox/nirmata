@@ -787,6 +787,7 @@ mod tests {
         network_allowlist: Vec<&str>,
     ) -> BotConfig {
         BotConfig {
+            schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
             bot: BotMetadata {
                 id: id.to_string(),
                 name: format!("Bot {id}"),

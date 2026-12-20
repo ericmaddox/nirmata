@@ -131,6 +131,25 @@ pub struct MemorySearchHit {
     pub score: f64,
 }
 
+/// Current SQLite schema version stored in `PRAGMA user_version`.
+pub const MEMORY_SCHEMA_VERSION: u32 = 1;
+
+/// Creates a timestamped sibling backup (`<name>.bak.<unix_ts>`) before migrating
+/// an existing file on disk.
+pub fn backup_file_before_migrate(path: &Path) -> std::io::Result<Option<PathBuf>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let ts = Utc::now().timestamp();
+    let name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("data");
+    let backup = path.with_file_name(format!("{name}.bak.{ts}"));
+    fs::copy(path, &backup)?;
+    Ok(Some(backup))
+}
+
 /// SQLite + FTS5 backed per-bot private memory store with optional local embedding
 /// hybrid ranking and fail-closed trust quarantine.
 pub struct SqliteMemoryStore {
@@ -215,6 +234,31 @@ impl SqliteMemoryStore {
     }
 
     fn init_schema(&self) -> Result<(), CoreError> {
+        let current_version: u32 = self
+            .conn
+            .query_row("PRAGMA user_version;", [], |row| row.get(0))?;
+        if current_version > MEMORY_SCHEMA_VERSION {
+            return Err(CoreError::Validation(format!(
+                "unsupported memory.db schema version {current_version} (supported: <= {MEMORY_SCHEMA_VERSION}); refusing to open newer database"
+            )));
+        }
+
+        if current_version == 0 {
+            let had_existing_table: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'memories';",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if had_existing_table.is_some() {
+                if let Some(ref db_path) = self.path {
+                    let _ = backup_file_before_migrate(db_path);
+                }
+            }
+        }
+
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
@@ -238,6 +282,8 @@ impl SqliteMemoryStore {
                  content
              );",
         )?;
+        self.conn
+            .execute_batch(&format!("PRAGMA user_version = {MEMORY_SCHEMA_VERSION};"))?;
         #[cfg(target_os = "macos")]
         {
             self.conn.execute_batch(

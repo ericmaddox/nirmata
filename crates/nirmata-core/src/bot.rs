@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use crate::error::CoreError;
 use crate::risk::PermissionProfile;
 
+/// Current on-disk schema version for `bot.toml`.
+pub const BOT_CONFIG_SCHEMA_VERSION: u32 = 1;
 /// Default maximum context window size in tokens.
 pub const DEFAULT_MAX_CONTEXT_TOKENS: usize = 131_072;
 /// Default maximum agent steps per run.
@@ -24,6 +26,10 @@ pub const MAX_SKILL_DESCRIPTION_CHARS: usize = 160;
 
 const fn default_true() -> bool {
     true
+}
+
+const fn default_bot_config_schema_version() -> u32 {
+    BOT_CONFIG_SCHEMA_VERSION
 }
 
 const fn default_max_context_tokens() -> usize {
@@ -361,6 +367,9 @@ impl McpServerConfig {
 /// Complete parsed representation of `bot.toml`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BotConfig {
+    /// On-disk schema version (defaults to `1` for existing `bot.toml` files).
+    #[serde(default = "default_bot_config_schema_version")]
+    pub schema_version: u32,
     /// Bot identity and role metadata.
     pub bot: BotMetadata,
     /// Model configuration.
@@ -388,6 +397,12 @@ impl BotConfig {
 
     /// Validates all fail-closed configuration invariants.
     pub fn validate(&self) -> Result<(), CoreError> {
+        if self.schema_version == 0 || self.schema_version > BOT_CONFIG_SCHEMA_VERSION {
+            return Err(CoreError::InvalidConfig(format!(
+                "unsupported bot.toml schema_version {} (supported: 1..={BOT_CONFIG_SCHEMA_VERSION})",
+                self.schema_version
+            )));
+        }
         if self.bot.id.trim().is_empty() {
             return Err(CoreError::InvalidConfig(
                 "bot.id must not be empty".to_string(),
