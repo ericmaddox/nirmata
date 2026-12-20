@@ -1778,7 +1778,7 @@ async fn fixture_p15_handoff_budget() -> Result<String> {
         ScriptedResponse::tool_call("h3", "handoff", r#"{"to_bot":"forge","assignment":"once more"}"#),
         ScriptedResponse::text("done"),
         ScriptedResponse::tool_call("h4", "handoff", r#"{"to_bot":"forge","assignment":"please now"}"#),
-        ScriptedResponse::text("budget stopped me"),
+        // Budget exhaustion now hard-stops the turn immediately (no extra LLM call).
         ScriptedResponse::tool_call("h5", "handoff", r#"{"to_bot":"forge","assignment":"read missing"}"#),
         ScriptedResponse::tool_call("fr1", "file_read", r#"{"path":"./missing.txt"}"#),
         ScriptedResponse::text("could not read"),

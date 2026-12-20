@@ -168,10 +168,12 @@ pub fn extract_content_tool_call(
             .get("to_bot")
             .and_then(|v| v.as_str())
             .is_some_and(|s| !s.trim().is_empty());
-        let assignment_ok = obj
+        let assignment_str = obj
             .get("assignment")
             .and_then(|v| v.as_str())
-            .is_some_and(|s| !s.trim().is_empty());
+            .map(str::trim)
+            .unwrap_or("");
+        let assignment_ok = !assignment_str.is_empty() && !is_chatter_handoff_assignment(assignment_str);
         if to_bot_ok && assignment_ok {
             let serialized_args = serde_json::to_string(&val).ok()?;
             return Some(crate::types::ToolCall {
@@ -186,6 +188,35 @@ pub fn extract_content_tool_call(
     }
 
     None
+}
+
+/// Returns `true` when a bare `{"to_bot": ..., "assignment": ...}` object emitted by a
+/// small local model is actually conversational chatter (e.g. `"Congratulations!"`,
+/// `"No, thank you!"`, `"Understood. Here are the tasks tried..."`) rather than a real task
+/// assignment, so it is never mistakenly dispatched as a tool call.
+#[must_use]
+pub fn is_chatter_handoff_assignment(text: &str) -> bool {
+    let lower = text.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    const CHATTER_PREFIXES: &[&str] = &[
+        "congratulations",
+        "thank you",
+        "thanks!",
+        "thanks for",
+        "no, thank you",
+        "no thank you",
+        "you're welcome",
+        "understood.",
+        "understood!",
+        "i'm here to help",
+        "here are the tasks tried",
+        "feel free to ask",
+        "is there anything else",
+        "let me know if you need",
+    ];
+    CHATTER_PREFIXES.iter().any(|p| lower.starts_with(p))
 }
 
 /// Strips a markdown fenced code block (e.g. ```` ```json ... ``` ````), including any
@@ -639,5 +670,17 @@ mod tests {
         // Missing or empty required fields must NOT recover.
         let missing_assignment = r#"{"to_bot": "forge", "assignment": "   "}"#;
         assert!(extract_content_tool_call(missing_assignment, &lead_tools).is_none());
+
+        // Conversational chatter wrapped in bare handoff JSON must NOT dispatch as a tool call.
+        for chatter in [
+            r#"{"to_bot": "forge", "assignment": "Congratulations! The 'Hello, World!' program executed successfully."}"#,
+            r#"{"to_bot": "forge", "assignment": "No, thank you! I'm here to help."}"#,
+            r#"{"to_bot": "forge", "assignment": "Understood. Here are the tasks tried before the budget was exhausted."}"#,
+        ] {
+            assert!(
+                extract_content_tool_call(chatter, &lead_tools).is_none(),
+                "chatter must not recover as handoff: {chatter}"
+            );
+        }
     }
 }

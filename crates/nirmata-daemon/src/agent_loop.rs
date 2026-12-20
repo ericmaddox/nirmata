@@ -974,6 +974,8 @@ async fn drive_agent_loop(
                         effective_enabled_tools(&bot, tool_scope_override.as_deref());
                     if let Some(extracted) = extract_content_tool_call(content, &allowed_names) {
                         tool_calls.push(extracted);
+                    } else if let Some(unwrapped) = unwrap_chatter_handoff_json(content) {
+                        msg.content = Some(unwrapped);
                     }
                 }
             }
@@ -1118,6 +1120,31 @@ fn missing_required_output_fields(reply: &str, required_fields: &[String]) -> Ve
         .filter(|k| !obj.contains_key(k.as_str()))
         .cloned()
         .collect()
+}
+
+/// If a small Lead model wrapped conversational prose inside a bare
+/// `{"to_bot": "...", "assignment": "..."}` JSON object (which `repair.rs` intentionally
+/// declines to extract as a tool call), unwrap it to the plain `assignment` prose string.
+fn unwrap_chatter_handoff_json(content: &str) -> Option<String> {
+    let (val, _) = repair_tool_call_json(content).ok()?;
+    let obj = val.as_object()?;
+    if obj.contains_key("name") {
+        return None;
+    }
+    let to_bot_ok = obj
+        .get("to_bot")
+        .and_then(|v| v.as_str())
+        .is_some_and(|s| !s.trim().is_empty());
+    let assignment = obj
+        .get("assignment")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    if to_bot_ok && nirmata_model::repair::is_chatter_handoff_assignment(assignment) {
+        Some(assignment.to_string())
+    } else {
+        None
+    }
 }
 
 /// Ensures every [`ToolCall`] in a single assistant turn has a non-empty, unique ID
@@ -2446,7 +2473,65 @@ fn record_executed_output(
 
         // 4. LoopBreaker: record successful call signature (prevents identical repeats in same turn);
         // on failure #2 emit PremiseCheckTriggered and hard-stop with a plain-language error.
-        if output.success || is_pending_handoff {
+        let handoff_parsed = if tool_name.trim().eq_ignore_ascii_case("handoff") {
+            serde_json::from_str::<serde_json::Value>(&output.output).ok()
+        } else {
+            None
+        };
+        let handoff_budget_exhausted = handoff_parsed
+            .as_ref()
+            .and_then(|v| v.get("summary").and_then(|s| s.as_str()))
+            .filter(|s| s.starts_with("Handoff budget exhausted:"))
+            .map(str::to_string);
+        let handoff_verified_reply = if output.success && is_repaired {
+            handoff_parsed.as_ref().and_then(|v| {
+                if v.get("status").and_then(|s| s.as_str()) == Some("verified") {
+                    let to_bot = v.get("to_bot").and_then(|s| s.as_str()).unwrap_or("worker");
+                    let summary = v
+                        .get("summary")
+                        .and_then(|s| s.as_str())
+                        .map(str::trim)
+                        .unwrap_or("Task completed.");
+                    let evidence = v
+                        .get("evidence_tape_ref")
+                        .and_then(|s| s.as_str())
+                        .map(|e| format!("\n\nEvidence: `{e}`"))
+                        .unwrap_or_default();
+                    Some(format!("Handoff to {to_bot} verified:\n\n{summary}{evidence}"))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
+
+        if let Some(reason) = handoff_budget_exhausted {
+            // Hard-stop immediately on handoff budget exhaustion so the model cannot keep
+            // calling `handoff` past the cap (e.g. wrapping its apology in bare handoff JSON).
+            let asst_msg = ChatMessage::assistant(&reason);
+            bot.messages.push(asst_msg.clone());
+            bot.status = BotStatus::Idle;
+            premise_msg = Some(asst_msg);
+            halt_result = Some(TurnResult::Halted {
+                reason,
+                steps: bot.loop_breaker.steps_taken(),
+            });
+        } else if let Some(reply) = handoff_verified_reply {
+            // Mirror Hermes's single-deliverable completion: finish the Lead turn cleanly with
+            // the verified worker summary instead of re-invoking a small model that may emit
+            // redundant chatter wrapped as another `handoff` call.
+            bot.loop_breaker.record_successful_call(tool_name, args);
+            let asst_msg = ChatMessage::assistant(&reply);
+            bot.messages.push(asst_msg.clone());
+            bot.status = BotStatus::Idle;
+            premise_msg = Some(asst_msg);
+            halt_result = Some(TurnResult::Completed {
+                reply,
+                steps: bot.loop_breaker.steps_taken(),
+                changed_files: collected_changed_files.clone(),
+            });
+        } else if output.success || is_pending_handoff {
             if output.success {
                 bot.loop_breaker.record_successful_call(tool_name, args);
             }

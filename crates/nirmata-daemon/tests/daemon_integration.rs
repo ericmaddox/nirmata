@@ -5052,7 +5052,7 @@ async fn handoff_retry_budget_and_verified_means_success() {
         ScriptedResponse::tool_call("h3", "handoff", r#"{"to_bot":"forge","assignment":"run the above script"}"#),
         ScriptedResponse::text("done three"),
         ScriptedResponse::tool_call("h4", "handoff", r#"{"to_bot":"forge","assignment":"please execute it now"}"#),
-        ScriptedResponse::text("budget stopped me"),
+        // Budget exhaustion hard-stops Turn 1 immediately (no extra LLM call).
         // Turn 2 (budget resets): forge tool fails, then prose summary.
         ScriptedResponse::tool_call("h5", "handoff", r#"{"to_bot":"forge","assignment":"read the missing file"}"#),
         ScriptedResponse::tool_call("fr1", "file_read", r#"{"path":"./missing.txt"}"#),
@@ -5071,13 +5071,19 @@ async fn handoff_retry_budget_and_verified_means_success() {
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
 
-    for msg in ["delegate repeatedly", "delegate again"] {
-        let turn: TurnResult = http
-            .post(format!("{base}/api/bots/coordinator/chat"))
-            .json(&json!({ "message": msg }))
-            .send().await.unwrap().json().await.unwrap();
-        assert!(matches!(turn, TurnResult::Completed { .. }), "{turn:?}");
-    }
+    let turn1: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "delegate repeatedly" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(
+        matches!(turn1, TurnResult::Halted { ref reason, .. } if reason.contains("Handoff budget exhausted")),
+        "4th handoff must hard-stop Turn 1 immediately: {turn1:?}"
+    );
+    let turn2: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "delegate again" }))
+        .send().await.unwrap().json().await.unwrap();
+    assert!(matches!(turn2, TurnResult::Completed { .. }), "{turn2:?}");
 
     let session: BotSessionResponse = http
         .get(format!("{base}/api/bots/coordinator/session"))
@@ -5161,7 +5167,10 @@ async fn handoff_multi_tool_unrecovered_failure_and_budget_tape_log() {
         .json()
         .await
         .unwrap();
-    assert!(matches!(turn, TurnResult::Completed { .. }), "{turn:?}");
+    assert!(
+        matches!(turn, TurnResult::Halted { ref reason, .. } if reason.contains("Handoff budget exhausted")),
+        "4th handoff must hard-stop immediately: {turn:?}"
+    );
 
     let session: BotSessionResponse = http
         .get(format!("{base}/api/bots/coordinator/session"))
