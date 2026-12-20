@@ -94,6 +94,10 @@ pub enum ModelError {
     #[error("missing API key for provider '{0}'")]
     MissingProviderKey(String),
 
+    /// Streaming model response timed out waiting for the first token or next chunk.
+    #[error("model stream timed out: {0}")]
+    StreamTimeout(String),
+
     /// Mock model server/client had no scripted responses left.
     #[error("mock model queue exhausted: {0}")]
     MockExhausted(String),

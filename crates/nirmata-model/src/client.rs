@@ -19,6 +19,46 @@ use crate::types::{
 /// Default HTTP request timeout for local model completions (5 minutes).
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Default timeout waiting for the first streamed chunk (allows local prefill / reasoning
+/// while firing cleanly before [`DEFAULT_REQUEST_TIMEOUT`]).
+const DEFAULT_FIRST_TOKEN_TIMEOUT: Duration = Duration::from_secs(240);
+
+/// Default inter-chunk idle stall timeout once streaming has produced at least one chunk.
+const DEFAULT_INTER_CHUNK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Reads the next item from a streamed HTTP response under a two-stage idle watchdog:
+/// a generous first-token window before any chunk arrives, and a tighter inter-chunk
+/// window once streaming is underway.
+pub(crate) async fn next_stream_chunk<S, T, E>(
+    stream: &mut S,
+    saw_first_chunk: bool,
+    first_token_timeout: Duration,
+    inter_chunk_timeout: Duration,
+) -> Result<Option<T>, ModelError>
+where
+    S: futures_util::Stream<Item = Result<T, E>> + Unpin,
+    ModelError: From<E>,
+{
+    let window = if saw_first_chunk {
+        inter_chunk_timeout
+    } else {
+        first_token_timeout
+    };
+    match tokio::time::timeout(window, stream.next()).await {
+        Ok(Some(Ok(item))) => Ok(Some(item)),
+        Ok(Some(Err(err))) => Err(ModelError::from(err)),
+        Ok(None) => Ok(None),
+        Err(_) if !saw_first_chunk => Err(ModelError::StreamTimeout(format!(
+            "no output received within {:.1}s (first-token timeout)",
+            first_token_timeout.as_secs_f64()
+        ))),
+        Err(_) => Err(ModelError::StreamTimeout(format!(
+            "no new chunk received for {:.1}s (inter-chunk idle timeout)",
+            inter_chunk_timeout.as_secs_f64()
+        ))),
+    }
+}
+
 /// Asynchronous client interface for local OpenAI-compatible model backends.
 #[async_trait]
 pub trait ModelClient: Send + Sync {
@@ -230,8 +270,17 @@ impl OpenAiLocalClient {
             Some(on_delta) => {
                 let mut stream = resp.bytes_stream();
                 let mut buffer = String::new();
-                while let Some(chunk_res) = stream.next().await {
-                    buffer.push_str(&String::from_utf8_lossy(&chunk_res?));
+                let mut saw_first_chunk = false;
+                while let Some(chunk) = next_stream_chunk(
+                    &mut stream,
+                    saw_first_chunk,
+                    DEFAULT_FIRST_TOKEN_TIMEOUT,
+                    DEFAULT_INTER_CHUNK_TIMEOUT,
+                )
+                .await?
+                {
+                    saw_first_chunk = true;
+                    buffer.push_str(&String::from_utf8_lossy(&chunk));
                     while let Some(newline_pos) = buffer.find('\n') {
                         let line = buffer[..newline_pos].trim().to_string();
                         buffer.drain(..=newline_pos);
@@ -557,8 +606,16 @@ impl ModelClient for OpenAiLocalClient {
         let mut content_buf = String::new();
         let mut tool_acc: BTreeMap<usize, (String, String, String, String)> = BTreeMap::new();
 
-        while let Some(chunk_res) = stream.next().await {
-            let bytes = chunk_res?;
+        let mut saw_first_chunk = false;
+        while let Some(bytes) = next_stream_chunk(
+            &mut stream,
+            saw_first_chunk,
+            DEFAULT_FIRST_TOKEN_TIMEOUT,
+            DEFAULT_INTER_CHUNK_TIMEOUT,
+        )
+        .await?
+        {
+            saw_first_chunk = true;
             buffer.push_str(&String::from_utf8_lossy(&bytes));
 
             while let Some(newline_pos) = buffer.find('\n') {
@@ -1049,5 +1106,86 @@ mod tests {
         let resp = client.chat(&req).await.unwrap();
         server.await.unwrap();
         assert_eq!(resp.message.content.as_deref(), Some("fallback ok"));
+    }
+
+    #[tokio::test]
+    async fn stream_watchdog_first_token_timeout() {
+        let mut stream = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+        let err = next_stream_chunk(
+            &mut stream,
+            false,
+            Duration::from_millis(60),
+            Duration::from_millis(30),
+        )
+        .await
+        .expect_err("expected first-token timeout");
+        let msg = err.to_string();
+        assert!(msg.contains("first-token timeout"), "unexpected error: {msg}");
+    }
+
+    #[tokio::test]
+    async fn stream_watchdog_inter_chunk_idle_timeout() {
+        let mut stream = Box::pin(futures_util::stream::unfold(0u8, |state| async move {
+            if state == 0 {
+                Some((Ok::<Vec<u8>, std::io::Error>(b"chunk1".to_vec()), 1))
+            } else {
+                std::future::pending().await
+            }
+        }));
+        let first = next_stream_chunk(
+            &mut stream,
+            false,
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+        )
+        .await
+        .expect("first chunk should succeed");
+        assert_eq!(first, Some(b"chunk1".to_vec()));
+
+        let err = next_stream_chunk(
+            &mut stream,
+            true,
+            Duration::from_millis(120),
+            Duration::from_millis(40),
+        )
+        .await
+        .expect_err("expected inter-chunk idle timeout");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("inter-chunk idle timeout"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[tokio::test]
+    async fn stream_watchdog_completes_within_windows() {
+        let mut stream = Box::pin(futures_util::stream::unfold(0u8, |state| async move {
+            match state {
+                0 => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Some((Ok::<Vec<u8>, std::io::Error>(b"a".to_vec()), 1))
+                }
+                1 => {
+                    tokio::time::sleep(Duration::from_millis(15)).await;
+                    Some((Ok::<Vec<u8>, std::io::Error>(b"b".to_vec()), 2))
+                }
+                _ => None,
+            }
+        }));
+        let mut out = Vec::new();
+        let mut saw_first = false;
+        while let Some(chunk) = next_stream_chunk(
+            &mut stream,
+            saw_first,
+            Duration::from_millis(120),
+            Duration::from_millis(60),
+        )
+        .await
+        .expect("chunks should arrive within timeout windows")
+        {
+            saw_first = true;
+            out.extend_from_slice(&chunk);
+        }
+        assert_eq!(out, b"ab");
     }
 }
