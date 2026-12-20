@@ -717,6 +717,7 @@ async fn drive_agent_loop(
     delegated_turbo_from: Option<String>,
 ) -> Result<TurnResult, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
+    let mut nudged_missing_tool = false;
 
     loop {
         // First drain any remaining tool calls from an interrupted multi-tool turn.
@@ -952,7 +953,7 @@ async fn drive_agent_loop(
         });
         let resp = resp?;
 
-        let (assistant_msg, workbench_snapshot, tool_calls) = {
+        let (assistant_msg, workbench_snapshot, tool_calls, should_nudge_missing_tool) = {
             let mut bot = bot_arc
                 .lock()
                 .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
@@ -974,6 +975,10 @@ async fn drive_agent_loop(
                         effective_enabled_tools(&bot, tool_scope_override.as_deref());
                     if let Some(extracted) = extract_content_tool_call(content, &allowed_names) {
                         tool_calls.push(extracted);
+                        // Raw JSON arguments are now preserved in `msg.tool_calls`, the
+                        // collapsible `ToolCard`, and the audit tape; clear `msg.content`
+                        // so duplicate raw JSON is not rendered as a chat bubble.
+                        msg.content = None;
                     } else if let Some(unwrapped) = unwrap_chatter_handoff_json(content) {
                         msg.content = Some(unwrapped);
                     }
@@ -987,11 +992,32 @@ async fn drive_agent_loop(
             bot.messages.push(msg.clone());
             bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
 
-            if tool_calls.is_empty() && !overnight_mode {
+            let should_nudge_missing_tool = if is_delegated
+                && tool_calls.is_empty()
+                && !overnight_mode
+                && !nudged_missing_tool
+            {
+                tool_scope_override.as_deref().is_some_and(|scope| {
+                    tool_scope_requires_action_evidence(scope)
+                        && !has_completed_scoped_tool_for_run(&bot.tool_cards, &run_id, scope)
+                })
+            } else {
+                false
+            };
+
+            if should_nudge_missing_tool {
+                let scope_display = tool_scope_override
+                    .as_deref()
+                    .unwrap_or(&[])
+                    .join(", ");
+                bot.messages.push(ChatMessage::system(format!(
+                    "You have not executed any tool from your assigned tool_scope ({scope_display}) yet. Call the required tool first, then summarize the observed result."
+                )));
+            } else if tool_calls.is_empty() && !overnight_mode {
                 bot.status = BotStatus::Idle;
             }
 
-            (msg, bot.workbench.clone(), tool_calls)
+            (msg, bot.workbench.clone(), tool_calls, should_nudge_missing_tool)
         };
 
         state.emit(DaemonEvent::WorkbenchUpdated {
@@ -1002,6 +1028,11 @@ async fn drive_agent_loop(
             bot_id: bot_id.to_string(),
             message: assistant_msg.clone(),
         });
+
+        if should_nudge_missing_tool {
+            nudged_missing_tool = true;
+            continue;
+        }
 
         if tool_calls.is_empty() {
             if !overnight_mode {
@@ -2768,7 +2799,7 @@ async fn execute_handoff_tool_proposal(
         assignment
     } else {
         format!(
-            "{assignment}\n\nOutput requirement: return your final reply as a valid JSON object containing these required keys: {}.",
+            "{assignment}\n\nOutput requirement: after executing any required tools, return your final reply as a valid JSON object containing these required keys: {}.",
             required_fields.join(", ")
         )
     };
@@ -2851,6 +2882,65 @@ fn is_synthetic_loop_breaker_card(card: &ToolCard) -> bool {
     output.starts_with("ALREADY COMPLETED: Tool '")
         || (output.starts_with("Completed: '")
             && output.contains("already succeeded earlier in this turn (stopped repeated call #"))
+}
+
+/// Action tools that require recorded execution evidence before a delegated handoff
+/// requesting them in `tool_scope` may be marked [`HandoffStatus::Verified`].
+const ACTION_TOOLS_REQUIRING_EVIDENCE: &[&str] = &[
+    "python",
+    "shell",
+    "argv_exec",
+    "file_write",
+    "file_edit",
+    "browser_control",
+];
+
+fn tool_scope_requires_action_evidence(tool_scope: &[String]) -> bool {
+    tool_scope
+        .iter()
+        .any(|t| ACTION_TOOLS_REQUIRING_EVIDENCE.contains(&t.as_str()))
+}
+
+fn has_completed_scoped_tool_for_run(
+    cards: &[ToolCard],
+    run_id: &str,
+    tool_scope: &[String],
+) -> bool {
+    cards.iter().any(|c| {
+        c.run_id.as_deref() == Some(run_id)
+            && c.status == "completed"
+            && c.exit_code.is_none_or(|code| code == 0)
+            && !is_synthetic_loop_breaker_card(c)
+            && tool_scope.iter().any(|t| t == &c.tool_name)
+    })
+}
+
+/// Returns a plain-language failure reason when a delegated handoff requested an
+/// action tool in `tool_scope` (e.g. `python`, `file_write`) but the worker
+/// completed zero calls to any tool in `tool_scope` since `cards_before`.
+fn missing_required_tool_evidence(
+    to_arc: &Arc<std::sync::Mutex<crate::state::BotRuntime>>,
+    cards_before: usize,
+    tool_scope: &[String],
+) -> Option<String> {
+    if !tool_scope_requires_action_evidence(tool_scope) {
+        return None;
+    }
+    let bot = to_arc.lock().ok()?;
+    let new_cards = bot.tool_cards.get(cards_before..).unwrap_or(&[]);
+    let has_completed = new_cards.iter().any(|c| {
+        c.status == "completed"
+            && c.exit_code.is_none_or(|code| code == 0)
+            && !is_synthetic_loop_breaker_card(c)
+            && tool_scope.iter().any(|t| t == &c.tool_name)
+    });
+    if has_completed {
+        None
+    } else {
+        Some(format!(
+            "worker returned a reply without executing any requested tool ({tool_scope:?}); no tool execution evidence was recorded"
+        ))
+    }
 }
 
 /// Returns a plain-language description of the last unrecovered tool
@@ -3167,6 +3257,18 @@ async fn execute_handoff_with_card(
                     changed_paths: changed_files,
                     evidence_tape_ref: evidence_ref,
                 }
+            } else if let Some(missing) =
+                missing_required_tool_evidence(&to_arc, cards_before, &req.tool_scope)
+            {
+                HandoffResult {
+                    status: HandoffStatus::Failed,
+                    summary: format!(
+                        "Worker '{}' did not verify the assignment: {missing}. Reply: {reply}",
+                        req.to_bot
+                    ),
+                    changed_paths: changed_files,
+                    evidence_tape_ref: evidence_ref,
+                }
             } else {
                 HandoffResult {
                     status: HandoffStatus::Verified,
@@ -3377,6 +3479,22 @@ async fn complete_pending_handoff_after_approval(
                     status: HandoffStatus::Failed,
                     summary: format!(
                         "Worker '{}' did not complete the assignment: {failure}. Summary: {reply}",
+                        rec.request.to_bot
+                    ),
+                    changed_paths: changed_files.clone(),
+                    evidence_tape_ref: evidence_ref,
+                }
+            } else if let Some(missing) = state
+                .get_bot(&rec.request.to_bot)
+                .ok()
+                .and_then(|arc| {
+                    missing_required_tool_evidence(&arc, rec.cards_before, &rec.request.tool_scope)
+                })
+            {
+                HandoffResult {
+                    status: HandoffStatus::Failed,
+                    summary: format!(
+                        "Worker '{}' did not verify the assignment: {missing}. Reply: {reply}",
                         rec.request.to_bot
                     ),
                     changed_paths: changed_files.clone(),
