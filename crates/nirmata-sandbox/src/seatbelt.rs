@@ -39,33 +39,28 @@ pub fn validate_seatbelt_path(path: &Path) -> Result<String, SandboxError> {
     Ok(normalized.to_string())
 }
 
-/// If `program` is a macOS Python framework launcher binary
+/// If `program` is a validated POSIX macOS Python framework launcher path
 /// (`.../Python*.framework/Versions/<ver>/bin/python*`), returns the sibling
 /// inner Mach-O executable (`.../Versions/<ver>/Resources/Python.app/Contents/MacOS/Python`)
 /// that the launcher `posix_spawn`s on macOS (python.org, Homebrew, and Command Line Tools).
-fn python_framework_exec_target(program: &Path) -> Option<std::path::PathBuf> {
-    let bin_dir = program.parent()?;
-    if bin_dir.file_name().and_then(|n| n.to_str()) != Some("bin") {
+fn python_framework_exec_target(program: &str) -> Option<String> {
+    let (bin_dir, _exe) = program.rsplit_once('/')?;
+    let (version_dir, bin_name) = bin_dir.rsplit_once('/')?;
+    if bin_name != "bin" {
         return None;
     }
-    let version_dir = bin_dir.parent()?;
-    let versions_dir = version_dir.parent()?;
-    if versions_dir.file_name().and_then(|n| n.to_str()) != Some("Versions") {
+    let (versions_dir, _ver) = version_dir.rsplit_once('/')?;
+    let (framework_dir, versions_name) = versions_dir.rsplit_once('/')?;
+    if versions_name != "Versions" {
         return None;
     }
-    let framework_dir = versions_dir.parent()?;
-    let fw_name = framework_dir.file_name().and_then(|n| n.to_str())?;
+    let fw_name = framework_dir.rsplit('/').next()?;
     if !fw_name.starts_with("Python") || !fw_name.ends_with(".framework") {
         return None;
     }
-    Some(
-        version_dir
-            .join("Resources")
-            .join("Python.app")
-            .join("Contents")
-            .join("MacOS")
-            .join("Python"),
-    )
+    Some(format!(
+        "{version_dir}/Resources/Python.app/Contents/MacOS/Python"
+    ))
 }
 
 /// Generates a fail-closed macOS Seatbelt (`.sb`) sandbox profile for `spec`.
@@ -75,9 +70,7 @@ fn python_framework_exec_target(program: &Path) -> Option<std::path::PathBuf> {
 pub fn generate_seatbelt_profile(spec: &CommandSpec) -> Result<String, SandboxError> {
     let cwd = validate_seatbelt_path(&spec.cwd)?;
     let program = validate_seatbelt_path(&spec.program)?;
-    let framework_exec = python_framework_exec_target(&spec.program)
-        .map(|p| validate_seatbelt_path(&p))
-        .transpose()?;
+    let framework_exec = python_framework_exec_target(&program);
 
     let mut read_paths = BTreeSet::new();
     read_paths.insert(cwd);
