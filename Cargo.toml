@@ -60,3 +60,4 @@ nirmata-egress = { path = "crates/nirmata-egress" }
 nirmata-model = { path = "crates/nirmata-model" }
 nirmata-tools = { path = "crates/nirmata-tools" }
 nirmata-daemon = { path = "crates/nirmata-daemon" }
+proptest = "1.6"

@@ -61,10 +61,11 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Build Frontend (TypeScript + Vite)
+      - name: Build & Unit-Test Frontend (Vitest + TypeScript + Vite)
         working-directory: apps/nirmata-ui
         run: |
           npm ci
+          npm test
           npm run build
 
       - name: Install Linux Tauri system dependencies
@@ -99,3 +100,30 @@ jobs:
       - name: Run npm audit (high/critical)
         working-directory: apps/nirmata-ui
         run: npm audit --audit-level=high
+
+  ui-e2e:
+    name: UI E2E Smoke (Playwright)
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v5
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v5
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/nirmata-ui/package-lock.json
+
+      - name: Install dependencies & Playwright Chromium
+        working-directory: apps/nirmata-ui
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      - name: Build & Run Playwright E2E
+        working-directory: apps/nirmata-ui
+        run: |
+          npm run build
+          npm run test:e2e
