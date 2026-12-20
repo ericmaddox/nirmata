@@ -3140,11 +3140,17 @@ async fn execute_handoff_with_card(
             ..
         }) => {
             if let Some(invoked_tool) = detect_raw_tool_call_summary(&reply) {
+                let worker_enabled = to_arc
+                    .lock()
+                    .map(|b| b.folder.config.tools.enabled.clone())
+                    .unwrap_or_default();
                 HandoffResult {
                     status: HandoffStatus::Failed,
-                    summary: format!(
-                        "Malformed summary: worker '{}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings.",
-                        req.to_bot
+                    summary: format_raw_tool_call_handoff_failure(
+                        &req.to_bot,
+                        &invoked_tool,
+                        &req.tool_scope,
+                        &worker_enabled,
                     ),
                     changed_paths: changed_files,
                     evidence_tape_ref: evidence_ref,
@@ -3342,11 +3348,22 @@ async fn complete_pending_handoff_after_approval(
             ..
         }) => {
             if let Some(invoked_tool) = detect_raw_tool_call_summary(reply) {
+                let worker_enabled = state
+                    .get_bot(&rec.request.to_bot)
+                    .ok()
+                    .and_then(|arc| {
+                        arc.lock()
+                            .ok()
+                            .map(|b| b.folder.config.tools.enabled.clone())
+                    })
+                    .unwrap_or_default();
                 HandoffResult {
                     status: HandoffStatus::Failed,
-                    summary: format!(
-                        "Malformed summary: worker '{}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings.",
-                        rec.request.to_bot
+                    summary: format_raw_tool_call_handoff_failure(
+                        &rec.request.to_bot,
+                        &invoked_tool,
+                        &rec.request.tool_scope,
+                        &worker_enabled,
                     ),
                     changed_paths: changed_files.clone(),
                     evidence_tape_ref: evidence_ref,
@@ -3499,6 +3516,33 @@ async fn complete_pending_handoff_after_approval(
 ///
 /// Returns `Some(tool_name)` when the entire trimmed (or markdown-fenced) reply is a
 /// tool-call JSON object (or non-empty array of tool-call objects). Normal prose is unaffected.
+/// Formats a handoff failure when a worker returns a raw tool-call JSON block
+/// instead of prose. When the invoked tool is actually enabled on the worker bot
+/// but was omitted from the Lead bot's `tool_scope`, surfaces an explicit
+/// `Tool scope mismatch` hint so the Lead bot can include it on retry instead of
+/// blindly repeating the same failing `tool_scope`.
+fn format_raw_tool_call_handoff_failure(
+    to_bot: &str,
+    invoked_tool: &str,
+    tool_scope: &[String],
+    worker_enabled_tools: &[String],
+) -> String {
+    let excluded_by_scope = !tool_scope.is_empty()
+        && !tool_scope.iter().any(|t| t == invoked_tool)
+        && worker_enabled_tools.iter().any(|t| t == invoked_tool);
+    if excluded_by_scope {
+        let mut suggested = tool_scope.to_vec();
+        suggested.push(invoked_tool.to_string());
+        format!(
+            "Tool scope mismatch: worker '{to_bot}' attempted to call '{invoked_tool}', which is enabled on '{to_bot}' but was excluded from your handoff tool_scope ({tool_scope:?}). Re-delegate with '{invoked_tool}' included in tool_scope (e.g. {suggested:?})."
+        )
+    } else {
+        format!(
+            "Malformed summary: worker '{to_bot}' returned a raw tool invocation ('{invoked_tool}') instead of prose findings."
+        )
+    }
+}
+
 pub(crate) fn detect_raw_tool_call_summary(text: &str) -> Option<String> {
     let trimmed = text.trim();
     if trimmed.is_empty() {
@@ -4368,6 +4412,26 @@ allowed_paths = ["{ws_escaped}"]
             ws.join("src")
         );
         assert_eq!(resolve_handoff_allowed_path(&ws, "src"), ws.join("src"));
+    }
+
+    #[test]
+    fn format_raw_tool_call_handoff_failure_distinguishes_tool_scope_mismatch() {
+        let enabled = vec!["file_read".to_string(), "file_write".to_string(), "python".to_string()];
+        let scope = vec!["python".to_string()];
+
+        // Worker tried to call file_write, which is enabled on forge but omitted from tool_scope.
+        let mismatch = format_raw_tool_call_handoff_failure("forge", "file_write", &scope, &enabled);
+        assert!(mismatch.starts_with("Tool scope mismatch:"), "got: {mismatch}");
+        assert!(mismatch.contains("file_write"));
+        assert!(mismatch.contains("[\"python\", \"file_write\"]"));
+
+        // Hallucinated/non-enabled tool still reports Malformed summary.
+        let hallucinated = format_raw_tool_call_handoff_failure("forge", "file_exec", &scope, &enabled);
+        assert!(hallucinated.starts_with("Malformed summary:"), "got: {hallucinated}");
+
+        // Tool already in scope still reports Malformed summary.
+        let in_scope = format_raw_tool_call_handoff_failure("forge", "python", &scope, &enabled);
+        assert!(in_scope.starts_with("Malformed summary:"), "got: {in_scope}");
     }
 
     #[test]
