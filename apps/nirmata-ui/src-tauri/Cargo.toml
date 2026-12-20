@@ -1,6 +1,6 @@
 [package]
 name = "nirmata-ui"
-version = "1.0.1"
+version = "1.0.2"
 description = "Nirmata Desktop GUI (thin Tauri v2 client over nirmata-daemon)"
 authors = ["EricM"]
 edition = "2021"

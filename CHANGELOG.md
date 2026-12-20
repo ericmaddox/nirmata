@@ -2,6 +2,13 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.0.2] - 2026-12-20
+
+### Fixed
+- **Handoff Schema & Worker Tool-Use Reliability (PR #31)**: Removed `required_fields` from `HandoffTool::spec()`'s advertised JSON schema (retaining programmatic & `P18` enforcement) so small local Lead models stop locking workers into JSON-only replies that skip tool execution.
+- **`Role::User` Anti-Fabrication Nudge (PR #31)**: Switched the one-shot missing-tool nudge from mid-conversation `Role::System` to `Role::User` with explicit anti-fabrication instructions.
+- **2-Failure `LoopBreaker` Normalization & Retry Context (PR #31)**: Normalized `handoff` failure keys (stripping per-call `handoff_id` UUIDs and variable `Reply:` tails) so 2 identical failing handoffs hard-stop cleanly with a plain-language reason, and prepended a 1-line `Previous attempt failed:` note when re-delegating to the same worker within a run.
+
 ## [1.0.1] - 2026-12-20
 
 ### Fixed
