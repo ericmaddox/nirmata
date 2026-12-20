@@ -2678,13 +2678,22 @@ async fn execute_handoff_tool_proposal(
     let allowed_paths = extract_optional_string_list(&prepared.raw_args, "allowed_paths")?;
     let tool_scope = extract_optional_string_list(&prepared.raw_args, "tool_scope")?;
     let claims_to_verify = extract_optional_string_list(&prepared.raw_args, "claims_to_verify")?;
+    let required_fields = extract_optional_string_list(&prepared.raw_args, "required_fields")?;
+    let effective_assignment = if required_fields.is_empty() {
+        assignment
+    } else {
+        format!(
+            "{assignment}\n\nOutput requirement: return your final reply as a valid JSON object containing these required keys: {}.",
+            required_fields.join(", ")
+        )
+    };
 
     let req = HandoffRequest {
         handoff_id: Uuid::new_v4(),
         parent_session_id: Uuid::new_v4(),
         from_bot: bot_id.to_string(),
         to_bot,
-        assignment,
+        assignment: effective_assignment,
         allowed_paths,
         tool_scope,
         deadline_utc: None,
@@ -2709,7 +2718,6 @@ async fn execute_handoff_tool_proposal(
 
     // C1: Optional structured deliverable check (`required_fields`). Fails closed when a
     // verified worker reply omits any requested JSON object key.
-    let required_fields = extract_optional_string_list(&prepared.raw_args, "required_fields")?;
     if matches!(res.status, HandoffStatus::Verified) && !required_fields.is_empty() {
         let missing = missing_required_output_fields(&res.summary, &required_fields);
         if !missing.is_empty() {

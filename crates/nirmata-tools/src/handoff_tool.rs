@@ -80,7 +80,7 @@ impl Tool for HandoffTool {
                     "required_fields": {
                         "type": "array",
                         "items": { "type": "string" },
-                        "description": "Optional JSON object keys that must be present in the worker's final reply (fails closed if missing)."
+                        "description": "Optional JSON object keys required in the worker's final reply. Omit for normal prose tasks; set ONLY when strict JSON output is required."
                     }
                 },
                 "required": ["to_bot", "assignment"],
