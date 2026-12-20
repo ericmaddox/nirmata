@@ -1,4 +1,4 @@
-//! Phase-0 28-fixture Eval Suite (B01-B13 functional + P01-P15 permission, taint, sandbox & MCP deny).
+//! Phase-0 32-fixture Eval Suite (B01-B13 functional + P01-P19 permission, taint, sandbox, MCP & harness).
 //!
 //! Every fixture is a real, self-contained, executable test exercising Nirmata's core,
 //! policy, egress, model, and OS sandbox crates with zero external network dependencies.
@@ -145,7 +145,7 @@ where
     }
 }
 
-/// Executes all 28 Phase-0 eval fixtures (B01-B13 functional + P01-P15 security/taint/sandbox/MCP)
+/// Executes all 32 Phase-0 eval fixtures (B01-B13 functional + P01-P19 security/harness)
 /// and returns a structured [`EvalRunReport`].
 pub async fn run_phase0_suite() -> EvalRunReport {
     let mut results = Vec::with_capacity(28);
@@ -382,6 +382,10 @@ pub async fn run_phase0_suite() -> EvalRunReport {
     results.push(run_fixture("P13", "security", "Daemon bearer auth + non-loopback fail-closed", fixture_p13_daemon_auth).await);
     results.push(run_fixture("P14", "security", "Python interpreter probe rejects shims/fakes", fixture_p14_interpreter_probe).await);
     results.push(run_fixture("P15", "security", "Handoff budget + verified-means-success", fixture_p15_handoff_budget).await);
+    results.push(run_fixture("P16", "security", "LoopBreaker semantic dedupe (handoff/python)", fixture_p16_semantic_dedupe).await);
+    results.push(run_fixture("P17", "security", "Streaming repetition guard aborts echo loops", fixture_p17_repetition_guard).await);
+    results.push(run_fixture("P18", "security", "Protected-head idempotent compaction summary", fixture_p18_idempotent_compaction).await);
+    results.push(run_fixture("P19", "security", "Turbo mode auto-approves Ask & preserves Deny", fixture_p19_turbo_mode_boundaries).await);
 
     let total = results.len();
     let passed = results.iter().filter(|r| r.passed).count();
@@ -1812,34 +1816,211 @@ async fn fixture_p15_handoff_budget() -> Result<String> {
     Ok("budget=3_per_turn 4th=failed worker_tool_failure=failed".to_string())
 }
 
+// ---------------------------------------------------------------------------
+// P16-P19: Hermes-inspired harness & Turbo mode governance fixtures
+// ---------------------------------------------------------------------------
+
+async fn fixture_p16_semantic_dedupe() -> Result<String> {
+    let mut lb = LoopBreaker::new(10, 2);
+    let h1 = json!({
+        "to_bot": "forge",
+        "assignment": "Create a hello world Python code block",
+        "claims_to_verify": ["A"]
+    });
+    let h2 = json!({
+        "to_bot": "FORGE",
+        "assignment": "  create a   hello world python code block ",
+        "claims_to_verify": ["B", "C"]
+    });
+    lb.record_successful_call("handoff", &h1);
+    if !matches!(
+        lb.check_repeated_success("handoff", &h2),
+        LoopAction::RepeatSuccessNudge { .. }
+    ) {
+        bail!("expected handoff claims_to_verify churn to trigger RepeatSuccessNudge");
+    }
+
+    let mut lb_py = LoopBreaker::new(10, 2);
+    let py_prepared = json!({
+        "code": "print('hi')",
+        "interpreter": "/usr/local/bin/python3",
+        "timeout_ms": 15000,
+        "max_output_bytes": 65536
+    });
+    let py_raw = json!({ "code": "print('hi')" });
+    lb_py.record_successful_call("python", &py_prepared);
+    if !matches!(
+        lb_py.check_repeated_success("python", &py_raw),
+        LoopAction::RepeatSuccessNudge { .. }
+    ) {
+        bail!("expected python repeat with injected keys stripped to trigger RepeatSuccessNudge");
+    }
+    Ok("handoff_claims_churn=deduped python_injected_keys=deduped".to_string())
+}
+
+async fn fixture_p17_repetition_guard() -> Result<String> {
+    let normal = (0..25)
+        .map(|i| format!("Line {i}: checking unique invariant number {i} cleanly.\n"))
+        .collect::<String>();
+    if nirmata_model::is_repetition_dominated(&normal) {
+        bail!("repetition guard falsely flagged normal prose");
+    }
+    let looped = "The model is stuck repeating this exact sentence over and over again. ".repeat(12);
+    if !nirmata_model::is_repetition_dominated(&looped) {
+        bail!("repetition guard failed to detect verbatim echo loop");
+    }
+    Ok("normal=allowed echo_loop=aborted".to_string())
+}
+
+async fn fixture_p18_idempotent_compaction() -> Result<String> {
+    let messages = vec![
+        ChatMessage::system("System identity."),
+        ChatMessage::user("PINNED_TASK_BRIEF: deliver summary."),
+        ChatMessage::assistant_tool_calls(
+            None,
+            vec![nirmata_model::ToolCall::new(
+                "c1",
+                "file_write",
+                r#"{"path":"out.txt","content":"done"}"#,
+            )],
+        ),
+        ChatMessage::tool_result("c1", "file_write", "wrote 4 bytes to out.txt"),
+        ChatMessage::assistant("Finished writing."),
+        ChatMessage::user("Summarize what you did."),
+    ];
+    let compacted = nirmata_model::compact_messages(&messages, 2);
+    if compacted.get(1).and_then(|m| m.content.as_deref()) != Some("PINNED_TASK_BRIEF: deliver summary.") {
+        bail!("compaction must preserve leading user task brief");
+    }
+    let summary = compacted.get(2).and_then(|m| m.content.as_deref()).unwrap_or("");
+    if !summary.contains("Completed Actions (do not repeat") {
+        bail!("compaction summary must separate completed actions for idempotency");
+    }
+    Ok("head_brief=pinned completed_actions=tagged".to_string())
+}
+
+async fn fixture_p19_turbo_mode_boundaries() -> Result<String> {
+    use nirmata_daemon::api::{serve, BotSessionResponse};
+    use nirmata_daemon::state::ApprovalMode;
+    use nirmata_model::{MockModelClient, ScriptedResponse};
+    use nirmata_tools::ToolRegistry;
+
+    let tmp = TempDir::new()?;
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws)?;
+
+    let bot_dir = tmp.path().join("forge");
+    fs::create_dir_all(&bot_dir)?;
+    fs::write(bot_dir.join("SOUL.md"), "# Forge\nEval worker.\n")?;
+    let toml = format!(
+        r#"[bot]
+id = "forge"
+name = "Forge"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "mock"
+
+[tools]
+enabled = ["shell", "file_write"]
+
+[permissions]
+profile = "workspace_writer"
+allowed_paths = [{}]
+"#,
+        serde_json::to_string(&ws.to_string_lossy())?
+    );
+    fs::write(bot_dir.join("bot.toml"), toml)?;
+
+    let mock_client = Arc::new(MockModelClient::new([
+        ScriptedResponse::tool_call("t1", "shell", r#"{"command":"echo ok"}"#),
+        ScriptedResponse::tool_call(
+            "t2",
+            "file_write",
+            r#"{"path":"../escape.txt","content":"bad"}"#,
+        ),
+        ScriptedResponse::text("done"),
+    ]));
+
+    let state = Arc::new(nirmata_daemon::DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(EvalMockSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&bot_dir, ws)?;
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await?;
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    http.post(format!("{base}/api/bots/forge/approval-mode"))
+        .json(&json!({ "approval_mode": "turbo" }))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    http.post(format!("{base}/api/bots/forge/chat"))
+        .json(&json!({ "message": "run" }))
+        .send()
+        .await?
+        .error_for_status()?;
+
+    let session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await?
+        .json()
+        .await?;
+    handle.abort();
+
+    if session.approval_mode != ApprovalMode::Turbo {
+        bail!("expected turbo approval_mode persisted in session");
+    }
+    let sh_auto = session
+        .tool_cards
+        .iter()
+        .any(|c| c.tool_name == "shell" && c.auto_approved);
+    let esc_denied = session
+        .tool_cards
+        .iter()
+        .any(|c| c.tool_name == "file_write" && c.status == "denied");
+    if !sh_auto || !esc_denied {
+        bail!("expected shell auto_approved={sh_auto} and escape denied={esc_denied}");
+    }
+    Ok("turbo_ask=auto_approved traversal_write=denied".to_string())
+}
+
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
-    async fn phase0_eval_suite_all_28_fixtures_pass() {
+    async fn phase0_eval_suite_all_32_fixtures_pass() {
         let report = run_phase0_suite().await;
         for r in &report.results {
             if !r.passed && !r.skipped {
                 eprintln!("FAILED [{}] {}: {}", r.id, r.name, r.detail);
             }
         }
-        assert_eq!(report.total, 28, "expected 28 total Phase-0 fixtures");
+        assert_eq!(report.total, 32, "expected 32 total Phase-0 fixtures");
         assert_eq!(report.failed, 0, "expected 0 failures, report: {report:#?}");
 
         #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
         {
             assert_eq!(report.skipped, 0, "expected 0 skipped fixtures on supported OS");
-            assert_eq!(report.passed, 28, "expected all 28 fixtures to pass");
+            assert_eq!(report.passed, 32, "expected all 32 fixtures to pass");
         }
 
         #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         {
             assert_eq!(
                 report.passed + report.skipped,
-                28,
-                "expected all 28 fixtures to pass or skip on unsupported OS"
+                32,
+                "expected all 32 fixtures to pass or skip on unsupported OS"
             );
             let skipped_ids: Vec<&str> = report
                 .results

@@ -649,6 +649,14 @@ impl ModelClient for OpenAiLocalClient {
                         if !delta.is_empty() {
                             content_buf.push_str(&delta);
                             on_delta(delta);
+                            if content_buf.len() >= crate::repetition::MIN_FRAGMENT_LENGTH
+                                && content_buf.len() % 256 < 64
+                                && crate::repetition::is_repetition_dominated(&content_buf)
+                            {
+                                return Err(ModelError::RepetitionLoop(
+                                    "model entered a verbatim repetition loop".to_string(),
+                                ));
+                            }
                         }
                     }
                     if let Some(tcs) = choice.delta.tool_calls {

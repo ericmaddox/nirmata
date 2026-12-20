@@ -972,6 +972,7 @@ async fn drive_agent_loop(
                 }
             }
             if !tool_calls.is_empty() {
+                tool_calls = deduplicate_tool_call_batch(tool_calls);
                 repair_turn_tool_call_ids(&mut tool_calls, &run_id);
                 msg.tool_calls = Some(tool_calls.clone());
             }
@@ -1033,6 +1034,83 @@ async fn drive_agent_loop(
             return Ok(early_return);
         }
     }
+}
+
+/// Maximum bytes of a single tool output inserted into the LLM message history
+/// (full output is always preserved in the audit tape and UI `ToolCard`).
+const TOOL_HISTORY_MAX_BYTES: usize = 16_384;
+
+/// Truncates oversized tool outputs with head+tail preservation and an audit-tape pointer
+/// (mirroring Hermes Agent's `tools/results.py` proactive pruning).
+pub(crate) fn truncate_tool_output_for_history(
+    raw: &str,
+    tape_seq: u64,
+    max_bytes: usize,
+) -> String {
+    if raw.len() <= max_bytes {
+        return raw.to_string();
+    }
+    let head_target = (max_bytes * 2) / 3;
+    let tail_target = max_bytes.saturating_sub(head_target);
+
+    let mut head_end = head_target.min(raw.len());
+    while head_end > 0 && !raw.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let mut tail_start = raw.len().saturating_sub(tail_target);
+    while tail_start < raw.len() && !raw.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    if tail_start <= head_end {
+        return raw[..head_end].to_string();
+    }
+    let omitted = tail_start - head_end;
+    format!(
+        "{}\n\n[truncated {omitted} bytes — full output in tape#seq={tape_seq}]\n\n{}",
+        &raw[..head_end],
+        &raw[tail_start..]
+    )
+}
+
+/// Removes duplicate tool calls emitted within the *same* assistant message using
+/// semantic fingerprinting (`canonical_call_fingerprint`) so one message cannot spawn
+/// duplicate approvals or repeat identical handoffs (mirroring Hermes's `_deduplicate_tool_calls`).
+fn deduplicate_tool_call_batch(calls: Vec<ToolCall>) -> Vec<ToolCall> {
+    if calls.len() <= 1 {
+        return calls;
+    }
+    let mut seen = std::collections::HashSet::with_capacity(calls.len());
+    let mut out = Vec::with_capacity(calls.len());
+    for tc in calls {
+        let name = tc.function.name.trim().to_ascii_lowercase();
+        let fp = match repair_tool_call_json(&tc.function.arguments) {
+            Ok((val, _)) => nirmata_model::canonical_call_fingerprint(&name, &val),
+            Err(_) => tc.function.arguments.trim().to_string(),
+        };
+        if seen.insert((name, fp)) {
+            out.push(tc);
+        }
+    }
+    out
+}
+
+/// Validates optional `required_fields` against a worker's final reply (expects a JSON object
+/// or fenced JSON object containing every required key).
+fn missing_required_output_fields(reply: &str, required_fields: &[String]) -> Vec<String> {
+    if required_fields.is_empty() {
+        return Vec::new();
+    }
+    let parsed = repair_tool_call_json(reply)
+        .ok()
+        .and_then(|(v, _)| v.as_object().cloned());
+    let Some(obj) = parsed else {
+        return required_fields.to_vec();
+    };
+    required_fields
+        .iter()
+        .filter(|k| !obj.contains_key(k.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Ensures every [`ToolCall`] in a single assistant turn has a non-empty, unique ID
@@ -2257,10 +2335,10 @@ fn record_executed_output(
         auto_approved,
     };
 
-    let tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &output.output);
     let mut premise_msg: Option<ChatMessage> = None;
     let mut halt_result: Option<TurnResult> = None;
     let mut taint_snapshot: Option<nirmata_core::TaintState> = None;
+    let tool_msg: ChatMessage;
 
     let (workbench_snapshot, merged_card) = {
         let mut bot = bot_arc
@@ -2280,6 +2358,11 @@ fn record_executed_output(
             }),
             secret_refs,
         )?;
+        // Proactively truncate oversized outputs inserted into LLM history while keeping
+        // full evidence in the audit tape and UI ToolCard.
+        let history_output =
+            truncate_tool_output_for_history(&output.output, tape_seq, TOOL_HISTORY_MAX_BYTES);
+        tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &history_output);
 
         // 1b. Session Taint Tracking ("Lethal Trifecta" defense):
         // Any RiskClass::External tool execution marks the session as tainted and records
@@ -2606,11 +2689,27 @@ async fn execute_handoff_tool_proposal(
     .await
     .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
 
-    let res = completed.result.ok_or_else(|| {
+    let mut res = completed.result.ok_or_else(|| {
         nirmata_tools::ToolError::ExecutionFailed(
             "handoff completed without a HandoffResult".to_string(),
         )
     })?;
+
+    // C1: Optional structured deliverable check (`required_fields`). Fails closed when a
+    // verified worker reply omits any requested JSON object key.
+    let required_fields = extract_optional_string_list(&prepared.raw_args, "required_fields")?;
+    if matches!(res.status, HandoffStatus::Verified) && !required_fields.is_empty() {
+        let missing = missing_required_output_fields(&res.summary, &required_fields);
+        if !missing.is_empty() {
+            res.status = HandoffStatus::Failed;
+            res.summary = format!(
+                "Structured output check failed: worker '{}' omitted required JSON field(s): {}. Reply: {}",
+                completed.to_bot,
+                missing.join(", "),
+                res.summary
+            );
+        }
+    }
 
     let success = matches!(res.status, HandoffStatus::Verified);
     let output_payload = json!({

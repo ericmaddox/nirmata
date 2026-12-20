@@ -192,7 +192,8 @@ pub fn compact_messages(messages: &[ChatMessage], keep_recent: usize) -> Vec<Cha
 
 fn summarize_older_messages(older: &[ChatMessage]) -> String {
     let mut tool_outputs_collapsed = 0usize;
-    let mut lines = Vec::with_capacity(older.len() + 1);
+    let mut completed_actions = Vec::new();
+    let mut context_lines = Vec::new();
 
     for msg in older {
         match msg.role {
@@ -201,7 +202,7 @@ fn summarize_older_messages(older: &[ChatMessage]) -> String {
                 let tool_name = msg.name.as_deref().unwrap_or("unknown_tool");
                 let raw = msg.content.as_deref().unwrap_or("");
                 let preview = truncate_preview(raw, COMPACT_PREVIEW_CHARS);
-                lines.push(format!(
+                completed_actions.push(format!(
                     "- tool({tool_name}, {} chars): {preview}",
                     raw.chars().count()
                 ));
@@ -209,32 +210,40 @@ fn summarize_older_messages(older: &[ChatMessage]) -> String {
             Role::Assistant => {
                 if let Some(calls) = &msg.tool_calls {
                     let names: Vec<&str> = calls.iter().map(|c| c.function.name.as_str()).collect();
-                    lines.push(format!("- assistant requested tools: [{}]", names.join(", ")));
+                    context_lines.push(format!("- assistant requested tools: [{}]", names.join(", ")));
                 } else {
                     let preview =
                         truncate_preview(msg.content.as_deref().unwrap_or(""), COMPACT_PREVIEW_CHARS);
-                    lines.push(format!("- assistant: {preview}"));
+                    context_lines.push(format!("- assistant: {preview}"));
                 }
             }
             Role::User => {
                 let preview =
                     truncate_preview(msg.content.as_deref().unwrap_or(""), COMPACT_PREVIEW_CHARS);
-                lines.push(format!("- user: {preview}"));
+                context_lines.push(format!("- user: {preview}"));
             }
             Role::System => {
                 let preview =
                     truncate_preview(msg.content.as_deref().unwrap_or(""), COMPACT_PREVIEW_CHARS);
-                lines.push(format!("- system: {preview}"));
+                context_lines.push(format!("- system: {preview}"));
             }
         }
     }
 
-    format!(
-        "[Compacted conversation summary: {} older messages ({} tool outputs) collapsed]\n{}",
+    let mut out = format!(
+        "[Compacted conversation summary: {} older messages ({} tool outputs) collapsed]",
         older.len(),
-        tool_outputs_collapsed,
-        lines.join("\n")
-    )
+        tool_outputs_collapsed
+    );
+    if !completed_actions.is_empty() {
+        out.push_str("\nCompleted Actions (do not repeat unless re-requested):\n");
+        out.push_str(&completed_actions.join("\n"));
+    }
+    if !context_lines.is_empty() {
+        out.push_str("\nPrior Context:\n");
+        out.push_str(&context_lines.join("\n"));
+    }
+    out
 }
 
 fn truncate_preview(text: &str, max_chars: usize) -> String {

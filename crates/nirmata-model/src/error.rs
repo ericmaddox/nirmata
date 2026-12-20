@@ -35,6 +35,10 @@ pub enum ModelError {
     #[error("empty model response: {0}")]
     EmptyResponse(String),
 
+    /// Streaming response degenerated into a verbatim repetition loop and was aborted.
+    #[error("streaming repetition loop detected: {0}")]
+    RepetitionLoop(String),
+
     /// Tool call arguments were malformed JSON and could not be safely repaired.
     #[error("malformed tool call arguments: {0}")]
     MalformedToolCall(String),

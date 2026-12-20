@@ -9,6 +9,7 @@ pub mod mock;
 pub mod ollama;
 pub mod provider;
 pub mod repair;
+pub mod repetition;
 pub mod types;
 
 pub use budget::{
@@ -18,7 +19,8 @@ pub use budget::{
 pub use client::{ModelClient, OpenAiLocalClient};
 pub use error::ModelError;
 pub use loop_breaker::{
-    fingerprint_error, FailureSignature, LoopAction, LoopBreaker, DEFAULT_PREMISE_CHECK_THRESHOLD,
+    canonical_call_fingerprint, fingerprint_error, FailureSignature, LoopAction, LoopBreaker,
+    DEFAULT_PREMISE_CHECK_THRESHOLD,
 };
 pub use mock::{MockModelClient, MockModelServer, ScriptedResponse};
 pub use provider::{
@@ -29,6 +31,7 @@ pub use repair::{
     extract_content_tool_call, repair_tool_call_json, validate_tool_exists,
     CONTENT_EXTRACTED_CALL_PREFIX, CONTENT_REPAIRED_CALL_PREFIX,
 };
+pub use repetition::{is_repetition_dominated, MIN_FRAGMENT_LENGTH};
 pub use types::{
     ChatMessage, ChatRequest, ChatResponse, FunctionCall, FunctionDefinition, ModelMetadata, Role,
     StreamChunk, TokenUsage, ToolCall, ToolDefinition,

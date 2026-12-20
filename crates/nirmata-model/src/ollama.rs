@@ -204,6 +204,14 @@ impl NativeAccumulator {
         if let Some(message) = chunk.message {
             if let Some(text) = message.content.filter(|t| !t.is_empty()) {
                 self.content.push_str(&text);
+                if self.content.len() >= crate::repetition::MIN_FRAGMENT_LENGTH
+                    && self.content.len() % 256 < 64
+                    && crate::repetition::is_repetition_dominated(&self.content)
+                {
+                    return Err(ModelError::RepetitionLoop(
+                        "model entered a verbatim repetition loop".to_string(),
+                    ));
+                }
                 delta = Some(text);
             }
             for call in message.tool_calls {

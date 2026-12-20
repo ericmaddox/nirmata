@@ -76,6 +76,11 @@ impl Tool for HandoffTool {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "Optional list of specific claims or deliverables the worker should verify and report."
+                    },
+                    "required_fields": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional JSON object keys that must be present in the worker's final reply (fails closed if missing)."
                     }
                 },
                 "required": ["to_bot", "assignment"],
@@ -122,6 +127,7 @@ impl Tool for HandoffTool {
         validate_optional_string_array(&proposal.raw_args, "allowed_paths")?;
         validate_optional_string_array(&proposal.raw_args, "tool_scope")?;
         validate_optional_string_array(&proposal.raw_args, "claims_to_verify")?;
+        validate_optional_string_array(&proposal.raw_args, "required_fields")?;
 
         let _ = (to_bot, assignment);
         Ok(proposal.clone())
