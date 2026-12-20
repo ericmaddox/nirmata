@@ -2,6 +2,16 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [0.5.2] - 2026-12-19
+
+### Added
+- **Onboarding Model Manifest (PR #15)**: Added `muse-glimmer-1.5` (30B Apache 2.0 coding/agent model, 19.0 GB download, 24.0 GB memory target, 32,768 context window, Ollama `0.40.25+` note) to the bundled RAM-aware onboarding model picker.
+- **Two-Stage Streaming Idle Watchdog (PR #17)**: Added `tokio::time::timeout` around Ollama NDJSON and OpenAI-compatible SSE stream reads with a `240s` first-token timeout and a `60s` inter-chunk idle timeout, returning a distinct `ModelError::StreamTimeout` error.
+- **Agent Index (PR #18)**: Added root `llms.txt` summarizing repository docs, crates, UI, starter bots, evals, and CI workflows for coding agents.
+
+### Fixed
+- **SQLite WAL Hardening (PR #16)**: Added `PRAGMA busy_timeout = 5000`, `PRAGMA journal_size_limit = 67108864` (64 MiB), and macOS-only `PRAGMA synchronous = FULL` + `PRAGMA checkpoint_fullfsync = 1` in `SqliteMemoryStore::init_schema`.
+
 ## [0.5.1] - 2026-12-19
 
 ### Added

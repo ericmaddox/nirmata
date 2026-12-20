@@ -1,12 +1,12 @@
 # Nirmata
 
-> Local-first, offline-capable AI agent harness in Rust (Tauri v2 + React desktop client, Axum daemon, 8-crate workspace) with fail-closed argument-aware policy enforcement, cross-platform OS sandboxing (Windows AppContainer, macOS Seatbelt, Linux Landlock + seccomp-bpf), single egress proxy with DLP/vault injection, session taint tracking, and tamper-evident audit tapes. Latest release: v0.5.1 (MIT license).
+> Local-first, offline-capable AI agent harness in Rust (Tauri v2 + React desktop client, Axum daemon, 8-crate workspace) with fail-closed argument-aware policy enforcement, cross-platform OS sandboxing (Windows AppContainer, macOS Seatbelt, Linux Landlock + seccomp-bpf), single egress proxy with DLP/vault injection, session taint tracking, and tamper-evident audit tapes. Latest release: v0.5.2 (MIT license).
 
 ## Documentation & Entry Points
 - [README.md](README.md): Architecture diagram, capabilities, prerequisites, and quick-start commands.
 - [SECURITY.md](SECURITY.md): Threat model, claims mapped to exact tests/eval fixtures, and known limitations.
-- [CHANGELOG.md](CHANGELOG.md): Release history through `v0.5.1` (plus recent unreleased changes on `main`).
-- [Cargo.toml](Cargo.toml): Workspace member list (8 crates), shared dependency versions, and package version (`0.5.1`).
+- [CHANGELOG.md](CHANGELOG.md): Release history through `v0.5.2`.
+- [Cargo.toml](Cargo.toml): Workspace member list (8 crates), shared dependency versions, and package version (`0.5.2`).
 - [LICENSE](LICENSE): MIT license.
 
 ## Rust Workspace Crates
