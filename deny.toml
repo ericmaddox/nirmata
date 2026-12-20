@@ -4,7 +4,10 @@ all-features = false
 [advisories]
 version = 2
 yanked = "warn"
-ignore = []
+ignore = [
+    # Unmaintained notice only (no vulnerability); tracked for future migration to jiff/time.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained advisory; no security vulnerability and no drop-in upgrade yet" },
+]
 
 [licenses]
 version = 2
@@ -29,6 +32,7 @@ confidence-threshold = 0.8
 [bans]
 multiple-versions = "allow"
 wildcards = "deny"
+allow-wildcard-paths = true
 
 [sources]
 unknown-registry = "deny"

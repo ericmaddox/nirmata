@@ -4,6 +4,7 @@ version = "0.6.0"
 description = "Nirmata Desktop GUI (thin Tauri v2 client over nirmata-daemon)"
 authors = ["EricM"]
 edition = "2021"
+license = "MIT"
 
 [workspace]
 
