@@ -29,6 +29,7 @@ This document freezes the stability contract for Nirmata's local daemon HTTP/Web
 | `POST` | `/api/kill-all` | Immediately terminate all bots and sandboxed child process trees. |
 | `POST` | `/api/reset-all` | Clear global kill switch and re-arm bots. |
 | `POST` | `/api/replay` | Replay a curated golden tape suite against `PolicyEngine`. |
+| `POST` | `/api/diagnostics/export` | Export a redacted JSON diagnostics bundle (version, OS/sandbox status, per-bot status, recent tape slice; vault keys & bearer token stripped). |
 
 ### Bots, Chat, Approvals & Modes
 | Method | Path | Description |

@@ -89,6 +89,7 @@ export function App() {
   );
   const [killingAll, setKillingAll] = useState(false);
   const [revivingAll, setRevivingAll] = useState(false);
+  const [exportingDiagnostics, setExportingDiagnostics] = useState(false);
   const [runningOvernight, setRunningOvernight] = useState(false);
   const [dispatchingHandoff, setDispatchingHandoff] = useState(false);
   const [morningReport, setMorningReport] = useState<MorningReport | null>(null);
@@ -950,6 +951,31 @@ export function App() {
     ? snapshots[selectedBotId] ?? null
     : null;
 
+  const handleExportDiagnostics = useCallback(async () => {
+    if (exportingDiagnostics) return;
+    setExportingDiagnostics(true);
+    try {
+      const bundle = await api.exportDiagnostics();
+      const json = JSON.stringify(bundle, null, 2);
+      const blob = new Blob([json], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const ts = new Date().toISOString().replace(/[:.]/g, "-");
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `nirmata-diagnostics-${ts}.json`;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+    } catch (err) {
+      setErrorMessage(
+        err instanceof Error ? err.message : "Failed to export diagnostics",
+      );
+    } finally {
+      setExportingDiagnostics(false);
+    }
+  }, [api, exportingDiagnostics]);
+
   return (
     <div className="app-shell">
       <TopBar
@@ -981,6 +1007,8 @@ export function App() {
             return next;
           });
         }}
+        exportingDiagnostics={exportingDiagnostics}
+        onExportDiagnostics={handleExportDiagnostics}
         killingAll={killingAll}
         revivingAll={revivingAll}
         onKillAll={handleKillAll}
