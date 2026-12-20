@@ -2902,6 +2902,66 @@ async fn execute_handoff_with_card(
     let secrets = state.redaction_secrets_snapshot();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
+    // Fail fast on unknown or unenabled tools in `req.tool_scope` (e.g. hallucinated `file_exec`)
+    // before invoking the worker, returning the worker's actual enabled tool list so the Lead
+    // model can self-correct without burning a worker turn.
+    if !req.tool_scope.is_empty() {
+        let (invalid_tools, available_tools) = {
+            let to_bot = to_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("to_bot lock poisoned".to_string()))?;
+            let available = effective_enabled_tools(&to_bot, None);
+            let invalid: Vec<String> = req
+                .tool_scope
+                .iter()
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .filter(|requested| {
+                    !available
+                        .iter()
+                        .any(|enabled| enabled.trim().eq_ignore_ascii_case(requested))
+                })
+                .map(str::to_string)
+                .collect();
+            (invalid, available)
+        };
+        if !invalid_tools.is_empty() {
+            let result = HandoffResult {
+                status: HandoffStatus::Failed,
+                summary: format!(
+                    "Invalid tool_scope for worker '{}': unknown or disabled tool(s): {}. Available tools: {}.",
+                    req.to_bot,
+                    invalid_tools.join(", "),
+                    available_tools.join(", ")
+                ),
+                changed_paths: Vec::new(),
+                evidence_tape_ref: None,
+            };
+            req.result = Some(result.clone());
+            {
+                let mut from_bot = from_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("from_bot lock poisoned".to_string()))?;
+                from_bot.log_tape(
+                    TapeEventType::HandoffCompleted,
+                    json!({
+                        "handoff_id": req.handoff_id,
+                        "to_bot": req.to_bot,
+                        "status": result.status,
+                        "summary": result.summary,
+                        "changed_paths": result.changed_paths,
+                        "evidence_tape_ref": result.evidence_tape_ref,
+                    }),
+                    &secret_refs,
+                )?;
+            }
+            state.emit(DaemonEvent::HandoffCompleted {
+                handoff: req.clone(),
+            });
+            return Ok(req);
+        }
+    }
+
     // Log HandoffDispatched on the originating bot's tape.
     {
         let mut from_bot = from_arc

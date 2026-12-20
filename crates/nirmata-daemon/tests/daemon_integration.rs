@@ -5906,3 +5906,64 @@ async fn coordinator_turbo_propagates_to_single_delegated_handoff_and_keeps_deni
 
     server_handle.abort();
 }
+
+#[tokio::test]
+async fn handoff_rejects_unknown_tool_scope_fail_fast_with_available_tools() {
+    let tmp = TempDir::new().unwrap();
+    let ws = tmp.path().join("workspace");
+    fs::create_dir_all(&ws).unwrap();
+
+    let lead_dir = create_bot_dir(
+        tmp.path(),
+        "coordinator",
+        "lead",
+        "lead_coordinator",
+        &ws,
+        &["handoff"],
+        &[],
+    );
+    let forge_dir = create_bot_dir(
+        tmp.path(),
+        "forge",
+        "worker",
+        "workspace_writer",
+        &ws,
+        &["file_read", "python"],
+        &[],
+    );
+
+    let mock_client = Arc::new(MockModelClient::new([]));
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock_client,
+    ));
+    state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+    state.load_bot_folder(&forge_dir, ws).unwrap();
+
+    let req = nirmata_core::HandoffRequest {
+        handoff_id: uuid::Uuid::new_v4(),
+        parent_session_id: uuid::Uuid::new_v4(),
+        from_bot: "coordinator".to_string(),
+        to_bot: "forge".to_string(),
+        assignment: "run hello_world.py".to_string(),
+        allowed_paths: Vec::new(),
+        tool_scope: vec!["file_exec".to_string()],
+        deadline_utc: None,
+        claims_to_verify: Vec::new(),
+        result: None,
+    };
+
+    let done = nirmata_daemon::agent_loop::execute_handoff(Arc::clone(&state), req)
+        .await
+        .unwrap();
+    let res = done.result.expect("handoff result present");
+    assert_eq!(res.status, nirmata_core::HandoffStatus::Failed);
+    assert!(res.summary.contains("file_exec"), "summary: {}", res.summary);
+    assert!(
+        res.summary.contains("python") && res.summary.contains("file_read"),
+        "summary must list available tools: {}",
+        res.summary
+    );
+}

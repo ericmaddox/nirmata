@@ -855,6 +855,70 @@ impl Tool for ShellTool {
     }
 }
 
+/// Normalizes double-escaped statement newlines (`\\n`, `\\r\\n`, `\\t`) that small local
+/// models emit inside inline Python `code` (e.g. `"import sys\\nprint('hi')"`), while
+/// preserving escape sequences *inside* Python string literals (e.g. `"print('a\\nb')"`).
+///
+/// Only activates when `code` contains zero real newlines and contains a literal `\n` or `\t`.
+fn normalize_double_escaped_python_code(code: &str) -> (String, bool) {
+    if code.contains('\n') || (!code.contains("\\n") && !code.contains("\\r\\n") && !code.contains("\\t")) {
+        return (code.to_string(), false);
+    }
+    let mut out = String::with_capacity(code.len());
+    let mut chars = code.chars().peekable();
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    let mut changed = false;
+
+    while let Some(ch) = chars.next() {
+        if let Some(q) = in_quote {
+            out.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => {
+                in_quote = Some(ch);
+                out.push(ch);
+            }
+            '\\' => match chars.peek().copied() {
+                Some('n') => {
+                    chars.next();
+                    out.push('\n');
+                    changed = true;
+                }
+                Some('t') => {
+                    chars.next();
+                    out.push('\t');
+                    changed = true;
+                }
+                Some('r') => {
+                    chars.next();
+                    if chars.peek().copied() == Some('\\') {
+                        let mut clone = chars.clone();
+                        clone.next();
+                        if clone.peek().copied() == Some('n') {
+                            chars.next();
+                            chars.next();
+                        }
+                    }
+                    out.push('\n');
+                    changed = true;
+                }
+                _ => out.push(ch),
+            },
+            other => out.push(other),
+        }
+    }
+    (out, changed)
+}
+
 fn prepare_python_proposal_with_interpreter(
     ctx: &ToolContext,
     proposal: &ToolProposal,
@@ -879,11 +943,28 @@ fn prepare_python_proposal_with_interpreter(
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let code_raw = proposal
+    let mut code_raw: Option<String> = proposal
         .raw_args
         .get("code")
         .and_then(|v| v.as_str())
-        .filter(|s| !s.trim().is_empty());
+        .filter(|s| !s.trim().is_empty())
+        .map(str::to_string);
+    let mut code_repaired = false;
+
+    // Normalize common local-model mistake `{"args": ["-c", "<code>"]}` into `code`.
+    let mut promoted_dash_c = false;
+    if script_path_raw.is_none() && code_raw.is_none() {
+        if let Some(arr) = proposal.raw_args.get("args").and_then(|v| v.as_array()) {
+            if arr.len() == 2
+                && arr[0].as_str().map(str::trim) == Some("-c")
+                && arr[1].as_str().is_some_and(|s| !s.trim().is_empty())
+            {
+                code_raw = arr[1].as_str().map(str::to_string);
+                code_repaired = true;
+                promoted_dash_c = true;
+            }
+        }
+    }
 
     if script_path_raw.is_some() && code_raw.is_some() {
         return Err(ToolError::InvalidArguments(
@@ -896,6 +977,9 @@ fn prepare_python_proposal_with_interpreter(
         serde_json::Value::Object(map) => map,
         _ => serde_json::Map::new(),
     };
+    if promoted_dash_c {
+        bound_args.remove("args");
+    }
     bound_args.insert("interpreter".to_string(), json!(interpreter_str));
     bound_args.insert("timeout_ms".to_string(), json!(timeout_ms));
     bound_args.insert("max_output_bytes".to_string(), json!(max_output_bytes));
@@ -930,7 +1014,12 @@ fn prepare_python_proposal_with_interpreter(
         }
         cmd
     } else if let Some(code) = code_raw {
-        vec![interpreter_str, "-c".to_string(), code.to_string()]
+        let (normalized_code, nl_repaired) = normalize_double_escaped_python_code(&code);
+        if nl_repaired || code_repaired {
+            bound_args.insert("code".to_string(), json!(normalized_code));
+            prepared.is_repaired = true;
+        }
+        vec![interpreter_str, "-c".to_string(), normalized_code]
     } else if let Some(ref existing) = proposal.argv {
         if existing.is_empty() {
             return Err(ToolError::InvalidArguments(
@@ -969,7 +1058,7 @@ impl Tool for PythonTool {
                 "properties": {
                     "code": {
                         "type": "string",
-                        "description": "Inline Python code to execute inside the enforced OS sandbox (mutually exclusive with script_path)."
+                        "description": "Inline Python source code to execute inside the enforced OS sandbox (use real newlines or semicolons, not double-escaped \\\\n; mutually exclusive with script_path)."
                     },
                     "script_path": {
                         "type": "string",
@@ -1338,5 +1427,24 @@ profile = "workspace_writer"
             .await
             .expect_err("sandbox-blocked interpreter must fail pre-approval");
         assert!(matches!(err, ToolError::InvalidArguments(_)));
+    }
+
+    #[test]
+    fn normalize_double_escaped_python_code_fixes_statement_newlines_and_preserves_strings() {
+        let (fixed, changed) =
+            normalize_double_escaped_python_code(r"import sys\nprint('Hello, World!')");
+        assert!(changed);
+        assert_eq!(fixed, "import sys\nprint('Hello, World!')");
+
+        // Escape sequence inside a Python string literal must NOT be touched.
+        let (kept, changed_str) = normalize_double_escaped_python_code(r"print('a\nb')");
+        assert!(!changed_str);
+        assert_eq!(kept, r"print('a\nb')");
+
+        // Already multi-line code must NOT be touched.
+        let multi = "import sys\nprint('a\\nb')";
+        let (kept_multi, changed_multi) = normalize_double_escaped_python_code(multi);
+        assert!(!changed_multi);
+        assert_eq!(kept_multi, multi);
     }
 }
