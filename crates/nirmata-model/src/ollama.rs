@@ -8,6 +8,8 @@
 //! context window are translated here. As a fail-closed guard, the context Ollama actually
 //! loaded is read back from `/api/ps` and prompts that would not fit are refused.
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
@@ -325,6 +327,138 @@ pub(crate) fn loaded_context_length(ps_body: &str, model: &str) -> Option<usize>
         .filter(|ctx| *ctx > 0)
 }
 
+/// Timeout for Ollama `/api/show` metadata probes so turns never stall when the server is slow.
+pub const SHOW_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Extracts the model's maximum context window from an Ollama `/api/show` JSON payload.
+///
+/// Looks for keys ending in `.context_length` inside `model_info` and returns the smallest
+/// positive numeric value found (deterministic across map iteration order). Returns `None`
+/// when `model_info` is absent or contains no valid `.context_length` entry.
+#[must_use]
+pub fn parse_show_context_length(body: &Value) -> Option<usize> {
+    let model_info = body.get("model_info")?.as_object()?;
+    model_info
+        .iter()
+        .filter(|(key, _)| key.ends_with(".context_length"))
+        .filter_map(|(_, value)| json_positive_usize(value))
+        .min()
+}
+
+fn json_positive_usize(value: &Value) -> Option<usize> {
+    let n = if let Some(u) = value.as_u64() {
+        usize::try_from(u).ok()?
+    } else if let Some(i) = value.as_i64() {
+        if i <= 0 {
+            return None;
+        }
+        usize::try_from(i).ok()?
+    } else {
+        let f = value.as_f64()?;
+        if !f.is_finite() || f <= 0.0 || f > (usize::MAX as f64) {
+            return None;
+        }
+        f.trunc() as usize
+    };
+    (n > 0).then_some(n)
+}
+
+/// Clamps `requested` down to `reported` when `reported` is strictly smaller and positive.
+///
+/// Never clamps *up* past `requested`, and returns `requested` unchanged on `None`.
+#[must_use]
+pub fn clamp_context_window(requested: usize, reported: Option<usize>) -> usize {
+    match reported {
+        Some(max_ctx) if max_ctx > 0 && max_ctx < requested => max_ctx,
+        _ => requested,
+    }
+}
+
+/// Calls Ollama `/api/show` for `model` and returns its reported max context window.
+///
+/// Fails open: returns `None` (and logs at debug level) on transport errors, timeouts,
+/// non-2xx responses, invalid JSON, or missing `.context_length` metadata.
+pub async fn fetch_model_context_length(
+    http: &reqwest::Client,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> Option<usize> {
+    let url = format!("{}/api/show", base_url.trim_end_matches('/'));
+    let mut builder = http
+        .post(&url)
+        .timeout(SHOW_PROBE_TIMEOUT)
+        .json(&json!({ "model": model }));
+    if let Some(key) = api_key {
+        builder = builder.bearer_auth(key);
+    }
+
+    let resp = match builder.send().await {
+        Ok(resp) => resp,
+        Err(err) => {
+            tracing::debug!(url = %url, model = %model, error = %err, "Ollama /api/show probe failed; falling back to requested num_ctx");
+            return None;
+        }
+    };
+    if !resp.status().is_success() {
+        tracing::debug!(url = %url, model = %model, status = %resp.status(), "Ollama /api/show returned non-success; falling back to requested num_ctx");
+        return None;
+    }
+
+    let body: Value = match resp.json().await {
+        Ok(body) => body,
+        Err(err) => {
+            tracing::debug!(url = %url, model = %model, error = %err, "Ollama /api/show returned invalid JSON; falling back to requested num_ctx");
+            return None;
+        }
+    };
+
+    let ctx = parse_show_context_length(&body);
+    if ctx.is_none() {
+        tracing::debug!(url = %url, model = %model, "Ollama /api/show omitted .context_length in model_info; falling back to requested num_ctx");
+    }
+    ctx
+}
+
+fn context_length_cache() -> &'static Mutex<HashMap<(String, String), usize>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Returns the cached Ollama `/api/show` context length for `(base_url, model)`, probing on miss.
+///
+/// Only positive results are cached so transient startup errors do not poison subsequent turns.
+pub async fn cached_model_context_length(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+) -> Option<usize> {
+    let normalized_base = base_url.trim_end_matches('/').to_string();
+    let cache_key = (normalized_base.clone(), model.to_string());
+    if let Ok(guard) = context_length_cache().lock() {
+        if let Some(&ctx) = guard.get(&cache_key) {
+            return Some(ctx);
+        }
+    }
+
+    let http = match reqwest::Client::builder()
+        .timeout(SHOW_PROBE_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(err) => {
+            tracing::debug!(error = %err, "failed to build HTTP client for Ollama /api/show probe");
+            return None;
+        }
+    };
+
+    let ctx = fetch_model_context_length(&http, &normalized_base, api_key, model).await?;
+    if let Ok(mut guard) = context_length_cache().lock() {
+        guard.insert(cache_key, ctx);
+    }
+    Some(ctx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -382,5 +516,110 @@ mod tests {
         assert_eq!(loaded_context_length(body, "llama3.2"), Some(4096));
         assert_eq!(loaded_context_length(body, "missing:1b"), None);
         assert_eq!(loaded_context_length("not json", "qwen2.5-coder:3b"), None);
+    }
+
+    #[test]
+    fn parse_show_context_length_extracts_arch_key_and_handles_missing_or_invalid() {
+        let llama = json!({
+            "model_info": {
+                "general.architecture": "llama",
+                "llama.context_length": 8192
+            }
+        });
+        assert_eq!(parse_show_context_length(&llama), Some(8192));
+
+        let qwen_float = json!({
+            "model_info": {
+                "qwen2.context_length": 32768.0
+            }
+        });
+        assert_eq!(parse_show_context_length(&qwen_float), Some(32_768));
+
+        let multi = json!({
+            "model_info": {
+                "a.context_length": 65536,
+                "b.context_length": 16384
+            }
+        });
+        assert_eq!(parse_show_context_length(&multi), Some(16_384));
+
+        assert_eq!(parse_show_context_length(&json!({"model_info": {}})), None);
+        assert_eq!(
+            parse_show_context_length(&json!({"model_info": {"llama.context_length": 0}})),
+            None
+        );
+        assert_eq!(
+            parse_show_context_length(&json!({"model_info": {"llama.context_length": "8192"}})),
+            None
+        );
+        assert_eq!(parse_show_context_length(&json!({})), None);
+    }
+
+    #[test]
+    fn clamp_context_window_clamps_down_only() {
+        // Model window smaller than requested -> clamp down.
+        assert_eq!(clamp_context_window(32_768, Some(8_192)), 8_192);
+        // Model window larger than requested -> leave requested unchanged.
+        assert_eq!(clamp_context_window(32_768, Some(131_072)), 32_768);
+        // Equal -> unchanged.
+        assert_eq!(clamp_context_window(32_768, Some(32_768)), 32_768);
+        // Missing or zero -> fail open to requested.
+        assert_eq!(clamp_context_window(32_768, None), 32_768);
+        assert_eq!(clamp_context_window(32_768, Some(0)), 32_768);
+    }
+
+    async fn spawn_show_server(status: &str, body: &str) -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_task = Arc::clone(&hits);
+        let status = status.to_string();
+        let body = body.to_string();
+
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                hits_task.fetch_add(1, Ordering::SeqCst);
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        (format!("http://{addr}"), hits)
+    }
+
+    #[tokio::test]
+    async fn cached_model_context_length_caches_positive_results() {
+        use std::sync::atomic::Ordering;
+
+        let (base_url, hits) = spawn_show_server(
+            "200 OK",
+            r#"{"model_info":{"llama.context_length":8192}}"#,
+        )
+        .await;
+
+        let first = cached_model_context_length(&base_url, None, "llama3.2:3b").await;
+        let second = cached_model_context_length(&base_url, None, "llama3.2:3b").await;
+        assert_eq!(first, Some(8_192));
+        assert_eq!(second, Some(8_192));
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn cached_model_context_length_fails_open_on_error_and_missing_key() {
+        let (err_url, _) = spawn_show_server("404 Not Found", r#"{"error":"not found"}"#).await;
+        assert_eq!(cached_model_context_length(&err_url, None, "missing:1b").await, None);
+
+        let (missing_key_url, _) = spawn_show_server("200 OK", r#"{"model_info":{"general.architecture":"llama"}}"#).await;
+        assert_eq!(cached_model_context_length(&missing_key_url, None, "nokey:1b").await, None);
     }
 }

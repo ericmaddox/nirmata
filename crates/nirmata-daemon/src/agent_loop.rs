@@ -709,6 +709,27 @@ async fn drive_agent_loop(
         // Collect available workers before locking `bot_arc` to avoid nested bot mutex locks.
         let available_workers = collect_available_workers(&state, bot_id);
 
+        // Probe Ollama's reported model context window outside the bot lock (cached per base URL + model).
+        let ollama_model_ctx = {
+            let probe_target = {
+                let bot = bot_arc
+                    .lock()
+                    .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+                if bot.folder.config.model.provider == ProviderKind::Ollama {
+                    Some(bot.folder.config.effective_model().to_string())
+                } else {
+                    None
+                }
+            };
+            if let Some(model_name) = probe_target {
+                let base_url = crate::onboarding::resolve_ollama_base_url();
+                nirmata_model::ollama::cached_model_context_length(&base_url, None, &model_name)
+                    .await
+            } else {
+                None
+            }
+        };
+
         let (chat_req, steps_after_record) = {
             let mut bot = bot_arc
                 .lock()
@@ -760,6 +781,27 @@ async fn drive_agent_loop(
                 }
                 _ => {}
             }
+
+            // Clamp Ollama context budget down to the model's /api/show window before compaction
+            // math runs so compaction fires before silent server-side truncation.
+            let effective_num_ctx = if bot.folder.config.model.provider == ProviderKind::Ollama {
+                let requested = bot.folder.config.model.max_context_tokens;
+                let clamped =
+                    nirmata_model::ollama::clamp_context_window(requested, ollama_model_ctx);
+                if clamped < bot.context_budget.max_context_tokens {
+                    tracing::info!(
+                        bot_id = %bot_id,
+                        requested_num_ctx = requested,
+                        effective_num_ctx = clamped,
+                        "clamping bot context budget to Ollama /api/show context_length"
+                    );
+                    bot.context_budget.max_context_tokens = clamped;
+                    bot.workbench.max_context_tokens = clamped;
+                }
+                Some(clamped)
+            } else {
+                None
+            };
 
             // Compact conversation history if context budget >= 80%.
             let sys_prompt = build_system_prompt_with_workers(&bot, &available_workers);
@@ -813,8 +855,8 @@ async fn drive_agent_loop(
             }
             // Pin the bot's context window explicitly: without it Ollama loads its server
             // default (4096 tokens) and silently truncates longer prompts.
-            if bot.folder.config.model.provider == ProviderKind::Ollama {
-                req.num_ctx = Some(bot.folder.config.model.max_context_tokens);
+            if let Some(num_ctx) = effective_num_ctx {
+                req.num_ctx = Some(num_ctx);
             }
 
             (req, bot.loop_breaker.steps_taken())
@@ -3710,5 +3752,29 @@ allowed_paths = ["{ws_escaped}"]
             None
         );
         assert_eq!(detect_raw_tool_call_summary(""), None);
+    }
+
+    #[test]
+    fn ollama_context_clamp_triggers_compaction_when_model_window_is_smaller() {
+        let mut budget = nirmata_model::ContextBudget::new(32_768);
+        budget.record_usage(&nirmata_model::TokenUsage {
+            prompt_tokens: 7_000,
+            completion_tokens: 0,
+            reasoning_tokens: 0,
+            total_tokens: 7_000,
+        });
+        // Below 80% of 32,768.
+        assert!(!budget.needs_compaction());
+
+        // Reported window larger than requested -> unchanged.
+        let larger = nirmata_model::ollama::clamp_context_window(32_768, Some(131_072));
+        assert_eq!(larger, 32_768);
+        assert!(!budget.needs_compaction());
+
+        // Reported window smaller than requested -> clamped down, compaction triggers (7000 >= 80% of 8192).
+        let smaller = nirmata_model::ollama::clamp_context_window(32_768, Some(8_192));
+        assert_eq!(smaller, 8_192);
+        budget.max_context_tokens = smaller;
+        assert!(budget.needs_compaction());
     }
 }

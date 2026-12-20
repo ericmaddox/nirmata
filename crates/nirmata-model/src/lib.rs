@@ -6,7 +6,7 @@ pub mod client;
 pub mod error;
 pub mod loop_breaker;
 pub mod mock;
-mod ollama;
+pub mod ollama;
 pub mod provider;
 pub mod repair;
 pub mod types;
