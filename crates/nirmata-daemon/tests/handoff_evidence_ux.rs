@@ -301,3 +301,113 @@ async fn action_handoff_fails_closed_when_worker_refuses_to_call_tool_after_nudg
     handle.abort();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn two_identical_failed_handoffs_hard_stop_at_two_with_retry_context_and_plain_halt() {
+    let tmp = TempDir::new().unwrap();
+    let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
+
+    // Confirm HandoffTool::spec() does not advertise required_fields to bait small models.
+    let spec = nirmata_tools::Tool::spec(&nirmata_tools::HandoffTool);
+    assert!(
+        spec.parameters_schema["properties"]
+            .get("required_fields")
+            .is_none(),
+        "required_fields must not be advertised in HandoffTool::spec()"
+    );
+
+    // Coordinator tries the same failing handoff twice; Forge refuses to call file_write on both.
+    let mock = Arc::new(MockModelClient::new(vec![
+        // Attempt 1
+        ScriptedResponse::tool_call(
+            "tc-ho-1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Write hello.py","allowed_paths":["."],"tool_scope":["file_write"]}"#,
+        ),
+        ScriptedResponse::text("fabricated output 1"),
+        ScriptedResponse::text("still fabricated 1"),
+        // Attempt 2 (different handoff_id UUID internally, same normalized failure reason)
+        ScriptedResponse::tool_call(
+            "tc-ho-2",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Write hello.py","allowed_paths":["."],"tool_scope":["file_write"]}"#,
+        ),
+        ScriptedResponse::text("fabricated output 2"),
+        ScriptedResponse::text("still fabricated 2"),
+        // Attempt 3 would only run if LoopBreaker failed to stop at 2.
+        ScriptedResponse::text("should never reach 3rd turn"),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock,
+    ));
+    state.set_bots_dir(tmp.path().to_path_buf());
+    state
+        .load_bot_folder(&coord_dir, coord_dir.join("workspace"))
+        .unwrap();
+    state
+        .load_bot_folder(&forge_dir, forge_ws.clone())
+        .unwrap();
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "Ask forge to write hello.py" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match turn {
+        TurnResult::Halted { reason, .. } => {
+            assert!(
+                reason.contains("Stopped after 2 identical 'handoff' failures"),
+                "expected 2-failure hard-stop, got: {reason}"
+            );
+            assert!(
+                !reason.contains("handoff_id"),
+                "halt reason should be plain language, not raw JSON: {reason}"
+            );
+        }
+        other => panic!("expected TurnResult::Halted after 2 identical handoff failures, got {other:?}"),
+    }
+
+    // Verify Forge received Role::User nudge and retry context on attempt 2.
+    let forge_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        forge_session.messages.iter().any(|m| {
+            matches!(m.role, nirmata_model::Role::User)
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Do not fabricate output"))
+        }),
+        "expected Role::User anti-fabrication nudge in Forge messages"
+    );
+    assert!(
+        forge_session.messages.iter().any(|m| {
+            matches!(m.role, nirmata_model::Role::User)
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Previous attempt failed:"))
+        }),
+        "expected prior-failure retry context on attempt 2 in Forge messages"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+}

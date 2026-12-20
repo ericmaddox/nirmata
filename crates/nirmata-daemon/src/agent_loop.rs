@@ -1010,8 +1010,8 @@ async fn drive_agent_loop(
                     .as_deref()
                     .unwrap_or(&[])
                     .join(", ");
-                bot.messages.push(ChatMessage::system(format!(
-                    "You have not executed any tool from your assigned tool_scope ({scope_display}) yet. Call the required tool first, then summarize the observed result."
+                bot.messages.push(ChatMessage::user(format!(
+                    "You have not executed any tool from your assigned tool_scope ({scope_display}) yet. Do not fabricate output—call the required tool now and report the observed result."
                 )));
             } else if tool_calls.is_empty() && !overnight_mode {
                 bot.status = BotStatus::Idle;
@@ -2567,7 +2567,8 @@ fn record_executed_output(
                 bot.loop_breaker.record_successful_call(tool_name, args);
             }
         } else {
-            match bot.loop_breaker.record_failure(tool_name, &output.output) {
+            let failure_key = normalize_failure_for_loop_breaker(tool_name, &output.output);
+            match bot.loop_breaker.record_failure(tool_name, &failure_key) {
                 LoopAction::AttackPremise {
                     tool_name: failed_tool,
                     repeated_error,
@@ -2795,14 +2796,45 @@ async fn execute_handoff_tool_proposal(
     let tool_scope = extract_optional_string_list(&prepared.raw_args, "tool_scope")?;
     let claims_to_verify = extract_optional_string_list(&prepared.raw_args, "claims_to_verify")?;
     let required_fields = extract_optional_string_list(&prepared.raw_args, "required_fields")?;
-    let effective_assignment = if required_fields.is_empty() {
-        assignment
-    } else {
+    let prior_failure_context = state.get_bot(bot_id).ok().and_then(|lead_arc| {
+        let lead = lead_arc.lock().ok()?;
+        let current_run_id = from_card_id.and_then(|cid| {
+            lead.tool_cards
+                .iter()
+                .find(|c| c.id == cid)
+                .and_then(|c| c.run_id.as_deref())
+        })?;
+        lead.tool_cards
+            .iter()
+            .rev()
+            .find(|c| {
+                from_card_id != Some(c.id.as_str())
+                    && c.run_id.as_deref() == Some(current_run_id)
+                    && c.tool_name == "handoff"
+                    && c.status == "error"
+                    && c.args
+                        .get("to_bot")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|t| t == to_bot)
+            })
+            .and_then(|c| c.output.as_deref())
+            .map(|raw| normalize_failure_for_loop_breaker("handoff", raw))
+            .filter(|s| !s.trim().is_empty())
+    });
+
+    let mut effective_assignment = if let Some(prior) = prior_failure_context {
         format!(
-            "{assignment}\n\nOutput requirement: after executing any required tools, return your final reply as a valid JSON object containing these required keys: {}.",
-            required_fields.join(", ")
+            "Previous attempt failed: {prior}\nFix the issue and verify with a real tool call.\n\n{assignment}"
         )
+    } else {
+        assignment
     };
+    if !required_fields.is_empty() {
+        effective_assignment = format!(
+            "{effective_assignment}\n\nOutput requirement: after executing any required tools, return your final reply as a valid JSON object containing these required keys: {}.",
+            required_fields.join(", ")
+        );
+    }
 
     let req = HandoffRequest {
         handoff_id: Uuid::new_v4(),
@@ -2882,6 +2914,28 @@ fn is_synthetic_loop_breaker_card(card: &ToolCard) -> bool {
     output.starts_with("ALREADY COMPLETED: Tool '")
         || (output.starts_with("Completed: '")
             && output.contains("already succeeded earlier in this turn (stopped repeated call #"))
+}
+
+/// Normalizes a tool failure string before passing it to `LoopBreaker::record_failure`.
+///
+/// For `handoff`, extracts the structured `summary` field (dropping the per-call random
+/// `handoff_id` UUID and `evidence_tape_ref`) and trims variable `Reply:` / `Summary:`
+/// tails so two identical failing handoffs reliably trigger the 2-failure hard-stop with
+/// a concise plain-language reason instead of raw JSON.
+fn normalize_failure_for_loop_breaker(tool_name: &str, raw_output: &str) -> String {
+    if tool_name != "handoff" {
+        return raw_output.to_string();
+    }
+    let summary = serde_json::from_str::<serde_json::Value>(raw_output)
+        .ok()
+        .and_then(|v| v.get("summary").and_then(|s| s.as_str()).map(str::to_string))
+        .unwrap_or_else(|| raw_output.to_string());
+    let trimmed = summary
+        .split_once(". Reply:")
+        .or_else(|| summary.split_once(". Summary:"))
+        .map(|(head, _)| head)
+        .unwrap_or(summary.as_str());
+    trimmed.trim().to_string()
 }
 
 /// Action tools that require recorded execution evidence before a delegated handoff
