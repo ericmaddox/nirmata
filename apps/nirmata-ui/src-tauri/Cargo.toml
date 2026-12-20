@@ -25,6 +25,7 @@ nirmata-policy = { path = "../../../crates/nirmata-policy" }
 nirmata-sandbox = { path = "../../../crates/nirmata-sandbox" }
 nirmata-tools = { path = "../../../crates/nirmata-tools" }
 tokio = { version = "1.43", features = ["rt-multi-thread", "macros", "net", "sync"] }
+uuid = { version = "1.12", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.15"

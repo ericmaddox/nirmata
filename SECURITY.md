@@ -12,7 +12,7 @@ Run the evidence yourself:
 ```bash
 cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
-cargo run -p nirmata-cli -- eval --json   # 28 fixtures: B01-B13 functional, P01-P15 security
+cargo run -p nirmata-cli -- eval --json   # 32 fixtures: B01-B13 functional, P01-P19 security/resilience
 ```
 
 CI runs all three on Windows, macOS, and Linux for every push and pull
@@ -54,7 +54,9 @@ Out of scope:
 | Python script approval binds script SHA-256; tampering after approval fails closed | `python_script_sha256_binding_blocks_toctou_tampering_after_approval` |
 | Handoffs are Lead-only, 1-hop; worker cannot delegate further | `worker_bot_is_denied_handoff_tool_enforcing_one_hop_ceiling`, eval `B06` |
 | Duplicate in-flight handoffs do not create duplicate approvals | `handoff_deduplicates_in_flight_and_surfaces_actionable_approval_with_auto_report_back` |
-| Identical repeated tool failures hard-stop instead of looping | `identical_repeated_tool_failures_hard_stop_at_two_with_plain_language_error`, eval `B09` |
+| Identical repeated tool failures hard-stop instead of looping | `identical_repeated_tool_failures_hard_stop_at_two_with_plain_language_error`, eval `B09`, `P16` |
+| `Ask \| Turbo` mode auto-approves `PolicyDecision::Ask` inside the active OS sandbox (with single-handoff Lead → Worker `delegated_from` propagation and audit-tape attribution) while never relaxing hard `PolicyDecision::Deny` rules | `turbo_mode_auto_approves_ask_inside_sandbox_and_keeps_hard_denies`, `coordinator_turbo_propagates_to_single_delegated_handoff_and_keeps_denies`, eval `P19` |
+| Embedded Tauri desktop daemon enforces an ephemeral 256-bit CSPRNG loopback bearer token (held strictly in memory via Tauri IPC) and ships with a strict non-null Content Security Policy | `embedded_daemon_starts_loads_scaffolded_bots_and_shuts_down_cleanly`, `apps/nirmata-ui/src-tauri/tauri.conf.json` |
 
 ### OS sandboxing (zero fallback)
 
@@ -96,17 +98,21 @@ Out of scope:
 | Model manifest digest pinning | `verify_digest_match_handles_sha256_prefix_and_rejects_mismatch`, `verify_pinned_digest` |
 | Daily token/USD spend caps fail closed | `spend_tracker_enforces_token_and_usd_caps_fail_closed` |
 | Malformed tool-call JSON is repaired or rejected, never silently executed as-is | eval `B07`, `unrepairable_tool_arguments_are_preserved_not_dropped` |
+| Streaming repetition loops, oversized tool outputs, and context compaction preserve task brief and audit-tape pointers (`tape#seq=N`) without infinite loops | eval `P16`, `P17`, `P18`, `P19` |
 | Computer control is denied on bare metal; requires a verified VM boundary | `computer_control_denied_on_bare_metal_succeeds_in_vm_and_aborts_on_kill`, `cdp_driver_fails_closed_when_unset_or_non_loopback` |
 | Scheduler auto-pauses after repeated failures; schedules persist across restarts | `scheduler_auto_pauses_after_max_consecutive_failures_and_refuses_further_runs`, `schedule_persists_across_daemon_restart_and_fires_unattended` |
 
 ## Limitations (known, not yet fixed)
 
-- **Daemon API auth is opt-in on loopback, mandatory off it.** Set
-  `NIRMATA_DAEMON_TOKEN` to require a bearer token on every route except
-  `/api/health` (WebSocket clients pass `?token=`). Binding a non-loopback
-  interface without a token is refused at startup
-  (`daemon_api_bearer_auth_and_non_loopback_fail_closed`). On loopback
-  without a token, any local process can still reach the API.
+- **Standalone CLI daemon auth is opt-in on loopback, mandatory off it.**
+  The embedded Tauri desktop daemon automatically generates and enforces a
+  256-bit per-launch bearer token on `127.0.0.1:7742`. For standalone
+  `nirmata-cli daemon` instances, set `NIRMATA_DAEMON_TOKEN` to require a
+  bearer token on every route except `/api/health` (WebSocket clients pass
+  `?token=`). Binding a non-loopback interface without a token is refused at
+  startup (`daemon_api_bearer_auth_and_non_loopback_fail_closed`). On
+  loopback without a token, any local process can still reach a standalone
+  CLI daemon.
 - **Installers are unsigned.** Release builds are not code-signed or
   notarized; your OS will warn on first launch. Verify downloads against
   the GitHub release they came from.
