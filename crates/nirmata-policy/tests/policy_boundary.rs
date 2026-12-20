@@ -32,6 +32,7 @@ fn make_bot_config(
     allowed_paths: Vec<PathBuf>,
 ) -> BotConfig {
     BotConfig {
+        schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
         bot: BotMetadata {
             id: id.to_string(),
             name: format!("Test Bot {id}"),

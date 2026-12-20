@@ -11,13 +11,14 @@ pub use bot::{
     is_valid_sha256_hex, parse_skill_frontmatter, validate_mcp_server_name, validate_skill_name,
     BotConfig, BotFolder, BotMetadata, BotRole, BudgetsConfig, McpServerConfig, McpTransport,
     ModelBudgetConfig, ModelConfig, PermissionsConfig, ProviderKind, SkillFile, SkillMetadata,
-    ToolsConfig, MAX_SKILL_DESCRIPTION_CHARS,
+    ToolsConfig, BOT_CONFIG_SCHEMA_VERSION, MAX_SKILL_DESCRIPTION_CHARS,
 };
 pub use error::CoreError;
 pub use handoff::{ChangedFile, HandoffRequest, HandoffResult, HandoffStatus};
 pub use memory::{
-    cosine_similarity, sanitize_fts5_query, MemoryEntry, MemoryKind, MemoryProvenance,
-    MemorySearchHit, MemoryTrust, PrivateMemoryStore, SqliteMemoryStore, TrustLevel,
+    backup_file_before_migrate, cosine_similarity, sanitize_fts5_query, MemoryEntry, MemoryKind,
+    MemoryProvenance, MemorySearchHit, MemoryTrust, PrivateMemoryStore, SqliteMemoryStore,
+    TrustLevel, MEMORY_SCHEMA_VERSION,
 };
 pub use risk::{PermissionProfile, PolicyDecision, RiskClass, TaintSource, TaintState};
 pub use tape::{

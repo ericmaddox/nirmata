@@ -408,6 +408,7 @@ pub async fn run_phase0_suite() -> EvalRunReport {
 /// Helper to build a standard worker `BotConfig` for policy fixtures.
 fn make_worker_config(allowed_paths: Vec<PathBuf>, enabled_tools: Vec<String>) -> BotConfig {
     BotConfig {
+        schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
         bot: BotMetadata {
             id: "eval-worker".to_string(),
             name: "Eval Worker".to_string(),

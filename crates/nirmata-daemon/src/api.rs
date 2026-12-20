@@ -1114,6 +1114,7 @@ async fn create_bot_handler(
 
     // Build and validate BotConfig BEFORE writing anything to disk (fail-closed).
     let config = BotConfig {
+        schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
         bot: BotMetadata {
             id: req.id.clone(),
             name: req.name.trim().to_string(),

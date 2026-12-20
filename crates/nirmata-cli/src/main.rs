@@ -1119,6 +1119,7 @@ mod tests {
         fs::write(&target, "pub fn ok() {}\n").unwrap();
 
         let cfg = BotConfig {
+            schema_version: nirmata_core::BOT_CONFIG_SCHEMA_VERSION,
             bot: BotMetadata {
                 id: "replay-bot".to_string(),
                 name: "Replay Bot".to_string(),
