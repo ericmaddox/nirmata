@@ -1,5 +1,6 @@
 import { useState } from "react";
 import {
+  FileDown,
   OctagonX,
   Plug,
   RotateCcw,
@@ -26,6 +27,8 @@ interface TopBarProps {
   onToggleModelDrawer: () => void;
   mcpDrawerOpen: boolean;
   onToggleMcpDrawer: () => void;
+  exportingDiagnostics?: boolean;
+  onExportDiagnostics?: () => void;
   killingAll: boolean;
   revivingAll: boolean;
   onKillAll: () => void;
@@ -131,6 +134,8 @@ export function TopBar({
   onToggleModelDrawer,
   mcpDrawerOpen,
   onToggleMcpDrawer,
+  exportingDiagnostics = false,
+  onExportDiagnostics,
   killingAll,
   revivingAll,
   onKillAll,
@@ -284,6 +289,19 @@ export function TopBar({
           <Plug size={13} strokeWidth={1.6} aria-hidden="true" />
           <span>MCP</span>
         </button>
+
+        {onExportDiagnostics && (
+          <button
+            type="button"
+            className="topbar-models-btn"
+            onClick={onExportDiagnostics}
+            disabled={exportingDiagnostics}
+            title="Download a redacted diagnostics JSON bundle (secrets stripped)"
+          >
+            <FileDown size={13} strokeWidth={1.6} aria-hidden="true" />
+            <span>{exportingDiagnostics ? "Exporting…" : "Diagnostics"}</span>
+          </button>
+        )}
 
         <span className="topbar-divider" aria-hidden="true" />
 

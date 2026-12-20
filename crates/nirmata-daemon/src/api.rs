@@ -50,6 +50,56 @@ use crate::state::{BotStatus, DaemonEvent, DaemonState, PendingApproval, ToolCar
 /// Default local OpenAI-compatible model endpoint used when scaffolding new bots via `POST /api/bots`.
 const DEFAULT_BOT_MODEL_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
 
+/// Per-bot sanitized summary included in a diagnostics export bundle.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsBotReport {
+    /// Bot identifier.
+    pub id: String,
+    /// Bot role (`lead` or `worker`).
+    pub role: BotRole,
+    /// Configured model provider.
+    pub provider: ProviderKind,
+    /// Configured model identifier.
+    pub model: String,
+    /// Permission profile.
+    pub profile: PermissionProfile,
+    /// Current approval mode (`ask` or `turbo`).
+    pub approval_mode: crate::state::ApprovalMode,
+    /// Current lifecycle status.
+    pub status: BotStatus,
+    /// Session taint status (`clean` or `tainted`).
+    pub taint_status: String,
+    /// Daily action count.
+    pub daily_actions: u32,
+    /// Whether the bot's audit tape hash chain verified cleanly.
+    pub tape_chain_valid: bool,
+    /// Total number of events in the bot's audit tape.
+    pub total_tape_events: usize,
+    /// Most recent redacted audit tape events (at most 25).
+    pub recent_tape_events: Vec<TapeEvent>,
+}
+
+/// Sanitized diagnostics export bundle returned by `POST /api/diagnostics/export`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsExportResponse {
+    /// Nirmata daemon package version.
+    pub nirmata_version: String,
+    /// UTC timestamp when this diagnostics bundle was generated.
+    pub generated_at_utc: chrono::DateTime<chrono::Utc>,
+    /// Host OS identifier.
+    pub host_os: String,
+    /// Host CPU architecture.
+    pub host_arch: String,
+    /// Active OS sandbox capability.
+    pub sandbox_capability: nirmata_sandbox::SandboxCapability,
+    /// Whether bearer-token authentication is enabled on the daemon.
+    pub auth_enabled: bool,
+    /// Whether the global kill switch is currently active.
+    pub global_killed: bool,
+    /// Per-bot redacted diagnostics summaries.
+    pub bots: Vec<DiagnosticsBotReport>,
+}
+
 /// Health check response returned by `GET /api/health`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HealthResponse {
@@ -887,6 +937,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             post(set_provider_key_handler).delete(delete_provider_key_handler),
         )
         .route("/api/replay", post(replay_handler))
+        .route("/api/diagnostics/export", post(diagnostics_export_handler))
         .route("/api/ws", get(ws_handler))
         .layer(middleware::from_fn_with_state(
             Arc::clone(&state),
@@ -968,6 +1019,86 @@ async fn health_handler(State(state): State<Arc<DaemonState>>) -> Result<Json<He
         host_os: std::env::consts::OS.to_string(),
         sandbox_capability: state.sandbox.capability(),
     }))
+}
+
+async fn diagnostics_export_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<serde_json::Value>, DaemonError> {
+    let bot_arcs: Vec<Arc<std::sync::Mutex<crate::state::BotRuntime>>> = {
+        let guard = state
+            .bots
+            .read()
+            .map_err(|_| DaemonError::Internal("bots lock poisoned".to_string()))?;
+        guard.values().cloned().collect()
+    };
+
+    let mut bots = Vec::with_capacity(bot_arcs.len());
+    for bot_arc in bot_arcs {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let all_events = bot.tape.events();
+        let tape_chain_valid = TapeLog::verify_events(all_events).is_ok();
+        let recent_start = all_events.len().saturating_sub(25);
+        let recent_tape_events = all_events[recent_start..].to_vec();
+        let taint_status = match &bot.taint_state {
+            TaintState::Clean => "clean".to_string(),
+            TaintState::Tainted { sources, .. } => format!("tainted ({} source(s))", sources.len()),
+        };
+
+        bots.push(DiagnosticsBotReport {
+            id: bot.folder.config.bot.id.clone(),
+            role: bot.folder.config.bot.role,
+            provider: bot.folder.config.model.provider,
+            model: bot.folder.config.model.model.clone(),
+            profile: bot.folder.config.permissions.profile,
+            approval_mode: bot.approval_mode,
+            status: bot.status,
+            taint_status,
+            daily_actions: bot.daily_actions,
+            tape_chain_valid,
+            total_tape_events: all_events.len(),
+            recent_tape_events,
+        });
+    }
+    bots.sort_by(|a, b| a.id.cmp(&b.id));
+
+    let bundle = DiagnosticsExportResponse {
+        nirmata_version: env!("CARGO_PKG_VERSION").to_string(),
+        generated_at_utc: chrono::Utc::now(),
+        host_os: std::env::consts::OS.to_string(),
+        host_arch: std::env::consts::ARCH.to_string(),
+        sandbox_capability: state.sandbox.capability(),
+        auth_enabled: state.auth_token().is_some(),
+        global_killed: state.is_global_killed(),
+        bots,
+    };
+
+    let value = serde_json::to_value(&bundle)
+        .map_err(|e| DaemonError::Internal(format!("failed to serialize diagnostics: {e}")))?;
+
+    // Collect every known secret (vault keys, daemon bearer token, provider env vars)
+    // and recursively redact them before returning.
+    let mut secrets = state.redaction_secrets_snapshot();
+    if let Some(tok) = state.auth_token() {
+        secrets.push(tok);
+    }
+    for env_key in [
+        "NIRMATA_DAEMON_TOKEN",
+        "OPENAI_API_KEY",
+        "ANTHROPIC_API_KEY",
+        "GEMINI_API_KEY",
+    ] {
+        if let Ok(val) = std::env::var(env_key) {
+            let trimmed = val.trim();
+            if !trimmed.is_empty() {
+                secrets.push(trimmed.to_string());
+            }
+        }
+    }
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
+    let (redacted, _) = nirmata_core::redact_secrets(value, &secret_refs);
+    Ok(Json(redacted))
 }
 
 async fn list_bots_handler(

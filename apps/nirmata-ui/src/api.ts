@@ -145,6 +145,32 @@ function wsUrlWithToken(baseUrl: string): string {
   return token ? `${url}?token=${encodeURIComponent(token)}` : url;
 }
 
+export function formatFriendlyDaemonError(
+  detail: string,
+  baseUrl: string,
+): string {
+  const lower = detail.toLowerCase();
+  if (
+    lower.includes("failed to fetch") ||
+    lower.includes("networkerror") ||
+    lower.includes("load failed")
+  ) {
+    return `Could not reach Nirmata daemon at ${normalizeBaseUrl(baseUrl)}. Relaunch Nirmata or start \`nirmata-cli daemon\`.`;
+  }
+  if (
+    (lower.includes("11434") || lower.includes("ollama")) &&
+    (lower.includes("connection refused") ||
+      lower.includes("error sending request") ||
+      lower.includes("connect"))
+  ) {
+    return "Local Ollama runtime is not reachable on 127.0.0.1:11434. Start Ollama (`ollama serve`) or open Models to configure a cloud provider.";
+  }
+  if (lower.includes("not found") && lower.includes("model")) {
+    return `${detail} — open the Models drawer to pull this model or switch to an installed one.`;
+  }
+  return detail;
+}
+
 async function requestJson<T>(
   baseUrl: string,
   path: string,
@@ -153,14 +179,20 @@ async function requestJson<T>(
   await initEmbeddedDaemonToken();
   const url = `${normalizeBaseUrl(baseUrl)}${path}`;
   const token = effectiveDaemonToken(baseUrl);
-  const res = await fetch(url, {
-    ...init,
-    headers: {
-      "Content-Type": "application/json",
-      ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      ...(init?.headers ?? {}),
-    },
-  });
+  let res: Response;
+  try {
+    res = await fetch(url, {
+      ...init,
+      headers: {
+        "Content-Type": "application/json",
+        ...(token ? { Authorization: `Bearer ${token}` } : {}),
+        ...(init?.headers ?? {}),
+      },
+    });
+  } catch (err) {
+    const raw = err instanceof Error ? err.message : String(err);
+    throw new Error(formatFriendlyDaemonError(raw, baseUrl));
+  }
 
   if (!res.ok) {
     if (res.status === 401) {
@@ -182,7 +214,7 @@ async function requestJson<T>(
     } catch {
       // Ignore body read failures and fall back to status line.
     }
-    throw new Error(detail);
+    throw new Error(formatFriendlyDaemonError(detail, baseUrl));
   }
 
   return (await res.json()) as T;
@@ -197,6 +229,14 @@ export class DaemonApiClient {
 
   getHealth(): Promise<HealthResponse> {
     return requestJson<HealthResponse>(this.baseUrl, "/api/health");
+  }
+
+  exportDiagnostics(): Promise<Record<string, unknown>> {
+    return requestJson<Record<string, unknown>>(
+      this.baseUrl,
+      "/api/diagnostics/export",
+      { method: "POST" },
+    );
   }
 
   listBots(): Promise<BotSummary[]> {
