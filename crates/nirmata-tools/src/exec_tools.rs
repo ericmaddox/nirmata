@@ -398,26 +398,38 @@ fn allowed_python_interpreter_candidates(
         .collect();
 
     if let Some(req_raw) = requested.map(str::trim).filter(|s| !s.is_empty()) {
-        let req_path = PathBuf::from(req_raw);
-        if !req_path.is_absolute() {
-            return Err(ToolError::InvalidArguments(format!(
-                "python interpreter path must be absolute: '{req_raw}'"
-            )));
+        // On macOS, LLMs routinely guess `/usr/bin/python3` (the xcrun shim). When the bot
+        // uses platform defaults (no explicit `allowed_interpreters`), redirect that known
+        // shim path to the real allowlisted interpreters so they are probed inside the sandbox
+        // rather than failing on the model's path guess. Every other path remains fail-closed.
+        #[cfg(target_os = "macos")]
+        let is_macos_default_shim = explicit.is_empty()
+            && matches!(req_raw, "/usr/bin/python3" | "/usr/bin/python");
+        #[cfg(not(target_os = "macos"))]
+        let is_macos_default_shim = false;
+
+        if !is_macos_default_shim {
+            let req_path = PathBuf::from(req_raw);
+            if !req_path.is_absolute() {
+                return Err(ToolError::InvalidArguments(format!(
+                    "python interpreter path must be absolute: '{req_raw}'"
+                )));
+            }
+            let req_canon = fs::canonicalize(&req_path).map_err(|_| {
+                ToolError::InvalidArguments(format!(
+                    "python interpreter '{req_raw}' does not exist or is not accessible"
+                ))
+            })?;
+            let allowed = canonical_allowlist
+                .iter()
+                .any(|(orig, canon)| orig == &req_path || canon == &req_canon);
+            if !allowed {
+                return Err(ToolError::InvalidArguments(format!(
+                    "python interpreter '{req_raw}' is not in the explicit interpreter allowlist"
+                )));
+            }
+            return Ok((vec![req_canon], Some(req_raw.to_string())));
         }
-        let req_canon = fs::canonicalize(&req_path).map_err(|_| {
-            ToolError::InvalidArguments(format!(
-                "python interpreter '{req_raw}' does not exist or is not accessible"
-            ))
-        })?;
-        let allowed = canonical_allowlist
-            .iter()
-            .any(|(orig, canon)| orig == &req_path || canon == &req_canon);
-        if !allowed {
-            return Err(ToolError::InvalidArguments(format!(
-                "python interpreter '{req_raw}' is not in the explicit interpreter allowlist"
-            )));
-        }
-        return Ok((vec![req_canon], Some(req_raw.to_string())));
     }
 
     Ok((
@@ -1071,7 +1083,7 @@ impl Tool for PythonTool {
                     },
                     "interpreter": {
                         "type": "string",
-                        "description": "Optional explicit absolute path to an allowlisted Python interpreter."
+                        "description": "Optional explicit absolute path to an allowlisted Python interpreter. Omit to use the host's verified sandboxed Python automatically."
                     },
                     "cwd": {
                         "type": "string",
@@ -1446,5 +1458,48 @@ profile = "workspace_writer"
         let (kept_multi, changed_multi) = normalize_double_escaped_python_code(multi);
         assert!(!changed_multi);
         assert_eq!(kept_multi, multi);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_default_xcrun_shim_request_falls_back_to_real_allowlisted_python() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let ws = dir.path().join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let mut bot_cfg = nirmata_core::BotConfig::from_toml_str(
+            r#"
+[bot]
+id = "forge"
+name = "Forge"
+role = "worker"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:3b"
+
+[permissions]
+profile = "workspace_writer"
+"#,
+        )
+        .unwrap();
+        bot_cfg.tools.enabled = vec!["python".to_string()];
+        bot_cfg.permissions.allowed_paths = vec![ws.clone()];
+
+        let (_tx, kill_rx) = tokio::sync::watch::channel(false);
+        let ctx = ToolContext::new(
+            bot_cfg,
+            dir.path().to_path_buf(),
+            ws,
+            std::sync::Arc::new(nirmata_policy::PolicyEngine::new()),
+            std::sync::Arc::new(nirmata_sandbox::SeatbeltBackend::new()),
+            kill_rx,
+        );
+        // Requesting macOS `/usr/bin/python3` shim with default allowlist resolves to real Python.
+        let resolved = resolve_allowed_python_interpreter(&ctx, Some("/usr/bin/python3"))
+            .expect("should fall back to real macOS Python");
+        assert_ne!(resolved, PathBuf::from("/usr/bin/python3"));
+        // Arbitrary non-allowlisted paths MUST still fail closed.
+        assert!(resolve_allowed_python_interpreter(&ctx, Some("/bin/sh")).is_err());
     }
 }
