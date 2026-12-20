@@ -1,12 +1,12 @@
 # Nirmata
 
-> Local-first, offline-capable AI agent harness in Rust (Tauri v2 + React desktop client, Axum daemon, 8-crate workspace) with fail-closed argument-aware policy enforcement, cross-platform OS sandboxing (Windows AppContainer, macOS Seatbelt, Linux Landlock + seccomp-bpf), single egress proxy with DLP/vault injection, session taint tracking, and tamper-evident audit tapes. Latest release: v0.5.2 (MIT license).
+> Local-first, offline-capable AI agent harness in Rust (Tauri v2 + React desktop client, Axum daemon, 8-crate workspace) with fail-closed argument-aware policy enforcement, cross-platform OS sandboxing (Windows AppContainer, macOS Seatbelt, Linux Landlock + seccomp-bpf), single egress proxy with DLP/vault injection, session taint tracking, and tamper-evident audit tapes. Latest release: v0.6.0 (MIT license).
 
 ## Documentation & Entry Points
 - [README.md](README.md): Architecture diagram, capabilities, prerequisites, and quick-start commands.
 - [SECURITY.md](SECURITY.md): Threat model, claims mapped to exact tests/eval fixtures, and known limitations.
-- [CHANGELOG.md](CHANGELOG.md): Release history through `v0.5.2`.
-- [Cargo.toml](Cargo.toml): Workspace member list (8 crates), shared dependency versions, and package version (`0.5.2`).
+- [CHANGELOG.md](CHANGELOG.md): Release history through `v0.6.0`.
+- [Cargo.toml](Cargo.toml): Workspace member list (8 crates), shared dependency versions, and package version (`0.6.0`).
 - [LICENSE](LICENSE): MIT license.
 
 ## Rust Workspace Crates
@@ -17,7 +17,7 @@
 - [crates/nirmata-model](crates/nirmata-model/src/lib.rs): Hybrid local (Ollama native `/api/chat` + OpenAI-compat) and cloud (OpenAI/Anthropic/Gemini) client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, and offline mock server.
 - [crates/nirmata-tools](crates/nirmata-tools/src/lib.rs): Lazy `tool_search`, `load_skill`, governed `mcp_call` (SHA-256 schema-hash pinning), SHA-256-verified file tools, restricted `argv_exec`, opt-in sandboxed `shell`/`python` (script SHA-256 bound), `web_search`/`web_fetch`, Chrome CDP `browser_control`, and VM-gated `computer_control`.
 - [crates/nirmata-daemon](crates/nirmata-daemon/src/lib.rs): Headless Axum HTTP/WebSocket daemon (`NIRMATA_DAEMON_TOKEN` bearer auth on all routes except `/api/health`), agent loop with 4-layer prefix-cached prompts, persistent `session.json`, kill switches, workspace snapshots/rollback, overnight mode, scheduler, advisory gate, golden tape replay, and RAM-aware onboarding model picker (`GET /api/onboarding/models`, `POST /api/onboarding/pull`).
-- [crates/nirmata-cli](crates/nirmata-cli/src/main.rs): CLI commands (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 28-fixture Phase-0 evaluation harness.
+- [crates/nirmata-cli](crates/nirmata-cli/src/main.rs): CLI commands (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 32-fixture Phase-0 evaluation harness.
 
 ## Desktop Client & Starter Bots
 - [apps/nirmata-ui](apps/nirmata-ui/package.json): Tauri v2 + React 19 + TypeScript + Vite desktop workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape, Onboarding/Models/MCP/Schedules/Create Agent drawers, taint badges, global kill switch).
@@ -27,11 +27,13 @@
 - [bots/loom](bots/loom): Agent and skill blueprint architect starter bot folder.
 
 ## Verification, CI & Releases
-- [.github/workflows/ci.yml](.github/workflows/ci.yml): 3-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) running Clippy, workspace tests, the 28-fixture eval gate, and Tauri v2 GUI builds.
+- [.github/workflows/ci.yml](.github/workflows/ci.yml): 3-platform CI (`ubuntu-latest`, `macos-latest`, `windows-latest`) running Clippy, workspace tests, the 32-fixture eval gate, and Tauri v2 GUI builds.
 - [.github/workflows/release.yml](.github/workflows/release.yml): Automated tag-triggered (`v*`) desktop installer builds (`.dmg`, `.app.tar.gz`, `.AppImage`, `.deb`, `.exe`, `.msi`).
-- Commands: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo run -p nirmata-cli -- eval --json` (28 fixtures: `B01`-`B13` functional, `P01`-`P15` security).
+- Commands: `cargo test --workspace`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo run -p nirmata-cli -- eval --json` (32 fixtures: `B01`-`B13` functional, `P01`-`P19` security).
 
 ## Notable Recent Details on `main`
+- **Per-bot Approval Mode (`Ask | Turbo`)** ([crates/nirmata-daemon/src/api.rs](crates/nirmata-daemon/src/api.rs), [crates/nirmata-daemon/src/agent_loop.rs](crates/nirmata-daemon/src/agent_loop.rs)): `POST /api/bots/{id}/approval-mode` toggles `ask` (default) vs `turbo` (auto-approves `PolicyDecision::Ask` inside the OS sandbox with scoped single-handoff Lead → Worker propagation and audit tape attribution; all hard `PolicyDecision::Deny` boundaries remain enforced).
+- **Harness resilience & 32-fixture eval gate** ([crates/nirmata-model/src/repetition.rs](crates/nirmata-model/src/repetition.rs), [crates/nirmata-cli/src/eval.rs](crates/nirmata-cli/src/eval.rs)): Streaming repetition guard (`ModelError::RepetitionLoop`), 16 KiB head+tail tool-output truncation with `tape#seq=N` pointers, protected-head compaction, Ollama `/api/show` `num_ctx` clamping, and `P16`-`P19` eval fixtures.
 - **Onboarding model manifest** ([crates/nirmata-daemon/src/onboarding.rs](crates/nirmata-daemon/src/onboarding.rs)): 7 curated Ollama models including `muse-glimmer-1.5` (30B Apache 2.0, ~19 GB download, 24 GB memory target, Ollama 0.40.25+), with `Fit::Unknown` for undetectable RAM and `OLLAMA_HOST` support.
 - **SQLite WAL hardening** ([crates/nirmata-core/src/memory.rs](crates/nirmata-core/src/memory.rs)): Sets `PRAGMA busy_timeout = 5000`, `PRAGMA journal_size_limit = 67108864` (64 MiB), and on macOS `PRAGMA synchronous = FULL` + `PRAGMA checkpoint_fullfsync = 1`.
 - **Two-stage streaming idle watchdog** ([crates/nirmata-model/src/client.rs](crates/nirmata-model/src/client.rs)): Wraps Ollama NDJSON and OpenAI-compat SSE stream reads with `240s` first-token and `60s` inter-chunk timeouts, returning `ModelError::StreamTimeout`.

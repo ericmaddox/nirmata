@@ -36,7 +36,7 @@ jobs:
       - name: Run Workspace Tests
         run: cargo test --workspace
 
-      - name: Run 25-Fixture Phase-0 Eval Gate
+      - name: Run 32-Fixture Phase-0 Eval Gate
         run: cargo run -p nirmata-cli -- eval --json
 
   tauri-ui:

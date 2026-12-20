@@ -13,7 +13,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 ## Key Capabilities
 
 - **Bot-as-a-Folder Distribution**: Each bot is a self-contained directory (`bot.toml`, `SOUL.md`, `skills/`, `memory/`). Bot directories are read-only to the bot itself: a bot cannot modify its own persona, skills, or permission profile.
-- **Fail-Closed, Argument-Aware Policy Engine**: Risk is evaluated on exact `argv` and canonicalized, symlink-resolved paths rather than tool names alone. Approvals bind via SHA-256 to exact arguments and resolved paths; any mutation or JSON repair invalidates prior approval.
+- **Fail-Closed, Argument-Aware Policy Engine & Approval Modes**: Risk is evaluated on exact `argv` and canonicalized, symlink-resolved paths rather than tool names alone. Approvals bind via SHA-256 to exact arguments and resolved paths; any mutation or JSON repair invalidates prior approval. Each bot defaults to `Ask` mode and can be toggled in the composer to `Turbo` mode, which auto-approves `PolicyDecision::Ask` actions inside the active OS sandbox (with scoped single-handoff Lead → Worker propagation and audit-tape attribution) while keeping all hard `PolicyDecision::Deny` boundaries enforced.
 - **First-Class Cross-Platform OS Sandboxing**:
   - **Windows**: Per-run AppContainer isolation (zero network capabilities, scoped DACLs revoked on drop), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle hygiene, and Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for deterministic process-tree termination.
   - **macOS**: Per-invocation deny-by-default Seatbelt (`.sb`) profiles, inherited file descriptor scrubbing, loopback-only proxy networking, and process-group termination (`killpg`).
@@ -26,7 +26,7 @@ Nirmata is a local-first, offline-capable AI agent harness written in Rust for m
 - **Workspace Snapshots, Rollback & Trace-to-Eval Harvesting**: Content-addressed SHA-256 workspace snapshots are captured automatically before write/destructive turns and overnight runs with two-step UI rollback, and any tool event in the hash-chained Audit Tape can be exported in one click to a `nirmata-cli replay` JSONL eval case.
 - **Hybrid Local + Cloud Model Routing**: Run locally on Ollama by default with optional OpenAI, Anthropic, and Gemini routing backed by the OS Keychain vault and fail-closed daily token and USD spend caps.
 - **Governed MCP Client Gateway**: Pure-Rust JSON-RPC 2.0 MCP client (`stdio` with scrubbed environment and `KillHandle` teardown; `http` routed through `nirmata-egress`) gated by Tier-2 human approval, session taint tracking, and canonical SHA-256 tool schema-hash pinning to block silent tool-description mutations.
-- **Local-Model Robustness**: OpenAI-compatible localhost client (Ollama / llama.cpp) with model manifest digest pinning, malformed tool-call JSON repair, invented-tool rejection, 128k default context budgeting (accounting for reasoning tokens), and an automatic loop-breaker ("attack the premise" after two identical failures).
+- **Local-Model Robustness**: Native Ollama `/api/chat` and OpenAI-compatible localhost client with `/api/show` `num_ctx` clamping, model manifest digest pinning, two-stage streaming idle watchdogs, streaming repetition-loop detection, malformed tool-call JSON repair, invented-tool rejection, 16 KiB head+tail tool-output truncation with `tape#seq` pointers, protected-head context compaction, and an automatic loop-breaker ("attack the premise" after two identical failures).
 - **Overnight Mode, Scheduler & Golden Replay**: Reversible workspace work proceeds within configured budgets while destructive or external actions pause cleanly for human review with a structured morning report. Curated golden tape suites replay held actions and policy overrides to prevent regressions.
 - **Governed Browser & VM-Isolated Computer Control**: Pure-Rust Chrome DevTools Protocol (`browser_control`) routes through the egress policy and streams live screenshots to the workbench, while OS-level screen/mouse/keyboard control is fail-closed on bare metal and requires a verified disposable VM boundary.
 
@@ -70,8 +70,8 @@ Security claims, their test evidence, and known limitations: [SECURITY.md](SECUR
 | `crates/nirmata-model` | Hybrid local (Ollama) + cloud (OpenAI/Anthropic/Gemini) model client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
 | `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
 | `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, persistent chat sessions (`session.json`), kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
-| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 28-fixture Phase-0 evaluation harness. |
-| `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape), Create Agent/Schedules/Models/MCP drawers, taint badges, and global kill switch. |
+| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 32-fixture Phase-0 evaluation harness. |
+| `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape), composer `Ask \| Turbo` mode toggle, RAM-aware Onboarding/Models/MCP/Schedules/Create Agent drawers, taint badges, and global kill switch. |
 | `bots/` | Starter bot folders (all with governed outbound public web): `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist), and `bots/loom` (agent and skill blueprint architect). |
 
 ## Prerequisites
@@ -90,9 +90,9 @@ cargo test --workspace
 cargo clippy --workspace --all-targets -- -D warnings
 ```
 
-### 2. Run the 28-Fixture Evaluation Gate
+### 2. Run the 32-Fixture Evaluation Gate
 
-The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 15 permission/sandbox/security deny fixtures (`P01`-`P15`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, and MCP schema-hash pinning:
+The evaluation suite verifies 13 functional fixtures (`B01`-`B13`) and 19 permission/sandbox/security/resilience fixtures (`P01`-`P19`), including live OS sandbox isolation, process-tree kill-switch tests, session taint escalation, MCP schema-hash pinning, and harness loop/compaction guards:
 
 ```bash
 cargo run -p nirmata-cli -- eval
@@ -132,7 +132,7 @@ cargo check --manifest-path src-tauri/Cargo.toml
 
 | Command | Description |
 | :--- | :--- |
-| `nirmata eval [--json]` | Run the 28-fixture functional and security/sandbox evaluation suite (`B01`-`B13`, `P01`-`P15`). |
+| `nirmata eval [--json]` | Run the 32-fixture functional and security/sandbox evaluation suite (`B01`-`B13`, `P01`-`P19`). |
 | `nirmata bench-context [--endpoint] [--model] [--sizes]` | Probe local model latency and throughput across context boundaries (32k, 64k, 128k, 256k). |
 | `nirmata daemon --bots-dir <DIR> [--bind 127.0.0.1:7742]` | Start the headless daemon and load all bots in `<DIR>`. |
 | `nirmata chat --daemon <URL> --bot <ID> [--message <MSG>]` | Interactive or single-turn CLI chat with inline `[y/N]` approval handling. |
@@ -200,7 +200,8 @@ max_consecutive_failures = 3
 ## Cross-Platform OS Sandboxing
 
 - **Windows**: `WindowsSandboxBackend` creates an ephemeral AppContainer profile per command with `CapabilityCount = 0` (blocking outbound sockets at the kernel level), grants scoped DACLs only to allowed workspace paths (revoked via RAII on drop), restricts inherited handles with `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`, and attaches a Job Object while `CREATE_SUSPENDED` for instant process-tree termination.
-- **macOS**: `SeatbeltBackend` generates a `(version 1)` / `(deny default)` Seatbelt profile per invocation, validates paths against injection characters, closes inherited file descriptors (`>= 3`), restricts network access to disabled or loopback-proxy-only, and terminates the full process group on cancel or timeout.
+- **macOS**: `SeatbeltBackend` generates a `(version 1)` / `(deny default)` Seatbelt profile per invocation (including scoped `Python.framework` exec support for opt-in sandboxed Python), validates paths against injection characters, closes inherited file descriptors (`>= 3`), restricts network access to disabled or loopback-proxy-only, and terminates the full process group on cancel or timeout.
+- **Linux**: `LinuxSandboxBackend` enforces unprivileged Landlock LSM filesystem containment (with ABI v4 TCP port pinning for `LoopbackProxy` when supported), `seccomp-bpf` IPv4/IPv6 network blocking, `PR_SET_PDEATHSIG(SIGKILL)`, inherited FD scrubbing, and process-group termination (`killpg`).
 
 ## License
 

@@ -2,6 +2,25 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [0.6.0] - 2026-12-20
+
+### Added
+- **Per-Bot Approval Mode (`Ask | Turbo`) & Scoped Lead Delegation**: Added a per-bot `ApprovalMode` (`ask` default, `turbo` opt-in) persisted in `session.json` and controlled via `POST /api/bots/{id}/approval-mode` and a segmented composer pill toggle in the desktop UI. Turbo mode auto-approves `PolicyDecision::Ask` prompts inside the active OS sandbox and propagates scoped single-handoff Turbo from a Lead bot to a Worker bot with `delegated_from` audit tape attribution, while preserving all hard `PolicyDecision::Deny` boundaries (path containment, egress allowlist, DLP, interpreter allowlist).
+- **Phase B Resilience & Phase C Ergonomics (`P16`–`P19`, 32/32 Eval Gate)**:
+  - Streaming repetition loop detector (`ModelError::RepetitionLoop`) wired into Ollama and OpenAI-compatible streams.
+  - 16 KiB head+tail tool-output truncation for conversation history with `tape#seq=N` audit tape pointers.
+  - Idempotent compaction summaries (`Completed Actions (do not repeat)`) and protected-head task-brief preservation.
+  - Intra-turn tool-call batch deduplication, optional `required_fields` JSON deliverable contract on `handoff`, and 4 new Phase-0 eval fixtures (`P16`–`P19`) bringing the gate to 32 fixtures (`B01`–`B13`, `P01`–`P19`).
+
+### Fixed
+- **macOS Python Sandbox & Interpreter Probing**: Added Seatbelt `(literal ".../Resources/Python.app/Contents/MacOS/Python")` `process-exec*` support for macOS `Python.framework` installs, async sandboxed `--version` probing before approval tokens are issued, and automatic macOS default-allowlist redirect when a model requests `/usr/bin/python3` or `/usr/bin/python`.
+- **Ollama `num_ctx` Clamping (PR #20)**: Clamped `num_ctx` and per-turn compaction budgets to Ollama `/api/show` `context_length` with negative-cache TTL.
+- **Delegated Handoff Reliability & Loop-Breaker Hardening**:
+  - Fixed `ContextBudget::record_usage` occupancy accounting so long tool-using turns do not compact prematurely.
+  - Isolated delegated handoff prompt windows with a dedicated step cap, chained-approval UI sync, Lead pause/resume on pending handoffs, and immediate halt on handoff budget exhaustion.
+  - Hardened canonical call fingerprinting (ignoring injected `python` metadata and `claims_to_verify` churn), blocked bare-handoff conversational chatter, normalized double-escaped Python newlines and `-c` `args` aliases, and added fail-fast `handoff.tool_scope` validation.
+  - Added Python `Code` / `Script` previews to approval and tool cards and fixed `.composer-card` popover clipping.
+
 ## [0.5.2] - 2026-12-19
 
 ### Added
