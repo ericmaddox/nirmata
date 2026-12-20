@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
@@ -420,24 +420,49 @@ pub async fn fetch_model_context_length(
     ctx
 }
 
-fn context_length_cache() -> &'static Mutex<HashMap<(String, String), usize>> {
-    static CACHE: OnceLock<Mutex<HashMap<(String, String), usize>>> = OnceLock::new();
+/// How long negative `/api/show` probe results (`None` on error, timeout, or missing metadata)
+/// are cached so unreachable servers or models without `.context_length` do not stall every turn.
+pub const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Clone, Copy)]
+struct CachedContextEntry {
+    value: Option<usize>,
+    /// `None` means cached indefinitely (positive hits); `Some(deadline)` is used for negative TTL.
+    expires_at: Option<Instant>,
+}
+
+fn context_length_cache() -> &'static Mutex<HashMap<(String, String), CachedContextEntry>> {
+    static CACHE: OnceLock<Mutex<HashMap<(String, String), CachedContextEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
 /// Returns the cached Ollama `/api/show` context length for `(base_url, model)`, probing on miss.
 ///
-/// Only positive results are cached so transient startup errors do not poison subsequent turns.
+/// Positive hits are cached indefinitely; negative results (`None`) are cached for
+/// [`NEGATIVE_CACHE_TTL`] so transient failures recover quickly without paying the probe
+/// timeout on every turn.
 pub async fn cached_model_context_length(
     base_url: &str,
     api_key: Option<&str>,
     model: &str,
 ) -> Option<usize> {
+    cached_model_context_length_with_ttl(base_url, api_key, model, NEGATIVE_CACHE_TTL).await
+}
+
+async fn cached_model_context_length_with_ttl(
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    negative_ttl: Duration,
+) -> Option<usize> {
     let normalized_base = base_url.trim_end_matches('/').to_string();
     let cache_key = (normalized_base.clone(), model.to_string());
     if let Ok(guard) = context_length_cache().lock() {
-        if let Some(&ctx) = guard.get(&cache_key) {
-            return Some(ctx);
+        if let Some(entry) = guard.get(&cache_key) {
+            let valid = entry.expires_at.is_none_or(|deadline| Instant::now() < deadline);
+            if valid {
+                return entry.value;
+            }
         }
     }
 
@@ -452,11 +477,21 @@ pub async fn cached_model_context_length(
         }
     };
 
-    let ctx = fetch_model_context_length(&http, &normalized_base, api_key, model).await?;
+    let ctx = fetch_model_context_length(&http, &normalized_base, api_key, model).await;
+    let entry = match ctx {
+        Some(value) => CachedContextEntry {
+            value: Some(value),
+            expires_at: None,
+        },
+        None => CachedContextEntry {
+            value: None,
+            expires_at: Some(Instant::now() + negative_ttl),
+        },
+    };
     if let Ok(mut guard) = context_length_cache().lock() {
-        guard.insert(cache_key, ctx);
+        guard.insert(cache_key, entry);
     }
-    Some(ctx)
+    ctx
 }
 
 #[cfg(test)]
@@ -621,5 +656,34 @@ mod tests {
 
         let (missing_key_url, _) = spawn_show_server("200 OK", r#"{"model_info":{"general.architecture":"llama"}}"#).await;
         assert_eq!(cached_model_context_length(&missing_key_url, None, "nokey:1b").await, None);
+    }
+
+    #[tokio::test]
+    async fn cached_model_context_length_negatively_caches_failures_with_ttl() {
+        use std::sync::atomic::Ordering;
+
+        let (err_url, hits) = spawn_show_server("404 Not Found", r#"{"error":"not found"}"#).await;
+        let ttl = Duration::from_millis(80);
+
+        assert_eq!(
+            cached_model_context_length_with_ttl(&err_url, None, "flaky:1b", ttl).await,
+            None
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // Immediate retry within TTL should hit the negative cache without re-probing.
+        assert_eq!(
+            cached_model_context_length_with_ttl(&err_url, None, "flaky:1b", ttl).await,
+            None
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        // After TTL expires, the probe retries.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            cached_model_context_length_with_ttl(&err_url, None, "flaky:1b", ttl).await,
+            None
+        );
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
     }
 }

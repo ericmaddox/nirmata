@@ -782,26 +782,27 @@ async fn drive_agent_loop(
                 _ => {}
             }
 
-            // Clamp Ollama context budget down to the model's /api/show window before compaction
-            // math runs so compaction fires before silent server-side truncation.
-            let effective_num_ctx = if bot.folder.config.model.provider == ProviderKind::Ollama {
-                let requested = bot.folder.config.model.max_context_tokens;
-                let clamped =
-                    nirmata_model::ollama::clamp_context_window(requested, ollama_model_ctx);
-                if clamped < bot.context_budget.max_context_tokens {
-                    tracing::info!(
-                        bot_id = %bot_id,
-                        requested_num_ctx = requested,
-                        effective_num_ctx = clamped,
-                        "clamping bot context budget to Ollama /api/show context_length"
-                    );
-                    bot.context_budget.max_context_tokens = clamped;
-                    bot.workbench.max_context_tokens = clamped;
-                }
-                Some(clamped)
-            } else {
-                None
-            };
+            // Recompute context budget from configured max_context_tokens every turn (clamped down
+            // for Ollama when /api/show reports a smaller window, restored when switching to a
+            // larger model or non-Ollama provider) so compaction fires before silent truncation
+            // without permanently locking the budget downward.
+            let configured_max_ctx = bot.folder.config.model.max_context_tokens;
+            let (target_budget_ctx, effective_num_ctx) = resolve_turn_context_budget(
+                bot.folder.config.model.provider,
+                configured_max_ctx,
+                ollama_model_ctx,
+            );
+            if target_budget_ctx != bot.context_budget.max_context_tokens {
+                tracing::info!(
+                    bot_id = %bot_id,
+                    previous_max_ctx = bot.context_budget.max_context_tokens,
+                    configured_max_ctx = configured_max_ctx,
+                    effective_max_ctx = target_budget_ctx,
+                    "updating bot context budget for active model window"
+                );
+                bot.context_budget.max_context_tokens = target_budget_ctx;
+                bot.workbench.max_context_tokens = target_budget_ctx;
+            }
 
             // Compact conversation history if context budget >= 80%.
             let sys_prompt = build_system_prompt_with_workers(&bot, &available_workers);
@@ -3142,6 +3143,20 @@ fn resolve_handoff_allowed_path(workspace_root: &Path, raw: &str) -> PathBuf {
     workspace_root.join(pb)
 }
 
+fn resolve_turn_context_budget(
+    provider: ProviderKind,
+    configured_max_ctx: usize,
+    ollama_reported_ctx: Option<usize>,
+) -> (usize, Option<usize>) {
+    if provider == ProviderKind::Ollama {
+        let clamped =
+            nirmata_model::ollama::clamp_context_window(configured_max_ctx, ollama_reported_ctx);
+        (clamped, Some(clamped))
+    } else {
+        (configured_max_ctx, None)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3755,7 +3770,7 @@ allowed_paths = ["{ws_escaped}"]
     }
 
     #[test]
-    fn ollama_context_clamp_triggers_compaction_when_model_window_is_smaller() {
+    fn ollama_context_clamp_triggers_compaction_and_restores_on_model_swap() {
         let mut budget = nirmata_model::ContextBudget::new(32_768);
         budget.record_usage(&nirmata_model::TokenUsage {
             prompt_tokens: 7_000,
@@ -3763,18 +3778,28 @@ allowed_paths = ["{ws_escaped}"]
             reasoning_tokens: 0,
             total_tokens: 7_000,
         });
-        // Below 80% of 32,768.
         assert!(!budget.needs_compaction());
 
-        // Reported window larger than requested -> unchanged.
-        let larger = nirmata_model::ollama::clamp_context_window(32_768, Some(131_072));
-        assert_eq!(larger, 32_768);
-        assert!(!budget.needs_compaction());
-
-        // Reported window smaller than requested -> clamped down, compaction triggers (7000 >= 80% of 8192).
-        let smaller = nirmata_model::ollama::clamp_context_window(32_768, Some(8_192));
-        assert_eq!(smaller, 8_192);
-        budget.max_context_tokens = smaller;
+        // 8K Ollama model clamps budget down and triggers compaction (7000 >= 80% of 8192).
+        let (clamped_budget, clamped_num_ctx) =
+            resolve_turn_context_budget(ProviderKind::Ollama, 32_768, Some(8_192));
+        assert_eq!(clamped_budget, 8_192);
+        assert_eq!(clamped_num_ctx, Some(8_192));
+        budget.max_context_tokens = clamped_budget;
         assert!(budget.needs_compaction());
+
+        // Switching to a 128K Ollama model restores the full configured budget (32K).
+        let (restored_budget, restored_num_ctx) =
+            resolve_turn_context_budget(ProviderKind::Ollama, 32_768, Some(131_072));
+        assert_eq!(restored_budget, 32_768);
+        assert_eq!(restored_num_ctx, Some(32_768));
+        budget.max_context_tokens = restored_budget;
+        assert!(!budget.needs_compaction());
+
+        // Switching to a non-Ollama provider also restores the configured budget and omits num_ctx.
+        let (cloud_budget, cloud_num_ctx) =
+            resolve_turn_context_budget(ProviderKind::OpenAi, 64_000, Some(8_192));
+        assert_eq!(cloud_budget, 64_000);
+        assert_eq!(cloud_num_ctx, None);
     }
 }
