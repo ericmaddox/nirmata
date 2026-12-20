@@ -2,6 +2,21 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.0.0] - 2026-12-20
+
+First stable production release of Nirmata across macOS, Windows, and Linux.
+
+### Added
+- **Default-On Embedded Loopback Auth & Tauri CSP (PR #22)**: Embedded desktop daemon automatically generates and enforces a 256-bit CSPRNG per-launch bearer token on `127.0.0.1:7742` (held strictly in memory via Tauri IPC, never written to disk or `localStorage`). Replaced `"csp": null` in `tauri.conf.json` with a strict Content Security Policy.
+- **Supply-Chain CI Gate (PR #22)**: Added `rust-toolchain.toml`, `deny.toml`, and a `Supply Chain Audit` CI job enforcing `cargo-deny` (advisories, licenses, bans, sources) and `npm audit --audit-level=high`.
+- **Automated Frontend, E2E, Property & Soak Testing (PR #23)**: Added Vitest + React Testing Library unit tests (12 tests), Playwright E2E smoke tests (`UI E2E Smoke` CI job), `proptest` security suites across `nirmata-model`, `nirmata-policy`, `nirmata-sandbox`, and `nirmata-egress`, plus a 1,200-event audit-tape soak & restart crash-recovery test.
+- **Frozen `v1.0` Schema Versioning & API/CLI Contracts (PR #24)**: Added `BOT_CONFIG_SCHEMA_VERSION = 1` (`bot.toml`), `MEMORY_SCHEMA_VERSION = 1` (`PRAGMA user_version` in `memory.db`), backup-before-migrate (`*.bak.<ts>`), fail-closed future-version refusal across all 4 persisted formats, CLI JSON contract tests, `docs/api.md`, and `docs/release-checklist.md`.
+- **Cryptographic Release Integrity (PR #25)**: Added a two-stage `release.yml` pipeline publishing a combined `SHA256SUMS.txt`, GitHub Build Provenance Attestations (`actions/attest-build-provenance@v2`), unsigned first-launch guidance, and `docs/releasing.md`.
+- **Redacted Diagnostics Export & First-Run Resilience (PR #26)**: Added bearer-protected `POST /api/diagnostics/export` (recursively stripping vault keys, daemon bearer tokens, and provider env vars), a **Diagnostics** download button in `TopBar`, and actionable first-run error guidance for unreachable daemon, stopped Ollama, and missing models.
+
+### Fixed
+- **SQLite CVE-2026-119375 / RUSTSEC-2026-0459 (PR #22)**: Upgraded bundled `rusqlite` `0.32.1` → `0.41.1` (`libsqlite3-sys 0.39.1`, SQLite `3.54.1`) and added `license = "MIT"` + `publish = false` across all workspace crates.
+
 ## [0.6.0] - 2026-12-20
 
 ### Added
