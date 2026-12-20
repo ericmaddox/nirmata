@@ -218,6 +218,8 @@ impl SqliteMemoryStore {
         self.conn.execute_batch(
             "PRAGMA journal_mode = WAL;
              PRAGMA synchronous = NORMAL;
+             PRAGMA busy_timeout = 5000;
+             PRAGMA journal_size_limit = 67108864;
              CREATE TABLE IF NOT EXISTS memories (
                  id TEXT PRIMARY KEY NOT NULL,
                  content TEXT NOT NULL,
@@ -236,6 +238,13 @@ impl SqliteMemoryStore {
                  content
              );",
         )?;
+        #[cfg(target_os = "macos")]
+        {
+            self.conn.execute_batch(
+                "PRAGMA synchronous = FULL;
+                 PRAGMA checkpoint_fullfsync = 1;",
+            )?;
+        }
         Ok(())
     }
 
@@ -1350,5 +1359,45 @@ mod tests {
             store.reject_or_delete(entry.id),
             Err(CoreError::NotFound(_))
         ));
+    }
+
+    #[test]
+    fn sqlite_wal_hardening_pragmas_are_applied() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("memory.db");
+        let store = SqliteMemoryStore::open(&db_path).unwrap();
+
+        let busy_timeout: i64 = store
+            .conn
+            .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(busy_timeout, 5000);
+
+        let journal_size_limit: i64 = store
+            .conn
+            .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_size_limit, 67_108_864);
+
+        let journal_mode: String = store
+            .conn
+            .query_row("PRAGMA journal_mode;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal_mode.to_ascii_lowercase(), "wal");
+
+        #[cfg(target_os = "macos")]
+        {
+            let synchronous: i64 = store
+                .conn
+                .query_row("PRAGMA synchronous;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(synchronous, 2, "expected FULL (2) on macOS");
+
+            let fullfsync: i64 = store
+                .conn
+                .query_row("PRAGMA checkpoint_fullfsync;", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(fullfsync, 1, "expected checkpoint_fullfsync=1 on macOS");
+        }
     }
 }
