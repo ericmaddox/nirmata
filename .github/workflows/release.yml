@@ -7,6 +7,8 @@ on:
 
 permissions:
   contents: write
+  id-token: write
+  attestations: write
 
 jobs:
   publish-tauri:
@@ -57,11 +59,77 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: true
+          # Optional free minisign keypair for signed in-app updater artifacts.
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          # Optional macOS Developer ID signing & notarization (leave unset for unsigned builds).
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
         with:
           projectPath: apps/nirmata-ui
           tagName: ${{ github.ref_name }}
           releaseName: "Nirmata ${{ github.ref_name }}"
-          releaseBody: "Automated desktop release for Windows (.msi/.exe), macOS (.dmg/.app), and Linux (.deb/.AppImage)."
+          releaseBody: |
+            Automated desktop release for Windows (`.msi`/`.exe`), macOS (`.dmg`/`.app.tar.gz`), and Linux (`.deb`/`.AppImage`).
+
+            ### Integrity Verification
+            Download `SHA256SUMS.txt` alongside your installer and verify:
+            ```bash
+            sha256sum -c SHA256SUMS.txt --ignore-missing
+            gh attestation verify <installer-file> --repo ericmaddox/nirmata
+            ```
+
+            ### First-Launch Notes (Unsigned Installers)
+            - **macOS**: Right-click `Nirmata.app` → **Open** (or allow under *System Settings → Privacy & Security*).
+            - **Windows**: On SmartScreen, click **More info → Run anyway**.
+            - **Linux**: For `.AppImage`, run `chmod +x Nirmata_*.AppImage && ./Nirmata_*.AppImage`.
           releaseDraft: false
-          prerelease: false
+          prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
+
+  finalize-release:
+    name: Publish SHA256SUMS & Build Provenance Attestations
+    needs: publish-tauri
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download release installer assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          mkdir -p release-assets
+          gh release download "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --dir release-assets \
+            --skip-existing
+          rm -f release-assets/SHA256SUMS.txt
+          ls -lh release-assets
+
+      - name: Verify expected platform installers & generate SHA256SUMS.txt
+        run: |
+          cd release-assets
+          for ext in dmg AppImage deb msi exe; do
+            if ! ls *."${ext}" >/dev/null 2>&1; then
+              echo "::error::Missing expected release artifact with extension .${ext}"
+              exit 1
+            fi
+          done
+          LC_ALL=C sha256sum * | sort -k2 > ../SHA256SUMS.txt
+          cat ../SHA256SUMS.txt
+
+      - name: Upload combined SHA256SUMS.txt to release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release upload "${GITHUB_REF_NAME}" SHA256SUMS.txt \
+            --repo "${GITHUB_REPOSITORY}" \
+            --clobber
+
+      - name: Attest build provenance for release installers
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: "release-assets/*"
