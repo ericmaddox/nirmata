@@ -334,22 +334,46 @@ export class DaemonApiClient {
     });
   }
 
-  approveToken(token: string): Promise<TurnResult> {
+  approveToken(token: string, remember?: "allow"): Promise<TurnResult> {
     return requestJson<TurnResult>(
       this.baseUrl,
       `/api/approvals/${encodeURIComponent(token)}/approve`,
       {
         method: "POST",
+        body: JSON.stringify(remember ? { remember } : {}),
       },
     );
   }
 
-  denyToken(token: string): Promise<TurnResult> {
+  denyToken(token: string, remember?: "block"): Promise<TurnResult> {
     return requestJson<TurnResult>(
       this.baseUrl,
       `/api/approvals/${encodeURIComponent(token)}/deny`,
       {
         method: "POST",
+        body: JSON.stringify(remember ? { remember } : {}),
+      },
+    );
+  }
+
+  getBotRules(botId: string): Promise<import("./types").BotRulesResponse> {
+    return requestJson<import("./types").BotRulesResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/rules`,
+    );
+  }
+
+  deleteBotRule(
+    botId: string,
+    kind: "allow" | "block",
+    rule: string,
+  ): Promise<import("./types").BotRulesResponse> {
+    return requestJson<import("./types").BotRulesResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/rules`,
+      {
+        method: "DELETE",
+        body: JSON.stringify({ kind, rule }),
       },
     );
   }

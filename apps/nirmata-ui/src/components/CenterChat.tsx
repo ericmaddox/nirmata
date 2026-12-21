@@ -102,8 +102,8 @@ interface CenterChatProps {
   onDismissMorningReport: () => void;
   onDismissHandoffResult: () => void;
   onSendMessage: (message: string) => void;
-  onApprove: (tokenId: string) => void;
-  onDeny: (tokenId: string) => void;
+  onApprove: (tokenId: string, remember?: "allow") => void;
+  onDeny: (tokenId: string, remember?: "block") => void;
   onResetBot: (botId: string) => void;
   onClearTaint: (botId: string) => void;
   onSetApprovalMode: (botId: string, mode: ApprovalMode) => Promise<void>;
@@ -1424,19 +1424,39 @@ export function CenterChat({
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={!isTurbo}
+                      aria-checked={(bot?.approval_mode ?? "ask") === "ask"}
                       disabled={!bot || isKilled}
-                      className={`approval-mode-btn ${!isTurbo ? "active" : ""}`}
+                      className={`approval-mode-btn ${
+                        (bot?.approval_mode ?? "ask") === "ask" ? "active" : ""
+                      }`}
                       title="Ask for human approval on destructive or escalated tool calls"
                       onClick={() => {
                         setTurboConfirmOpen(false);
-                        if (bot && isTurbo) {
+                        if (bot && bot.approval_mode !== "ask") {
                           void onSetApprovalMode(bot.id, "ask");
                         }
                       }}
                     >
                       <ShieldCheck size={12} strokeWidth={1.8} aria-hidden="true" />
                       <span>Ask</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="radio"
+                      aria-checked={bot?.approval_mode === "auto"}
+                      disabled={!bot || isKilled}
+                      className={`approval-mode-btn ${
+                        bot?.approval_mode === "auto" ? "active" : ""
+                      }`}
+                      title="Auto-approve intent-aligned actions via DeterministicIntentGate; falls back to Ask when unsure"
+                      onClick={() => {
+                        setTurboConfirmOpen(false);
+                        if (bot && bot.approval_mode !== "auto") {
+                          void onSetApprovalMode(bot.id, "auto");
+                        }
+                      }}
+                    >
+                      <span>Auto</span>
                     </button>
                     <button
                       type="button"

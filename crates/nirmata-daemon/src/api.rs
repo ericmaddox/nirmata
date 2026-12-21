@@ -893,6 +893,10 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bots/{id}/kill", post(kill_bot_handler))
         .route("/api/bots/{id}/reset", post(reset_bot_handler))
         .route("/api/bots/{id}/approval-mode", post(set_approval_mode_handler))
+        .route(
+            "/api/bots/{id}/rules",
+            get(list_bot_rules_handler).delete(delete_bot_rule_handler),
+        )
         .route("/api/kill-all", post(kill_all_handler))
         .route("/api/reset-all", post(reset_all_handler))
         .route("/api/bots/{id}/tape", get(tape_handler))
@@ -1282,6 +1286,8 @@ async fn create_bot_handler(
             network_allowlist: req.network_allowlist,
             allow_public_web: req.allow_public_web,
             allowed_interpreters: Vec::new(),
+            allow_rules: Vec::new(),
+            block_rules: Vec::new(),
         },
         budgets: BudgetsConfig {
             max_steps_per_run: req.max_steps_per_run.unwrap_or(DEFAULT_MAX_STEPS_PER_RUN),
@@ -1447,10 +1453,81 @@ async fn clear_taint_handler(
     }))
 }
 
+/// Optional JSON body for `POST /api/approvals/{token}/approve` and `/deny`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResolveApprovalRequest {
+    /// Optional persistence directive: `"allow"` or `"block"` the exact tool/host target.
+    #[serde(default)]
+    pub remember: Option<String>,
+}
+
+/// Response returned by `GET /api/bots/{id}/rules` and `DELETE /api/bots/{id}/rules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotRulesResponse {
+    /// Bot identifier.
+    pub bot_id: String,
+    /// Exact always-allow rules (tool name or `host:<hostname>`).
+    pub allow_rules: Vec<String>,
+    /// Exact hard block rules (tool name or `host:<hostname>`). Overrides even Turbo.
+    pub block_rules: Vec<String>,
+}
+
+/// Request body for `DELETE /api/bots/{id}/rules`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeleteBotRuleRequest {
+    /// Rule list: `"allow"` or `"block"`.
+    pub kind: String,
+    /// Exact rule value to remove.
+    pub rule: String,
+}
+
+fn remember_rule_for_pending_approval(
+    state: &DaemonState,
+    token: &str,
+    remember: Option<&str>,
+) -> Result<(), DaemonError> {
+    let Some(kind) = remember.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(());
+    };
+    if kind != "allow" && kind != "block" {
+        return Err(DaemonError::InvalidRequest(format!(
+            "invalid remember value '{kind}': expected 'allow' or 'block'"
+        )));
+    }
+    let Some((bot_id, rule_target)) = state.pending_approvals.read().ok().and_then(|g| {
+        g.get(token).map(|rec| {
+            let target = crate::state::rule_target_for_proposal(
+                &rec.approval.tool_name,
+                &rec.approval.raw_args,
+            );
+            (rec.approval.bot_id.clone(), target)
+        })
+    }) else {
+        return Ok(());
+    };
+    if let Ok(bot_arc) = state.get_bot(&bot_id) {
+        if let Ok(mut bot) = bot_arc.lock() {
+            let list = if kind == "allow" {
+                &mut bot.allow_rules
+            } else {
+                &mut bot.block_rules
+            };
+            if !list.iter().any(|r| r.eq_ignore_ascii_case(&rule_target)) {
+                list.push(rule_target);
+            }
+        }
+        state.persist_bot_session(&bot_id);
+    }
+    Ok(())
+}
+
 async fn approve_handler(
     State(state): State<Arc<DaemonState>>,
     Path(token): Path<String>,
+    body: Bytes,
 ) -> Result<Json<TurnResult>, DaemonError> {
+    let req: ResolveApprovalRequest = parse_optional_json(&body)?;
+    remember_rule_for_pending_approval(&state, &token, req.remember.as_deref())?;
     let result = resolve_approval(state, &token, true).await?;
     Ok(Json(result))
 }
@@ -1458,9 +1535,57 @@ async fn approve_handler(
 async fn deny_handler(
     State(state): State<Arc<DaemonState>>,
     Path(token): Path<String>,
+    body: Bytes,
 ) -> Result<Json<TurnResult>, DaemonError> {
+    let req: ResolveApprovalRequest = parse_optional_json(&body)?;
+    remember_rule_for_pending_approval(&state, &token, req.remember.as_deref())?;
     let result = resolve_approval(state, &token, false).await?;
     Ok(Json(result))
+}
+
+async fn list_bot_rules_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BotRulesResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let bot = bot_arc
+        .lock()
+        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+    Ok(Json(BotRulesResponse {
+        bot_id: id,
+        allow_rules: bot.allow_rules.clone(),
+        block_rules: bot.block_rules.clone(),
+    }))
+}
+
+async fn delete_bot_rule_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<DeleteBotRuleRequest>,
+) -> Result<Json<BotRulesResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let resp = {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let target = req.rule.trim();
+        match req.kind.trim() {
+            "allow" => bot.allow_rules.retain(|r| !r.eq_ignore_ascii_case(target)),
+            "block" => bot.block_rules.retain(|r| !r.eq_ignore_ascii_case(target)),
+            other => {
+                return Err(DaemonError::InvalidRequest(format!(
+                    "invalid rule kind '{other}': expected 'allow' or 'block'"
+                )));
+            }
+        }
+        BotRulesResponse {
+            bot_id: id.clone(),
+            allow_rules: bot.allow_rules.clone(),
+            block_rules: bot.block_rules.clone(),
+        }
+    };
+    state.persist_bot_session(&id);
+    Ok(Json(resp))
 }
 
 async fn kill_bot_handler(

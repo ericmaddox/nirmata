@@ -54,9 +54,15 @@ pub struct PersistedBotSession {
     /// Number of daily actions counted in this session.
     #[serde(default)]
     pub daily_actions: u32,
-    /// Interactive approval mode (`ask` default or `turbo`).
+    /// Interactive approval mode (`ask` default, `auto`, or `turbo`).
     #[serde(default)]
     pub approval_mode: ApprovalMode,
+    /// Exact per-bot always-allow rules (exact tool name or `host:<hostname>`).
+    #[serde(default)]
+    pub allow_rules: Vec<String>,
+    /// Exact per-bot hard block rules (exact tool name or `host:<hostname>`). Overrides even Turbo.
+    #[serde(default)]
+    pub block_rules: Vec<String>,
 }
 
 /// Returns the canonical path to `<memory_dir>/session.json`.
@@ -213,6 +219,8 @@ mod tests {
             taint_state: taint,
             daily_actions: 4,
             approval_mode: ApprovalMode::Ask,
+            allow_rules: Vec::new(),
+            block_rules: Vec::new(),
         }
     }
 

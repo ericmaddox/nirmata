@@ -217,6 +217,12 @@ pub struct PermissionsConfig {
     /// permitted for opt-in `python` execution. When empty, a strict platform default allowlist applies.
     #[serde(default)]
     pub allowed_interpreters: Vec<PathBuf>,
+    /// Exact per-bot always-allow rules (exact tool name or `host:<hostname>`).
+    #[serde(default)]
+    pub allow_rules: Vec<String>,
+    /// Exact per-bot hard block rules (exact tool name or `host:<hostname>`). Overrides even Turbo.
+    #[serde(default)]
+    pub block_rules: Vec<String>,
 }
 
 /// `[budgets]` section of `bot.toml`.
