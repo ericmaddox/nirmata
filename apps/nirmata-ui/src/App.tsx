@@ -1006,6 +1006,8 @@ export function App() {
         connectionState={connectionState}
         health={health}
         activeBot={activeBot}
+        teamRoomOpen={teamRoomOpen}
+        botCount={bots.length}
         tokensPerSec={activeSession?.workbench.tokens_per_sec ?? 0}
         modelDrawerOpen={modelDrawerOpen}
         onToggleModelDrawer={() => {

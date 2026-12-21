@@ -2809,15 +2809,15 @@ details[open] > summary .disclosure-chevron {
   flex: 1 0 auto;
   min-width: 0;
   height: 36px;
-  padding: 0 5px;
+  padding: 0 3px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  gap: 4px;
+  gap: 3px;
   background: transparent;
   border: none;
   color: var(--text-muted);
-  font-size: 11.5px;
+  font-size: 10.5px;
   font-weight: 500;
   white-space: nowrap;
   transition: color var(--transition-fast);
@@ -2842,7 +2842,7 @@ details[open] > summary .disclosure-chevron {
 }
 
 .tab-count {
-  font-size: 11px;
+  font-size: 10px;
   font-family: var(--font-mono);
   color: var(--text-muted);
 }
@@ -4262,98 +4262,253 @@ details[open] > summary .disclosure-chevron {
   border: 1px solid rgba(245, 158, 11, 0.3);
 }
 
+.team-header-icon {
+  color: var(--text-muted);
+  flex-shrink: 0;
+}
+
+.team-empty-icon {
+  width: 38px;
+  height: 38px;
+  border-radius: 10px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-hairline);
+  color: var(--text-secondary);
+  margin-bottom: 6px;
+}
+
+.team-empty-sub {
+  max-width: 420px;
+}
+
 .team-starter-list {
   display: flex;
   flex-wrap: wrap;
   gap: 8px;
   justify-content: center;
-  margin-top: 10px;
+  margin-top: 14px;
+  max-width: 560px;
+}
+
+.team-starter-chip {
+  padding: 6px 11px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  font-size: 12px;
+  line-height: 1.35;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
+}
+
+.team-starter-chip:hover {
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.team-user-targets {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+  margin-bottom: 6px;
+}
+
+.team-target-pill {
+  display: inline-flex;
+  align-items: center;
+  height: 19px;
+  padding: 0 6px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 500;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-secondary);
+  white-space: nowrap;
 }
 
 .team-msg-meta {
   display: flex;
   align-items: center;
-  gap: 7px;
-  margin-bottom: 5px;
-  font-size: 11px;
-  opacity: 0.9;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
 }
 
 .team-msg-avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 18px;
-  height: 18px;
+  width: 20px;
+  height: 20px;
   border-radius: 5px;
-  background: rgba(255, 255, 255, 0.08);
-  font-size: 9.5px;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+  font-size: 10px;
   font-weight: 600;
+  flex-shrink: 0;
+}
+
+.team-tone-slate {
+  background: rgba(96, 165, 250, 0.12);
+  border-color: rgba(96, 165, 250, 0.28);
+  color: #93c5fd;
+}
+
+.team-tone-amber {
+  background: rgba(245, 158, 11, 0.12);
+  border-color: rgba(245, 158, 11, 0.28);
+  color: #fbbf24;
+}
+
+.team-tone-emerald {
+  background: rgba(52, 211, 153, 0.12);
+  border-color: rgba(52, 211, 153, 0.28);
+  color: #6ee7b7;
+}
+
+.team-tone-violet {
+  background: rgba(167, 139, 250, 0.12);
+  border-color: rgba(167, 139, 250, 0.28);
+  color: #c4b5fd;
+}
+
+.team-tone-error {
+  background: rgba(248, 113, 113, 0.12);
+  border-color: rgba(248, 113, 113, 0.28);
+  color: var(--semantic-red);
 }
 
 .team-msg-sender {
   font-weight: 600;
+  color: var(--text-primary);
 }
 
-.team-msg-targets {
-  opacity: 0.7;
+.team-msg-error {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid rgba(248, 113, 113, 0.26);
+  background: rgba(248, 113, 113, 0.06);
 }
 
 .team-open-bot-btn {
   margin-left: auto;
-  padding: 2px 6px;
+  height: 22px;
+  padding: 0 7px;
   border-radius: 4px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
+  border: 1px solid var(--border-hairline);
   background: transparent;
-  color: inherit;
-  font-size: 10px;
-  cursor: pointer;
-  opacity: 0.75;
+  color: var(--text-muted);
+  font-size: 10.5px;
+  transition:
+    background var(--transition-fast),
+    border-color var(--transition-fast),
+    color var(--transition-fast);
 }
 
 .team-open-bot-btn:hover {
-  opacity: 1;
+  background: var(--bg-hover);
+  border-color: var(--border-default);
+  color: var(--text-primary);
+}
+
+.team-approval-action {
+  margin-top: 8px;
+}
+
+.team-approval-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--semantic-amber);
+}
+
+.team-composer-wrap {
+  position: relative;
+  max-width: 740px;
+  margin: 0 auto;
+}
+
+.team-composer-targets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
 }
 
 .mention-popover {
   position: absolute;
-  left: 16px;
-  right: 16px;
-  bottom: calc(100% + 6px);
+  left: 0;
+  right: 0;
+  bottom: calc(100% + 8px);
   display: flex;
   flex-direction: column;
   gap: 2px;
   padding: 6px;
-  border-radius: 8px;
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  background: var(--bg-panel, #181a1f);
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-default);
+  background: var(--bg-elevated);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
   z-index: 20;
 }
 
 .mention-option {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 7px 10px;
+  gap: 10px;
+  padding: 7px 9px;
   border: none;
-  border-radius: 6px;
+  border-radius: var(--radius-sm);
   background: transparent;
-  color: inherit;
+  color: var(--text-primary);
   font-size: 12.5px;
   text-align: left;
-  cursor: pointer;
+  transition: background var(--transition-fast);
 }
 
 .mention-option-active,
 .mention-option:hover {
-  background: rgba(255, 255, 255, 0.08);
+  background: var(--bg-hover);
+}
+
+.mention-option-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  flex: 1;
+}
+
+.mention-option-top {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.mention-option-handle {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-primary);
 }
 
 .mention-option-name {
-  opacity: 0.7;
-  font-size: 11.5px;
+  color: var(--text-secondary);
+  font-size: 12px;
+}
+
+.mention-option-desc {
+  font-size: 11px;
+  color: var(--text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .pages-list-wrap,

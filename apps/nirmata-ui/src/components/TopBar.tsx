@@ -22,6 +22,8 @@ interface TopBarProps {
   connectionState: ConnectionState;
   health: HealthResponse | null;
   activeBot: BotSummary | null;
+  teamRoomOpen?: boolean;
+  botCount?: number;
   tokensPerSec: number;
   modelDrawerOpen: boolean;
   onToggleModelDrawer: () => void;
@@ -130,6 +132,8 @@ export function TopBar({
   connectionState,
   health,
   activeBot,
+  teamRoomOpen = false,
+  botCount = 0,
   modelDrawerOpen,
   onToggleModelDrawer,
   mcpDrawerOpen,
@@ -247,7 +251,20 @@ export function TopBar({
       </div>
 
       <div className="topbar-center">
-        {activeBot ? (
+        {teamRoomOpen ? (
+          <div
+            className="topbar-active-context"
+            title={`Team Room · ${botCount} ${botCount === 1 ? "agent" : "agents"}`}
+          >
+            <span className="topbar-bot-name">Team Room</span>
+            <span className="topbar-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="topbar-model-name mono">
+              {botCount} {botCount === 1 ? "agent" : "agents"}
+            </span>
+          </div>
+        ) : activeBot ? (
           <div
             className="topbar-active-context"
             title={`${activeBot.name} · ${activeBot.provider ?? "ollama"}/${activeBot.model}`}
