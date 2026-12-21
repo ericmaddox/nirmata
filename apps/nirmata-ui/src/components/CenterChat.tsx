@@ -19,6 +19,7 @@ import {
 import type {
   ApprovalMode,
   BotMcpResponse,
+  BotRulesResponse,
   BotSchedule,
   BotSessionResponse,
   BotSummary,
@@ -43,6 +44,7 @@ import { BotAvatar } from "./BotAvatar";
 import { CreateAgentDrawer } from "./CreateAgentDrawer";
 import { McpDrawer } from "./McpDrawer";
 import { ModelRoutingDrawer } from "./ModelRoutingDrawer";
+import { RulesDrawer } from "./RulesDrawer";
 import { SchedulesDrawer } from "./SchedulesDrawer";
 import { ToolActivityGroup } from "./ToolActivityGroup";
 import {
@@ -101,6 +103,12 @@ interface CenterChatProps {
   onToggleSchedule: (id: string, enabled?: boolean) => Promise<BotSchedule>;
   onResetSchedule: (id: string) => Promise<BotSchedule>;
   onDeleteSchedule: (id: string) => Promise<DeleteScheduleResponse>;
+  onGetBotRules?: (botId: string) => Promise<BotRulesResponse>;
+  onDeleteBotRule?: (
+    botId: string,
+    kind: "allow" | "block",
+    rule: string,
+  ) => Promise<BotRulesResponse>;
   onDismissError: () => void;
   onDismissMorningReport: () => void;
   onDismissHandoffResult: () => void;
@@ -332,6 +340,8 @@ export function CenterChat({
   onToggleSchedule,
   onResetSchedule,
   onDeleteSchedule,
+  onGetBotRules,
+  onDeleteBotRule,
   onDismissError,
   onDismissMorningReport,
   onDismissHandoffResult,
@@ -347,7 +357,7 @@ export function CenterChat({
   const [input, setInput] = useState("");
   const [turboConfirmOpen, setTurboConfirmOpen] = useState(false);
   const [activeDrawer, setActiveDrawer] = useState<
-    "none" | "overnight" | "handoff" | "schedules"
+    "none" | "overnight" | "handoff" | "schedules" | "rules"
   >("none");
   const [overnightTasksText, setOvernightTasksText] = useState("");
   const [handoffTarget, setHandoffTarget] = useState("");
@@ -601,6 +611,26 @@ export function CenterChat({
                   <span>{dispatchingHandoff ? "Delegating…" : "Handoff"}</span>
                 </button>
               )}
+              {onGetBotRules && onDeleteBotRule && (
+                <button
+                  type="button"
+                  className={`header-ghost-btn ${
+                    activeDrawer === "rules" ? "header-ghost-active" : ""
+                  }`}
+                  onClick={() => {
+                    if (createDrawerOpen) onCloseCreateDrawer();
+                    if (modelDrawerOpen) onCloseModelDrawer();
+                    if (mcpDrawerOpen) onCloseMcpDrawer();
+                    setActiveDrawer((prev) =>
+                      prev === "rules" ? "none" : "rules",
+                    );
+                  }}
+                  title="Inspect or revoke saved allow/block rules (GET/DELETE /api/bots/{id}/rules)"
+                >
+                  <ShieldCheck size={13} strokeWidth={1.6} aria-hidden="true" />
+                  <span>Rules</span>
+                </button>
+              )}
               <button
                 type="button"
                 className={`header-ghost-btn ${
@@ -693,6 +723,16 @@ export function CenterChat({
           onGetBotMcp={onGetBotMcp}
           onPinBotMcpTool={onPinBotMcpTool}
           onClose={onCloseMcpDrawer}
+        />
+      )}
+
+      {bot && activeDrawer === "rules" && onGetBotRules && onDeleteBotRule && (
+        <RulesDrawer
+          botId={bot.id}
+          botName={bot.name}
+          onGetRules={onGetBotRules}
+          onDeleteRule={onDeleteBotRule}
+          onClose={() => setActiveDrawer("none")}
         />
       )}
 

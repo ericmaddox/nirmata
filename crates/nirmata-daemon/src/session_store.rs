@@ -63,6 +63,12 @@ pub struct PersistedBotSession {
     /// Exact per-bot hard block rules (exact tool name or `host:<hostname>`). Overrides even Turbo.
     #[serde(default)]
     pub block_rules: Vec<String>,
+    /// Allow rules explicitly deleted via API (suppresses resurrection from `bot.toml` on restart).
+    #[serde(default)]
+    pub revoked_allow_rules: Vec<String>,
+    /// Block rules explicitly deleted via API (suppresses resurrection from `bot.toml` on restart).
+    #[serde(default)]
+    pub revoked_block_rules: Vec<String>,
     /// Memory isolation scope (`isolated` default or opt-in `shared`).
     #[serde(default)]
     pub memory_scope: crate::team_memory::MemoryScope,
@@ -224,6 +230,8 @@ mod tests {
             approval_mode: ApprovalMode::Ask,
             allow_rules: Vec::new(),
             block_rules: Vec::new(),
+            revoked_allow_rules: Vec::new(),
+            revoked_block_rules: Vec::new(),
             memory_scope: crate::team_memory::MemoryScope::Isolated,
         }
     }

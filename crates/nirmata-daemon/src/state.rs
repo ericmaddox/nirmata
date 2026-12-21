@@ -95,7 +95,7 @@ pub enum ApprovalMode {
 /// TTL for unattended approval requests (30 minutes) before fail-closed expiry.
 pub const UNATTENDED_APPROVAL_TTL_MS: u64 = 30 * 60 * 1000;
 
-/// Derives the exact rule key for an approval target (`host:<hostname>` for web/browser URL
+/// Derives the broad rule key for a block target (`host:<hostname>` for web/browser URL
 /// actions, otherwise the exact lowercased tool name).
 #[must_use]
 pub fn rule_target_for_proposal(tool_name: &str, raw_args: &serde_json::Value) -> String {
@@ -115,8 +115,134 @@ pub fn rule_target_for_proposal(tool_name: &str, raw_args: &serde_json::Value) -
     tool
 }
 
+fn short_sha256_hex(input: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(input.as_bytes());
+    hex::encode(digest)[..16].to_string()
+}
+
+/// Derives a tightly scoped allow-rule key bound to the exact command, script, path, or host+action.
+///
+/// Unlike broad `block_rules`, an allow rule for `python` or `shell` NEVER auto-approves arbitrary
+/// future code — only the exact normalized command/script/path/host+action that was approved.
+#[must_use]
+pub fn scoped_allow_rule_for_proposal(tool_name: &str, raw_args: &serde_json::Value) -> String {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    match tool.as_str() {
+        "python" => {
+            let code = raw_args.get("code").and_then(|v| v.as_str()).unwrap_or("");
+            let script = raw_args
+                .get("script_path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let args = raw_args
+                .get("args")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let digest = short_sha256_hex(&format!("code={code}\0script={script}\0args={args}"));
+            format!("python:{digest}")
+        }
+        "shell" => {
+            let cmd = raw_args
+                .get("command")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let cwd = raw_args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let digest = short_sha256_hex(&format!("cmd={cmd}\0cwd={cwd}"));
+            format!("shell:{digest}")
+        }
+        "argv_exec" => {
+            let argv = raw_args
+                .get("argv")
+                .map(|v| v.to_string())
+                .unwrap_or_default();
+            let cwd = raw_args
+                .get("cwd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let digest = short_sha256_hex(&format!("argv={argv}\0cwd={cwd}"));
+            format!("argv_exec:{digest}")
+        }
+        "file_write" | "file_edit" | "file_read" => {
+            let path = raw_args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .replace('\\', "/");
+            if path.is_empty() {
+                format!("{tool}:{}", short_sha256_hex(&raw_args.to_string()))
+            } else {
+                format!("{tool}:{path}")
+            }
+        }
+        "web_fetch" => {
+            let host = raw_args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(|u| url::Url::parse(u.trim()).ok())
+                .and_then(|p| p.host_str().map(|h| h.trim().to_ascii_lowercase()))
+                .unwrap_or_default();
+            let method = raw_args
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("get")
+                .trim()
+                .to_ascii_lowercase();
+            if host.is_empty() {
+                format!("web_fetch:{}", short_sha256_hex(&raw_args.to_string()))
+            } else {
+                format!("web_fetch:host:{host}:{method}")
+            }
+        }
+        "browser_control" => {
+            let host = raw_args
+                .get("url")
+                .and_then(|v| v.as_str())
+                .and_then(|u| url::Url::parse(u.trim()).ok())
+                .and_then(|p| p.host_str().map(|h| h.trim().to_ascii_lowercase()))
+                .unwrap_or_default();
+            let action = raw_args
+                .get("action")
+                .and_then(|v| v.as_str())
+                .unwrap_or("navigate")
+                .trim()
+                .to_ascii_lowercase();
+            if host.is_empty() {
+                format!("browser_control:{action}:{}", short_sha256_hex(&raw_args.to_string()))
+            } else {
+                format!("browser_control:host:{host}:{action}")
+            }
+        }
+        _ => format!("{tool}:{}", short_sha256_hex(&raw_args.to_string())),
+    }
+}
+
+/// Returns `true` if `block_rules` blocks the proposed tool call (matching broad tool name,
+/// `host:<hostname>`, or exact scoped target).
+#[must_use]
+pub fn matches_block_rule(
+    tool_name: &str,
+    raw_args: &serde_json::Value,
+    block_rules: &[String],
+) -> bool {
+    let tool = tool_name.trim().to_ascii_lowercase();
+    let broad_target = rule_target_for_proposal(tool_name, raw_args);
+    let scoped_target = scoped_allow_rule_for_proposal(tool_name, raw_args);
+    block_rules.iter().any(|r| {
+        let norm = r.trim().to_ascii_lowercase();
+        !norm.is_empty() && (norm == broad_target || norm == tool || norm == scoped_target)
+    })
+}
+
 /// Evaluates exact per-bot rule overrides with strict precedence:
-/// `block_rules` (`Some(false)`) > `allow_rules` (`Some(true)`) > none (`None`).
+/// `block_rules` (`Some(false)`) > scoped `allow_rules` (`Some(true)`) > none (`None`).
 #[must_use]
 pub fn evaluate_rule_override(
     tool_name: &str,
@@ -124,18 +250,14 @@ pub fn evaluate_rule_override(
     allow_rules: &[String],
     block_rules: &[String],
 ) -> Option<bool> {
-    let tool = tool_name.trim().to_ascii_lowercase();
-    let target = rule_target_for_proposal(tool_name, raw_args);
-    let matches_any = |rules: &[String]| {
-        rules.iter().any(|r| {
-            let norm = r.trim().to_ascii_lowercase();
-            !norm.is_empty() && (norm == target || norm == tool)
-        })
-    };
-    if matches_any(block_rules) {
+    if matches_block_rule(tool_name, raw_args, block_rules) {
         return Some(false);
     }
-    if matches_any(allow_rules) {
+    let scoped_target = scoped_allow_rule_for_proposal(tool_name, raw_args);
+    if allow_rules.iter().any(|r| {
+        let norm = r.trim().to_ascii_lowercase();
+        !norm.is_empty() && norm == scoped_target
+    }) {
         return Some(true);
     }
     None
@@ -486,10 +608,14 @@ pub struct BotRuntime {
     pub taint_state: TaintState,
     /// Interactive approval mode (`ask` default, `auto`, or `turbo`).
     pub approval_mode: ApprovalMode,
-    /// Exact per-bot always-allow rules (exact tool name or `host:<hostname>`).
+    /// Exact per-bot always-allow rules (scoped command/path/host+action).
     pub allow_rules: Vec<String>,
-    /// Exact per-bot hard block rules (exact tool name or `host:<hostname>`). Overrides even Turbo.
+    /// Exact per-bot hard block rules (exact tool name, `host:<hostname>`, or scoped target). Overrides even Turbo.
     pub block_rules: Vec<String>,
+    /// Allow rules explicitly deleted via API (prevents resurrection from `bot.toml` on restart).
+    pub revoked_allow_rules: Vec<String>,
+    /// Block rules explicitly deleted via API (prevents resurrection from `bot.toml` on restart).
+    pub revoked_block_rules: Vec<String>,
     /// Memory isolation scope (`isolated` default or opt-in `shared`).
     pub memory_scope: crate::team_memory::MemoryScope,
 }
@@ -586,6 +712,8 @@ impl BotRuntime {
             approval_mode: ApprovalMode::Ask,
             allow_rules: initial_allow_rules,
             block_rules: initial_block_rules,
+            revoked_allow_rules: Vec::new(),
+            revoked_block_rules: Vec::new(),
             memory_scope: crate::team_memory::MemoryScope::Isolated,
         };
         if let Ok(Some(persisted)) = crate::session_store::load_session(&runtime.folder.memory_dir)
@@ -599,6 +727,8 @@ impl BotRuntime {
             runtime.daily_actions = persisted.daily_actions;
             runtime.approval_mode = persisted.approval_mode;
             runtime.memory_scope = persisted.memory_scope;
+            runtime.revoked_allow_rules = persisted.revoked_allow_rules;
+            runtime.revoked_block_rules = persisted.revoked_block_rules;
             for rule in persisted.allow_rules {
                 if !runtime.allow_rules.iter().any(|r| r.eq_ignore_ascii_case(&rule)) {
                     runtime.allow_rules.push(rule);
@@ -609,6 +739,18 @@ impl BotRuntime {
                     runtime.block_rules.push(rule);
                 }
             }
+            runtime.allow_rules.retain(|r| {
+                !runtime
+                    .revoked_allow_rules
+                    .iter()
+                    .any(|rev| rev.eq_ignore_ascii_case(r))
+            });
+            runtime.block_rules.retain(|r| {
+                !runtime
+                    .revoked_block_rules
+                    .iter()
+                    .any(|rev| rev.eq_ignore_ascii_case(r))
+            });
         }
         runtime.workbench.prompt_layers =
             crate::agent_loop::compute_prompt_layer_stats(&runtime, &[]);
@@ -630,6 +772,8 @@ impl BotRuntime {
             approval_mode: self.approval_mode,
             allow_rules: self.allow_rules.clone(),
             block_rules: self.block_rules.clone(),
+            revoked_allow_rules: self.revoked_allow_rules.clone(),
+            revoked_block_rules: self.revoked_block_rules.clone(),
             memory_scope: self.memory_scope,
         };
         crate::session_store::save_session_atomic(&self.folder.memory_dir, &snapshot, secrets)
@@ -1409,6 +1553,11 @@ impl DaemonState {
             bot.kill_handle = KillHandle::new();
             bot._kill_rx = bot.kill_handle.subscribe();
             bot.taint_state = TaintState::Clean;
+            bot.approval_mode = ApprovalMode::Ask;
+            bot.allow_rules.clear();
+            bot.block_rules.clear();
+            bot.revoked_allow_rules.clear();
+            bot.revoked_block_rules.clear();
             bot.status = BotStatus::Idle;
             crate::session_store::delete_session(&bot.folder.memory_dir)?;
 
@@ -1444,6 +1593,10 @@ impl DaemonState {
             bot_id: bot_id.to_string(),
             taint_state: TaintState::Clean,
         });
+        self.emit(DaemonEvent::ApprovalModeChanged {
+            bot_id: bot_id.to_string(),
+            approval_mode: ApprovalMode::Ask,
+        });
 
         Ok(())
     }
@@ -1478,6 +1631,10 @@ impl DaemonState {
         self.emit(DaemonEvent::TaintStateChanged {
             bot_id: bot_id.to_string(),
             taint_state: TaintState::Clean,
+        });
+        self.emit(DaemonEvent::ApprovalModeChanged {
+            bot_id: bot_id.to_string(),
+            approval_mode: ApprovalMode::Ask,
         });
 
         Ok(TaintState::Clean)
@@ -1734,21 +1891,44 @@ allowed_paths = ["{ws_escaped}"]
             rule_target_for_proposal("python", &serde_json::json!({ "code": "print(1)" })),
             "python"
         );
-        // Block overrides Allow for exact tool or host.
+        let py1_scoped = scoped_allow_rule_for_proposal("python", &serde_json::json!({ "code": "print(1)" }));
+        let py2_scoped = scoped_allow_rule_for_proposal("python", &serde_json::json!({ "code": "print(2)" }));
+        assert_ne!(py1_scoped, py2_scoped);
+
+        // Block overrides Allow for exact tool or scoped target.
         assert_eq!(
             evaluate_rule_override(
                 "python",
-                &serde_json::json!({}),
-                &["python".to_string()],
+                &serde_json::json!({ "code": "print(1)" }),
+                std::slice::from_ref(&py1_scoped),
                 &["python".to_string()],
             ),
             Some(false)
+        );
+        // Scoped allow rule matches identical command, NOT a different command.
+        assert_eq!(
+            evaluate_rule_override(
+                "python",
+                &serde_json::json!({ "code": "print(1)" }),
+                std::slice::from_ref(&py1_scoped),
+                &[],
+            ),
+            Some(true)
+        );
+        assert_eq!(
+            evaluate_rule_override(
+                "python",
+                &serde_json::json!({ "code": "print(2)" }),
+                std::slice::from_ref(&py1_scoped),
+                &[],
+            ),
+            None
         );
         assert_eq!(
             evaluate_rule_override(
                 "web_fetch",
                 &serde_json::json!({ "url": "https://docs.rs/tokio" }),
-                &["host:docs.rs".to_string()],
+                &["web_fetch:host:docs.rs:get".to_string()],
                 &[],
             ),
             Some(true)

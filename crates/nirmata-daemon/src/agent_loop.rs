@@ -513,15 +513,28 @@ pub async fn resolve_approval(
     let secrets = state.redaction_secrets_snapshot();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
 
+    let blocked_by_rule = if approve {
+        bot_arc.lock().ok().is_some_and(|b| {
+            crate::state::matches_block_rule(
+                &record.approval.tool_name,
+                &record.approval.raw_args,
+                &b.block_rules,
+            )
+        })
+    } else {
+        false
+    };
+    let effective_approve = approve && !blocked_by_rule;
+
     state.emit(DaemonEvent::ApprovalResolved {
         token_id: token_id.to_string(),
         bot_id: bot_id.clone(),
-        approved: approve,
+        approved: effective_approve,
     });
 
     let mut collected_changed_files = record.collected_changed_files;
 
-    if approve {
+    if effective_approve {
         // Approve the exact single-use token in PolicyEngine.
         state.policy_engine.approvals().approve(token_id)?;
 
@@ -623,10 +636,21 @@ pub async fn resolve_approval(
             return Ok(halted);
         }
     } else {
-        let denial_msg = format!(
-            "Tool '{}' execution was denied by human operator.",
-            record.approval.tool_name
-        );
+        let denial_msg = if blocked_by_rule {
+            let rule_target = crate::state::rule_target_for_proposal(
+                &record.approval.tool_name,
+                &record.approval.raw_args,
+            );
+            format!(
+                "Tool '{}' blocked by explicit bot rule '{rule_target}' (block rules override pending approvals).",
+                record.approval.tool_name
+            )
+        } else {
+            format!(
+                "Tool '{}' execution was denied by human operator.",
+                record.approval.tool_name
+            )
+        };
         let now_ms = now_epoch_ms();
         let denied_card = ToolCard {
             id: record.card_id.clone(),
@@ -2068,6 +2092,54 @@ async fn process_tool_calls(
             ctx
         };
 
+        // Pre-execution block_rules check: applies to EVERY execution path, including
+        // policy base-Allow actions (e.g., WorkspaceWriter file_write, allowlisted web_fetch,
+        // or read-only shell) before the tool ever runs.
+        let pre_exec_blocked = bot_arc.lock().ok().is_some_and(|b| {
+            crate::state::matches_block_rule(&tool_name, &parsed_args, &b.block_rules)
+        });
+        if pre_exec_blocked {
+            let rule_target = crate::state::rule_target_for_proposal(&tool_name, &parsed_args);
+            let deny_reason = format!(
+                "Blocked by explicit bot rule '{rule_target}' (block rules override all policy and approval modes)."
+            );
+            if let Ok(mut bot) = bot_arc.lock() {
+                let _ = bot.log_tape(
+                    TapeEventType::ToolDenied,
+                    json!({
+                        "tool_name": tool_name,
+                        "rule": rule_target,
+                        "reason": deny_reason,
+                    }),
+                    &secret_refs,
+                );
+            }
+            let deny_out = Ok(ToolExecutionOutcome::Executed(ToolOutput {
+                success: false,
+                output: deny_reason,
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class,
+                screenshot_base64: None,
+            }));
+            if let Some(halted) = handle_tool_execution_result(
+                state,
+                bot_id,
+                run_id,
+                &tc.id,
+                &card_id,
+                &tool_name,
+                &parsed_args,
+                was_repaired,
+                false,
+                deny_out,
+                collected_changed_files,
+            )? {
+                return Ok(Some(halted));
+            }
+            continue;
+        }
+
         let outcome_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
             execute_handoff_tool_proposal(
                 state,
@@ -2094,34 +2166,38 @@ async fn process_tool_calls(
             }) => {
                 // Rule overrides & approval mode evaluation (strict precedence):
                 // 1. `block_rules` -> hard deny even in Turbo mode.
-                // 2. `allow_rules` -> auto-approve exact tool/host match with audit provenance.
-                // 3. `Turbo` -> auto-approve `PolicyDecision::Ask` inside OS sandbox (not overnight).
-                // 4. `Auto` -> evaluate with `DeterministicIntentGate`; fall back to `Ask` if unsure.
-                let (approval_mode, allow_rules, block_rules, latest_user_intent) = bot_arc
-                    .lock()
-                    .ok()
-                    .map(|b| {
-                        let intent = b
-                            .messages
-                            .iter()
-                            .rev()
-                            .find(|m| m.role == Role::User)
-                            .and_then(|m| m.content.as_deref())
-                            .unwrap_or("")
-                            .to_string();
-                        (
-                            b.approval_mode,
-                            b.allow_rules.clone(),
-                            b.block_rules.clone(),
-                            intent,
-                        )
-                    })
-                    .unwrap_or((
-                        crate::state::ApprovalMode::Ask,
-                        Vec::new(),
-                        Vec::new(),
-                        String::new(),
-                    ));
+                // 2. Taint-escalated or JSON-repaired escalations -> NEVER auto-approved (always Ask).
+                // 3. `allow_rules` -> auto-approve exact scoped command/path/host+action match.
+                // 4. `Turbo` -> auto-approve `PolicyDecision::Ask` inside OS sandbox (not overnight).
+                // 5. `Auto` -> evaluate with `DeterministicIntentGate`; fall back to `Ask` if unsure.
+                let (approval_mode, allow_rules, block_rules, latest_user_intent, is_tainted) =
+                    bot_arc
+                        .lock()
+                        .ok()
+                        .map(|b| {
+                            let intent = b
+                                .messages
+                                .iter()
+                                .rev()
+                                .find(|m| m.role == Role::User)
+                                .and_then(|m| m.content.as_deref())
+                                .unwrap_or("")
+                                .to_string();
+                            (
+                                b.approval_mode,
+                                b.allow_rules.clone(),
+                                b.block_rules.clone(),
+                                intent,
+                                b.taint_state.is_tainted(),
+                            )
+                        })
+                        .unwrap_or((
+                            crate::state::ApprovalMode::Ask,
+                            Vec::new(),
+                            Vec::new(),
+                            String::new(),
+                            false,
+                        ));
 
                 let rule_override = crate::state::evaluate_rule_override(
                     &tool_name,
@@ -2173,7 +2249,11 @@ async fn process_tool_calls(
                     continue;
                 }
 
-                let auto_approve_mode: Option<&'static str> = if rule_override == Some(true) {
+                // Taint-escalated and JSON-repaired calls MUST always prompt for explicit
+                // human approval across all modes (Turbo, Auto, allow_rules, overnight).
+                let auto_approve_mode: Option<&'static str> = if is_tainted || was_repaired {
+                    None
+                } else if rule_override == Some(true) {
                     Some("allow_rule")
                 } else if !overnight_mode
                     && (delegated_turbo_from.is_some()
@@ -2181,32 +2261,71 @@ async fn process_tool_calls(
                 {
                     Some("turbo")
                 } else if !overnight_mode && approval_mode == crate::state::ApprovalMode::Auto {
-                    let (allowed_paths, allowed_hosts, proposer_model) = bot_arc
+                    let (anchored_paths, allowed_hosts, proposer_model) = bot_arc
                         .lock()
                         .ok()
                         .map(|b| {
+                            let raw_paths = allowed_paths_override
+                                .cloned()
+                                .unwrap_or_else(|| b.folder.config.permissions.allowed_paths.clone());
+                            let anchored: Vec<PathBuf> = raw_paths
+                                .into_iter()
+                                .map(|p| {
+                                    let abs = if p.is_absolute() {
+                                        p
+                                    } else {
+                                        b.folder.root.join(p)
+                                    };
+                                    std::fs::canonicalize(&abs).unwrap_or(abs)
+                                })
+                                .collect();
                             (
-                                b.folder.config.permissions.allowed_paths.clone(),
+                                anchored,
                                 b.folder.config.permissions.network_allowlist.clone(),
                                 b.folder.config.effective_model().to_string(),
                             )
                         })
                         .unwrap_or_default();
-                    let scope = crate::advisory_gate::IntentScope {
-                        approved_goal: latest_user_intent,
-                        allowed_paths: allowed_paths_override
-                            .cloned()
-                            .unwrap_or(allowed_paths),
-                        allowed_verbs: vec![tool_name.clone()],
-                        allowed_hosts,
-                        proposer_model,
+
+                    let goal_lower = latest_user_intent.to_ascii_lowercase();
+                    let tool_lower = tool_name.trim().to_ascii_lowercase();
+                    let exec_tool_authorized_by_goal = match tool_lower.as_str() {
+                        "shell" | "argv_exec" => {
+                            goal_lower.contains("shell")
+                                || goal_lower.contains("command")
+                                || goal_lower.contains("run ")
+                                || goal_lower.contains("execute")
+                                || goal_lower.contains("cargo ")
+                                || goal_lower.contains("npm ")
+                                || goal_lower.contains("git ")
+                        }
+                        "python" => {
+                            goal_lower.contains("python")
+                                || goal_lower.contains(".py")
+                                || goal_lower.contains("script")
+                                || goal_lower.contains("run ")
+                                || goal_lower.contains("execute")
+                        }
+                        _ => true,
                     };
-                    let verdict = crate::advisory_gate::DeterministicIntentGate::new()
-                        .evaluate(&scope, &prepared_proposal, risk_class);
-                    if verdict.is_aligned() {
-                        Some("auto")
-                    } else {
+
+                    if !exec_tool_authorized_by_goal {
                         None
+                    } else {
+                        let scope = crate::advisory_gate::IntentScope {
+                            approved_goal: latest_user_intent,
+                            allowed_paths: anchored_paths,
+                            allowed_verbs: Vec::new(),
+                            allowed_hosts,
+                            proposer_model,
+                        };
+                        let verdict = crate::advisory_gate::DeterministicIntentGate::new()
+                            .evaluate(&scope, &prepared_proposal, risk_class);
+                        if verdict.is_aligned() {
+                            Some("auto")
+                        } else {
+                            None
+                        }
                     }
                 } else {
                     None

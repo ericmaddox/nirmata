@@ -1572,10 +1572,17 @@ fn remember_rule_for_pending_approval(
     }
     let Some((bot_id, rule_target)) = state.pending_approvals.read().ok().and_then(|g| {
         g.get(token).map(|rec| {
-            let target = crate::state::rule_target_for_proposal(
-                &rec.approval.tool_name,
-                &rec.approval.raw_args,
-            );
+            let target = if kind == "allow" {
+                crate::state::scoped_allow_rule_for_proposal(
+                    &rec.approval.tool_name,
+                    &rec.approval.raw_args,
+                )
+            } else {
+                crate::state::rule_target_for_proposal(
+                    &rec.approval.tool_name,
+                    &rec.approval.raw_args,
+                )
+            };
             (rec.approval.bot_id.clone(), target)
         })
     }) else {
@@ -1583,13 +1590,26 @@ fn remember_rule_for_pending_approval(
     };
     if let Ok(bot_arc) = state.get_bot(&bot_id) {
         if let Ok(mut bot) = bot_arc.lock() {
-            let list = if kind == "allow" {
-                &mut bot.allow_rules
+            if kind == "allow" {
+                bot.revoked_allow_rules
+                    .retain(|r| !r.eq_ignore_ascii_case(&rule_target));
+                if !bot
+                    .allow_rules
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&rule_target))
+                {
+                    bot.allow_rules.push(rule_target);
+                }
             } else {
-                &mut bot.block_rules
-            };
-            if !list.iter().any(|r| r.eq_ignore_ascii_case(&rule_target)) {
-                list.push(rule_target);
+                bot.revoked_block_rules
+                    .retain(|r| !r.eq_ignore_ascii_case(&rule_target));
+                if !bot
+                    .block_rules
+                    .iter()
+                    .any(|r| r.eq_ignore_ascii_case(&rule_target))
+                {
+                    bot.block_rules.push(rule_target);
+                }
             }
         }
         state.persist_bot_session(&bot_id);
@@ -1646,8 +1666,28 @@ async fn delete_bot_rule_handler(
             .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
         let target = req.rule.trim();
         match req.kind.trim() {
-            "allow" => bot.allow_rules.retain(|r| !r.eq_ignore_ascii_case(target)),
-            "block" => bot.block_rules.retain(|r| !r.eq_ignore_ascii_case(target)),
+            "allow" => {
+                bot.allow_rules.retain(|r| !r.eq_ignore_ascii_case(target));
+                if !target.is_empty()
+                    && !bot
+                        .revoked_allow_rules
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(target))
+                {
+                    bot.revoked_allow_rules.push(target.to_string());
+                }
+            }
+            "block" => {
+                bot.block_rules.retain(|r| !r.eq_ignore_ascii_case(target));
+                if !target.is_empty()
+                    && !bot
+                        .revoked_block_rules
+                        .iter()
+                        .any(|r| r.eq_ignore_ascii_case(target))
+                {
+                    bot.revoked_block_rules.push(target.to_string());
+                }
+            }
             other => {
                 return Err(DaemonError::InvalidRequest(format!(
                     "invalid rule kind '{other}': expected 'allow' or 'block'"
