@@ -257,6 +257,23 @@ export class DaemonApiClient {
     );
   }
 
+  getBotPages(botId: string): Promise<import("./types").BotPagesResponse> {
+    return requestJson<import("./types").BotPagesResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/pages`,
+    );
+  }
+
+  getBotPageContent(
+    botId: string,
+    path: string,
+  ): Promise<import("./types").BotPageContentResponse> {
+    return requestJson<import("./types").BotPageContentResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/pages/content?path=${encodeURIComponent(path)}`,
+    );
+  }
+
   clearBotTaint(botId: string): Promise<ClearTaintResponse> {
     return requestJson<ClearTaintResponse>(
       this.baseUrl,

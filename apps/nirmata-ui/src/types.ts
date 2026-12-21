@@ -636,3 +636,24 @@ export interface PullModelResponse {
   ok: boolean;
   model: string;
 }
+
+export interface BotPageEntry {
+  path: string;
+  kind: string;
+  size_bytes: number;
+  modified_ms: number;
+}
+
+export interface BotPagesResponse {
+  bot_id: string;
+  pages: BotPageEntry[];
+}
+
+export interface BotPageContentResponse {
+  bot_id: string;
+  path: string;
+  kind: string;
+  size_bytes: number;
+  sha256: string;
+  content: string;
+}

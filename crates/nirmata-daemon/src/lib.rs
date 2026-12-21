@@ -23,7 +23,8 @@ pub use agent_loop::{
 };
 pub use api::{
     build_router, serve, serve_with_listener, BotKillResponse, BotMcpResponse, BotMemoryResponse,
-    BotResetResponse, BotSessionResponse, BotSummary, BotTapeResponse, ChatTurnRequest,
+    BotPageContentResponse, BotPageEntry, BotPagesResponse, BotResetResponse, BotSessionResponse,
+    BotSummary, BotTapeResponse, ChatTurnRequest,
     ClearTaintResponse, CreateBotRequest, CreateScheduleRequest, CreateSnapshotResponse,
     DeleteMemoryResponse, DeleteScheduleResponse, DiagnosticsBotReport, DiagnosticsExportResponse,
     GlobalKillResponse, GlobalResetResponse,

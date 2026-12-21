@@ -25,6 +25,8 @@ import {
 } from "lucide-react";
 import type {
   BotMemoryResponse,
+  BotPageContentResponse,
+  BotPageEntry,
   BotSnapshotsResponse,
   BotTapeResponse,
   CreateSnapshotResponse,
@@ -39,6 +41,7 @@ import type {
   WorkspaceSnapshotSummary,
 } from "../types";
 import { copyToClipboard, formatDisplayPath } from "../utils";
+import { PagesTab } from "./PagesTab";
 
 interface RightWorkbenchProps {
   botId: string | null;
@@ -72,9 +75,15 @@ interface RightWorkbenchProps {
     botId: string,
     seq: number,
   ) => Promise<HarvestedEvalResponse>;
+  onListPages?: (botId: string) => Promise<{ pages: BotPageEntry[] }>;
+  onGetPageContent?: (
+    botId: string,
+    path: string,
+  ) => Promise<BotPageContentResponse>;
+  onAskAboutPage?: (path: string) => void;
 }
 
-type WorkbenchTab = "diffs" | "terminal" | "browser" | "memory" | "tape";
+type WorkbenchTab = "diffs" | "pages" | "terminal" | "browser" | "memory" | "tape";
 type DiffsSubView = "diffs" | "snapshots";
 type MemoryKindFilter = "all" | MemoryKind;
 
@@ -496,6 +505,9 @@ export function RightWorkbench({
   onCreateSnapshot,
   onRollbackSnapshot,
   onExportTapeEval,
+  onListPages,
+  onGetPageContent,
+  onAskAboutPage,
 }: RightWorkbenchProps) {
   const [activeTab, setActiveTab] = useState<WorkbenchTab>("diffs");
   const [diffsSubView, setDiffsSubView] = useState<DiffsSubView>("diffs");
@@ -835,6 +847,16 @@ export function RightWorkbench({
         <button
           type="button"
           role="tab"
+          aria-selected={activeTab === "pages"}
+          className={`wb-tab ${activeTab === "pages" ? "wb-tab-active" : ""}`}
+          title="Workspace Pages (reports, HTML dashboards, SVG, code)"
+          onClick={() => setActiveTab("pages")}
+        >
+          <span>Pages</span>
+        </button>
+        <button
+          type="button"
+          role="tab"
           aria-selected={activeTab === "terminal"}
           className={`wb-tab ${activeTab === "terminal" ? "wb-tab-active" : ""}`}
           onClick={() => setActiveTab("terminal")}
@@ -887,6 +909,14 @@ export function RightWorkbench({
       </div>
 
       <div className="workbench-content">
+        {activeTab === "pages" && onListPages && onGetPageContent && (
+          <PagesTab
+            botId={botId}
+            onListPages={onListPages}
+            onGetPageContent={onGetPageContent}
+            onAskAboutPage={onAskAboutPage}
+          />
+        )}
         {activeTab === "diffs" && (
           <div className="diffs-view">
             <div className="diffs-subbar">
