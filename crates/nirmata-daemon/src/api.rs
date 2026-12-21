@@ -895,6 +895,15 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/team/session", get(team_session_handler))
         .route("/api/team/chat", post(team_chat_handler))
         .route("/api/team/reset", post(team_reset_handler))
+        .route(
+            "/api/team/memory",
+            get(list_team_memory_handler).post(add_team_memory_handler),
+        )
+        .route("/api/team/memory/{id}", delete(delete_team_memory_handler))
+        .route(
+            "/api/bots/{id}/memory-scope",
+            post(set_bot_memory_scope_handler),
+        )
         .route("/api/bots/{id}/taint/clear", post(clear_taint_handler))
         .route("/api/approvals/{token}/approve", post(approve_handler))
         .route("/api/approvals/{token}/deny", post(deny_handler))
@@ -2241,6 +2250,61 @@ async fn team_reset_handler(
     state.team_room.reset()?;
     state.emit(DaemonEvent::TeamRoomReset);
     Ok(Json(TeamResetResponse { reset: true }))
+}
+
+/// Request body for `POST /api/team/memory`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct AddTeamMemoryRequest {
+    /// Contributing bot ID (defaults to `"operator"` if empty).
+    #[serde(default)]
+    pub source_bot: String,
+    /// Shared memory fact (always treated as untrusted context, never permission).
+    pub content: String,
+}
+
+/// Request body for `POST /api/bots/{id}/memory-scope`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SetMemoryScopeRequest {
+    /// `"isolated"` (default) or `"shared"`.
+    pub memory_scope: crate::team_memory::MemoryScope,
+}
+
+async fn list_team_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<Vec<crate::team_memory::TeamMemoryEntry>>, DaemonError> {
+    Ok(Json(state.team_memory.list()))
+}
+
+async fn add_team_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<AddTeamMemoryRequest>,
+) -> Result<Json<crate::team_memory::TeamMemoryEntry>, DaemonError> {
+    let entry = state.team_memory.add(&req.source_bot, &req.content)?;
+    Ok(Json(entry))
+}
+
+async fn delete_team_memory_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, DaemonError> {
+    let deleted = state.team_memory.delete(&id)?;
+    Ok(Json(serde_json::json!({ "deleted": deleted, "id": id })))
+}
+
+async fn set_bot_memory_scope_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<SetMemoryScopeRequest>,
+) -> Result<Json<SetMemoryScopeRequest>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.memory_scope = req.memory_scope;
+    }
+    state.persist_bot_session(&id);
+    Ok(Json(req))
 }
 
 const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 64 * 1024;

@@ -490,6 +490,8 @@ pub struct BotRuntime {
     pub allow_rules: Vec<String>,
     /// Exact per-bot hard block rules (exact tool name or `host:<hostname>`). Overrides even Turbo.
     pub block_rules: Vec<String>,
+    /// Memory isolation scope (`isolated` default or opt-in `shared`).
+    pub memory_scope: crate::team_memory::MemoryScope,
 }
 
 impl BotRuntime {
@@ -584,6 +586,7 @@ impl BotRuntime {
             approval_mode: ApprovalMode::Ask,
             allow_rules: initial_allow_rules,
             block_rules: initial_block_rules,
+            memory_scope: crate::team_memory::MemoryScope::Isolated,
         };
         if let Ok(Some(persisted)) = crate::session_store::load_session(&runtime.folder.memory_dir)
         {
@@ -595,6 +598,7 @@ impl BotRuntime {
             runtime.taint_state = persisted.taint_state;
             runtime.daily_actions = persisted.daily_actions;
             runtime.approval_mode = persisted.approval_mode;
+            runtime.memory_scope = persisted.memory_scope;
             for rule in persisted.allow_rules {
                 if !runtime.allow_rules.iter().any(|r| r.eq_ignore_ascii_case(&rule)) {
                     runtime.allow_rules.push(rule);
@@ -626,6 +630,7 @@ impl BotRuntime {
             approval_mode: self.approval_mode,
             allow_rules: self.allow_rules.clone(),
             block_rules: self.block_rules.clone(),
+            memory_scope: self.memory_scope,
         };
         crate::session_store::save_session_atomic(&self.folder.memory_dir, &snapshot, secrets)
     }
@@ -740,6 +745,8 @@ pub struct DaemonState {
     auth_token: RwLock<Option<String>>,
     /// Shared Team Room transcript store (`<bots_dir>/.nirmata/team_session.json`).
     pub team_room: crate::team_room::TeamRoomStore,
+    /// Opt-in Shared Team Memory store (`<bots_dir>/.nirmata/team_memory.json`).
+    pub team_memory: crate::team_memory::TeamMemoryStore,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -792,6 +799,7 @@ impl DaemonState {
             provider_key_store,
             auth_token: RwLock::new(None),
             team_room: crate::team_room::TeamRoomStore::new(),
+            team_memory: crate::team_memory::TeamMemoryStore::new(),
         }
     }
 
@@ -1048,6 +1056,7 @@ impl DaemonState {
     pub fn set_bots_dir(&self, dir: PathBuf) {
         let schedules_path = dir.join("schedules.json");
         let team_path = crate::team_room::team_session_path(&dir);
+        let team_mem_path = crate::team_memory::team_memory_path(&dir);
         if let Ok(mut guard) = self.bots_dir.write() {
             *guard = Some(dir);
         }
@@ -1056,6 +1065,9 @@ impl DaemonState {
         }
         if let Err(err) = self.team_room.set_persist_path(team_path) {
             tracing::warn!(error = %err, "failed to initialize persistent team room store");
+        }
+        if let Err(err) = self.team_memory.set_persist_path(team_mem_path) {
+            tracing::warn!(error = %err, "failed to initialize persistent team memory store");
         }
     }
 
