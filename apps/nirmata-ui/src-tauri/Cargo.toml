@@ -10,7 +10,7 @@ license = "MIT"
 
 [lib]
 name = "nirmata_ui_lib"
-crate-type = ["staticlib", "cdylib", "rlib"]
+crate-type = ["rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
@@ -30,3 +30,10 @@ uuid = { version = "1.12", features = ["v4"] }
 
 [dev-dependencies]
 tempfile = "3.15"
+
+# Keep local dev builds lean on disk while preserving file:line backtraces for workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

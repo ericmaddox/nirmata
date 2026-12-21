@@ -329,9 +329,26 @@ fn probe_python_interpreter_uncached(path: &Path) -> bool {
             cmd.env(var, val);
         }
     }
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(_) => return false,
+    let mut child = {
+        let mut spawned = None;
+        for attempt in 0..5 {
+            match cmd.spawn() {
+                Ok(c) => {
+                    spawned = Some(c);
+                    break;
+                }
+                Err(e)
+                    if e.kind() == std::io::ErrorKind::ExecutableFileBusy && attempt < 4 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                Err(_) => return false,
+            }
+        }
+        match spawned {
+            Some(c) => c,
+            None => return false,
+        }
     };
     let stdout_handle = child.stdout.take().map(drain_probe_pipe);
     let stderr_handle = child.stderr.take().map(drain_probe_pipe);
