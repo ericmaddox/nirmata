@@ -904,6 +904,18 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
             "/api/bots/{id}/memory-scope",
             post(set_bot_memory_scope_handler),
         )
+        .route(
+            "/api/bots/{id}/browser/takeover",
+            post(browser_takeover_handler),
+        )
+        .route(
+            "/api/bots/{id}/browser/handback",
+            post(browser_handback_handler),
+        )
+        .route(
+            "/api/integrations/openapi/preview",
+            post(preview_openapi_handler),
+        )
         .route("/api/bots/{id}/taint/clear", post(clear_taint_handler))
         .route("/api/approvals/{token}/approve", post(approve_handler))
         .route("/api/approvals/{token}/deny", post(deny_handler))
@@ -2305,6 +2317,59 @@ async fn set_bot_memory_scope_handler(
     }
     state.persist_bot_session(&id);
     Ok(Json(req))
+}
+
+async fn browser_takeover_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.status = BotStatus::Paused;
+    }
+    state.emit(DaemonEvent::BotStatusChanged {
+        bot_id: id.clone(),
+        status: BotStatus::Paused,
+    });
+    Ok(Json(serde_json::json!({
+        "bot_id": id,
+        "takeover_active": true,
+        "status": "paused"
+    })))
+}
+
+async fn browser_handback_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<serde_json::Value>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    {
+        let mut bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        if bot.status == BotStatus::Paused {
+            bot.status = BotStatus::Idle;
+        }
+    }
+    state.emit(DaemonEvent::BotStatusChanged {
+        bot_id: id.clone(),
+        status: BotStatus::Idle,
+    });
+    Ok(Json(serde_json::json!({
+        "bot_id": id,
+        "takeover_active": false,
+        "status": "idle"
+    })))
+}
+
+async fn preview_openapi_handler(
+    Json(spec): Json<serde_json::Value>,
+) -> Result<Json<crate::openapi_import::OpenApiImportPreview>, DaemonError> {
+    let preview = crate::openapi_import::preview_openapi_spec(&spec)?;
+    Ok(Json(preview))
 }
 
 const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 64 * 1024;

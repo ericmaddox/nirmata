@@ -5,6 +5,7 @@ pub mod agent_loop;
 pub mod api;
 pub mod error;
 pub mod onboarding;
+pub mod openapi_import;
 pub mod overnight;
 pub mod replay;
 pub mod scheduler;
@@ -38,6 +39,9 @@ pub use api::{
     ToggleSkillResponse, UpdateBotModelRequest, UpdateBotModelResponse,
 };
 pub use error::DaemonError;
+pub use openapi_import::{
+    preview_openapi_spec, OpenApiImportPreview, OpenApiToolPreview,
+};
 pub use overnight::{CompletedOvernightTask, MorningReport, OvernightSession, TapeRange};
 pub use replay::{
     harvest_tape_entry_to_eval, run_replay_suite, GoldenCase, GoldenTapeSuite,
