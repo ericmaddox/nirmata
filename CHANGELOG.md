@@ -2,6 +2,19 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.1] - 2026-12-21
+
+### Security & Hardening
+- **Approvals & Scoped Rules Hardening (PR #49)**: Enforced `block_rules` on every execution path (including base-`Allow` and pending-approval resolution), scoped `allow_rules` to full canonicalized `raw_args` + live `script_sha256` (eliminating broad tool-name allow rules and TOCTOU script swaps), excluded tainted and repaired calls from all auto-approve paths, anchored `Auto` mode `allowed_paths` to absolute canonical paths, persisted `reset_bot` revocations across restarts against `bot.toml`, and shipped `RulesDrawer` UI with `Legacy · inert` badges.
+- **Redacted Diagnostics Export (PR #50)**: Replaced raw tape payload embedding with an allowlisted metadata summary (`seq`, `timestamp`, `event_type`, `tool_name`, `status`), hydrated OS Keychain vault keys and daemon bearer token for redaction at startup, and added UTF-8-safe field-name and token-pattern scrubbing.
+- **Webhook Authentication & Transitive Ask Pinning (PR #51)**: Returned plaintext `webhook_secret` once at routine creation (never exposing `webhook_secret_sha256`), exempted `POST /api/webhooks/{id}` from daemon bearer auth with uniform `401 Unauthorized` + anti-enumeration dummy verification, added replay/timestamp/rate/concurrency guards, and propagated `Ask`-mode pinning and webhook taint transitively across delegated handoffs and approval-resume.
+- **Evidence-Backed `Verified` Handoffs (PR #52)**: Added `HandoffStatus::Completed` (unverified prose) distinct from `HandoffStatus::Verified`, and enforced case-insensitive primary action/external tool execution evidence (`python`, `shell`, `argv_exec`, `file_write`, `file_edit`, `browser_control`, `computer_control`, `mcp_call`, `web_fetch`, `web_search`) before marking any handoff `Verified`.
+- **Inert Features, Pages/Avatar/Team Room & Supply-Chain Hardening (PR #53)**:
+  - Wired `TeamMemoryStore::recall_for_scope` into Layer 3 prompts for opt-in `MemoryScope::Shared` bots (`Isolated` default) with 4 KiB entry cap, serialized atomic persistence, fail-closed corrupt-file recovery, and `source_bot` validation.
+  - Enforced `BotStatus::Paused` across chat, webhook, scheduler, overnight, and handoff turns during browser takeover until resumed.
+  - Added loopback-without-token startup warning and updated `docs/remote-access.md` with auth verification steps.
+  - Hardened Pages Viewer (`form-action 'none'; base-uri 'none'` CSP, extension allowlist blocking `.env`/dotfiles, symlink refusal), Avatar Studio (bounded disk reads, full PNG chunk validation through `IEND`, unique atomic temp filenames), Team Room (deterministic Lead selection, concurrency cap with `429`, no plaintext approval tokens in `team_session.json`), and CI/release workflows (draft-then-publish after `SHA256SUMS.txt` + provenance attestations, tag-to-version check, least-privilege job permissions, SHA-pinned actions).
+
 ## [1.2.0] - 2026-12-21
 
 ### Added
