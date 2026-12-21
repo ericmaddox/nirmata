@@ -14,6 +14,11 @@ interface RulesDrawerProps {
   onClose: () => void;
 }
 
+function isLegacyInertAllowRule(rule: string): boolean {
+  const trimmed = rule.trim().toLowerCase();
+  return !trimmed.includes(":") || trimmed.startsWith("host:");
+}
+
 export function RulesDrawer({
   botId,
   botName,
@@ -147,10 +152,21 @@ export function RulesDrawer({
                 <ul className="rules-list">
                   {allowRules.map((rule) => {
                     const key = `allow:${rule}`;
+                    const legacyInert = isLegacyInertAllowRule(rule);
                     return (
                       <li key={key} className="rules-list-item">
-                        <span className="rules-rule-text mono" title={rule}>
-                          {rule}
+                        <span className="rules-rule-main">
+                          <span className="rules-rule-text mono" title={rule}>
+                            {rule}
+                          </span>
+                          {legacyInert && (
+                            <span
+                              className="rules-legacy-badge"
+                              title="Pre-v1.2 broad allow rule — inert (does not auto-approve). Safe to delete."
+                            >
+                              Legacy · inert
+                            </span>
+                          )}
                         </span>
                         <button
                           type="button"

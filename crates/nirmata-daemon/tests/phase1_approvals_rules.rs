@@ -37,12 +37,17 @@ impl SandboxBackend for MockEnforcedSandbox {
 
     async fn run(
         &self,
-        _spec: &CommandSpec,
+        spec: &CommandSpec,
         _kill_rx: watch::Receiver<bool>,
     ) -> Result<SandboxOutput, SandboxError> {
+        let stdout = if spec.args.iter().any(|a| a == "--version") {
+            b"Python 3.12.0\n".to_vec()
+        } else {
+            b"ok\n".to_vec()
+        };
         Ok(SandboxOutput {
             exit_code: 0,
-            stdout: b"ok\n".to_vec(),
+            stdout,
             stderr: Vec::new(),
             killed: false,
             sandbox_backend: self.name().to_string(),
@@ -456,4 +461,202 @@ async fn p1_3_repaired_tool_call_prompts_even_in_turbo_mode() {
         "JSON-repaired call must prompt even in Turbo mode, got {turn:?}"
     );
     assert!(!ws.join("repaired.txt").exists());
+}
+
+fn create_fake_python_interpreter(dir: &Path, stem: &str) -> PathBuf {
+    #[cfg(windows)]
+    let interp = dir.join(format!("{stem}.bat"));
+    #[cfg(not(windows))]
+    let interp = dir.join(stem);
+
+    #[cfg(windows)]
+    fs::write(&interp, b"@echo Python 3.12.0\r\n").unwrap();
+    #[cfg(not(windows))]
+    {
+        fs::write(&interp, b"#!/bin/sh\necho 'Python 3.12.0'\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&interp, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    interp
+}
+
+#[tokio::test]
+async fn p1_2b_python_script_rewrite_and_cwd_or_interpreter_change_prompt() {
+    let tmp = TempDir::new().unwrap();
+    let interp1 = create_fake_python_interpreter(tmp.path(), "trusted_py_1");
+    let interp2 = create_fake_python_interpreter(tmp.path(), "trusted_py_2");
+    let i1_esc = interp1.to_string_lossy().replace('\\', "\\\\");
+    let i2_esc = interp2.to_string_lossy().replace('\\', "\\\\");
+    let i1_str = interp1.to_string_lossy().to_string();
+    let i2_str = interp2.to_string_lossy().to_string();
+
+    let (bot_dir, ws) = setup_worker_bot(
+        tmp.path(),
+        &format!(r#"allowed_interpreters = ["{i1_esc}", "{i2_esc}"]"#),
+        "",
+    );
+    fs::write(ws.join("run.py"), "print('v1')\n").unwrap();
+    fs::create_dir_all(ws.join("subdir")).unwrap();
+    fs::write(ws.join("subdir").join("run.py"), "print('v1')\n").unwrap();
+
+    let state = build_state(
+        &bot_dir,
+        &ws,
+        vec![
+            // Turn 1: initial run.py -> prompts, user approves with remember="allow"
+            ScriptedResponse::tool_call(
+                "tc-py-1",
+                "python",
+                json!({ "script_path": "run.py", "cwd": ".", "interpreter": i1_str }).to_string(),
+            ),
+            ScriptedResponse::text("Ran v1."),
+            // Turn 2: identical rerun (nothing changed) -> MUST auto-approve
+            ScriptedResponse::tool_call(
+                "tc-py-2",
+                "python",
+                json!({ "script_path": "run.py", "cwd": ".", "interpreter": i1_str }).to_string(),
+            ),
+            ScriptedResponse::text("Ran v1 again."),
+            // Turn 3: bot rewrites run.py then reruns -> MUST prompt
+            ScriptedResponse::tool_call(
+                "tc-py-3",
+                "python",
+                json!({ "script_path": "run.py", "cwd": ".", "interpreter": i1_str }).to_string(),
+            ),
+            ScriptedResponse::text("Ran v2."),
+            // Turn 4: run.py restored to v1, different cwd -> MUST prompt
+            ScriptedResponse::tool_call(
+                "tc-py-4",
+                "python",
+                json!({ "script_path": "run.py", "cwd": "subdir", "interpreter": i1_str }).to_string(),
+            ),
+            ScriptedResponse::text("Ran subdir."),
+            // Turn 5: run.py at v1, original cwd, different interpreter -> MUST prompt
+            ScriptedResponse::tool_call(
+                "tc-py-5",
+                "python",
+                json!({ "script_path": "run.py", "cwd": ".", "interpreter": i2_str }).to_string(),
+            ),
+            ScriptedResponse::text("Ran interp2."),
+        ],
+    );
+
+    let (addr, server_handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let client = reqwest::Client::new();
+
+    // Turn 1: prompts
+    let t1 = run_bot_turn(Arc::clone(&state), "forge", "Run run.py")
+        .await
+        .unwrap();
+    let token1 = match t1 {
+        TurnResult::WaitingApproval { token_id, .. } => token_id,
+        other => panic!("expected WaitingApproval on turn 1, got {other:?}"),
+    };
+    let res = client
+        .post(format!("http://{addr}/api/approvals/{token1}/approve"))
+        .json(&json!({ "remember": "allow" }))
+        .send()
+        .await
+        .unwrap();
+    assert!(res.status().is_success());
+
+    // Turn 2: identical rerun with nothing changed -> auto-approves
+    let t2 = run_bot_turn(Arc::clone(&state), "forge", "Run run.py again")
+        .await
+        .unwrap();
+    assert!(
+        matches!(t2, TurnResult::Completed { .. }),
+        "identical python rerun must auto-approve, got {t2:?}"
+    );
+
+    // Turn 3: modify run.py content -> MUST prompt
+    fs::write(ws.join("run.py"), "print('v2 - modified')\n").unwrap();
+    let t3 = run_bot_turn(Arc::clone(&state), "forge", "Run modified run.py")
+        .await
+        .unwrap();
+    assert!(
+        matches!(t3, TurnResult::WaitingApproval { .. }),
+        "modifying run.py must invalidate scoped python allow rule and prompt, got {t3:?}"
+    );
+
+    // Cancel pending approval from turn 3 before turn 4
+    if let TurnResult::WaitingApproval { token_id, .. } = t3 {
+        let _ = resolve_approval(Arc::clone(&state), &token_id, false).await;
+    }
+
+    // Restore run.py to v1, change cwd -> MUST prompt
+    fs::write(ws.join("run.py"), "print('v1')\n").unwrap();
+    let t4 = run_bot_turn(Arc::clone(&state), "forge", "Run run.py in subdir")
+        .await
+        .unwrap();
+    assert!(
+        matches!(t4, TurnResult::WaitingApproval { .. }),
+        "changing cwd must invalidate scoped python allow rule and prompt, got {t4:?}"
+    );
+    if let TurnResult::WaitingApproval { token_id, .. } = t4 {
+        let _ = resolve_approval(Arc::clone(&state), &token_id, false).await;
+    }
+
+    // Restore cwd to ".", change interpreter -> MUST prompt
+    let t5 = run_bot_turn(Arc::clone(&state), "forge", "Run run.py with interp2")
+        .await
+        .unwrap();
+    assert!(
+        matches!(t5, TurnResult::WaitingApproval { .. }),
+        "changing interpreter must invalidate scoped python allow rule and prompt, got {t5:?}"
+    );
+
+    server_handle.abort();
+}
+
+#[tokio::test]
+async fn p1_5b_reset_bot_revocation_survives_restart_against_bot_toml() {
+    let tmp = TempDir::new().unwrap();
+    let (bot_dir, ws) = setup_worker_bot(
+        tmp.path(),
+        r#"allow_rules = ["file_write:README.md"]
+block_rules = ["shell"]"#,
+        "",
+    );
+
+    let state = build_state(&bot_dir, &ws, vec![]);
+    {
+        let bot_arc = state.get_bot("forge").unwrap();
+        let mut bot = bot_arc.lock().unwrap();
+        bot.approval_mode = ApprovalMode::Turbo;
+    }
+
+    state.reset_bot("forge").unwrap();
+
+    // Restart daemon (fresh DaemonState loading the same bot folder).
+    let restarted = build_state(&bot_dir, &ws, vec![]);
+    let bot_arc = restarted.get_bot("forge").unwrap();
+    let bot = bot_arc.lock().unwrap();
+    assert_eq!(bot.approval_mode, ApprovalMode::Ask);
+    assert!(
+        bot.allow_rules.is_empty(),
+        "bot.toml allow_rules must stay revoked after reset_bot + restart: {:?}",
+        bot.allow_rules
+    );
+    assert!(
+        bot.block_rules.is_empty(),
+        "bot.toml block_rules must stay revoked after reset_bot + restart: {:?}",
+        bot.block_rules
+    );
+}
+
+#[test]
+fn p1_2c_uppercase_path_file_write_allow_rule_matches_itself() {
+    let args = json!({ "path": "README.md", "content": "hello" });
+    let rule = nirmata_daemon::state::scoped_allow_rule_for_proposal("file_write", &args);
+    assert_eq!(
+        nirmata_daemon::state::evaluate_rule_override(
+            "file_write",
+            &args,
+            std::slice::from_ref(&rule),
+            &[],
+        ),
+        Some(true),
+        "uppercase path rule '{rule}' must match itself"
+    );
 }

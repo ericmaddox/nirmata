@@ -2170,38 +2170,47 @@ async fn process_tool_calls(
                 // 3. `allow_rules` -> auto-approve exact scoped command/path/host+action match.
                 // 4. `Turbo` -> auto-approve `PolicyDecision::Ask` inside OS sandbox (not overnight).
                 // 5. `Auto` -> evaluate with `DeterministicIntentGate`; fall back to `Ask` if unsure.
-                let (approval_mode, allow_rules, block_rules, latest_user_intent, is_tainted) =
-                    bot_arc
-                        .lock()
-                        .ok()
-                        .map(|b| {
-                            let intent = b
-                                .messages
-                                .iter()
-                                .rev()
-                                .find(|m| m.role == Role::User)
-                                .and_then(|m| m.content.as_deref())
-                                .unwrap_or("")
-                                .to_string();
-                            (
-                                b.approval_mode,
-                                b.allow_rules.clone(),
-                                b.block_rules.clone(),
-                                intent,
-                                b.taint_state.is_tainted(),
-                            )
-                        })
-                        .unwrap_or((
-                            crate::state::ApprovalMode::Ask,
-                            Vec::new(),
-                            Vec::new(),
-                            String::new(),
-                            false,
-                        ));
+                let (
+                    approval_mode,
+                    allow_rules,
+                    block_rules,
+                    latest_user_intent,
+                    is_tainted,
+                    workspace_root_for_rules,
+                ) = bot_arc
+                    .lock()
+                    .ok()
+                    .map(|b| {
+                        let intent = b
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == Role::User)
+                            .and_then(|m| m.content.as_deref())
+                            .unwrap_or("")
+                            .to_string();
+                        (
+                            b.approval_mode,
+                            b.allow_rules.clone(),
+                            b.block_rules.clone(),
+                            intent,
+                            b.taint_state.is_tainted(),
+                            Some(b.workspace_root.clone()),
+                        )
+                    })
+                    .unwrap_or((
+                        crate::state::ApprovalMode::Ask,
+                        Vec::new(),
+                        Vec::new(),
+                        String::new(),
+                        false,
+                        None,
+                    ));
 
-                let rule_override = crate::state::evaluate_rule_override(
+                let rule_override = crate::state::evaluate_rule_override_in_workspace(
                     &tool_name,
-                    &parsed_args,
+                    &prepared_proposal.raw_args,
+                    workspace_root_for_rules.as_deref(),
                     &allow_rules,
                     &block_rules,
                 );

@@ -1570,26 +1570,28 @@ fn remember_rule_for_pending_approval(
             "invalid remember value '{kind}': expected 'allow' or 'block'"
         )));
     }
-    let Some((bot_id, rule_target)) = state.pending_approvals.read().ok().and_then(|g| {
+    let Some((bot_id, tool_name, raw_args)) = state.pending_approvals.read().ok().and_then(|g| {
         g.get(token).map(|rec| {
-            let target = if kind == "allow" {
-                crate::state::scoped_allow_rule_for_proposal(
-                    &rec.approval.tool_name,
-                    &rec.approval.raw_args,
-                )
-            } else {
-                crate::state::rule_target_for_proposal(
-                    &rec.approval.tool_name,
-                    &rec.approval.raw_args,
-                )
-            };
-            (rec.approval.bot_id.clone(), target)
+            (
+                rec.approval.bot_id.clone(),
+                rec.approval.tool_name.clone(),
+                rec.approval.raw_args.clone(),
+            )
         })
     }) else {
         return Ok(());
     };
     if let Ok(bot_arc) = state.get_bot(&bot_id) {
         if let Ok(mut bot) = bot_arc.lock() {
+            let rule_target = if kind == "allow" {
+                crate::state::scoped_allow_rule_for_proposal_in_workspace(
+                    &tool_name,
+                    &raw_args,
+                    Some(&bot.workspace_root),
+                )
+            } else {
+                crate::state::rule_target_for_proposal(&tool_name, &raw_args)
+            };
             if kind == "allow" {
                 bot.revoked_allow_rules
                     .retain(|r| !r.eq_ignore_ascii_case(&rule_target));
