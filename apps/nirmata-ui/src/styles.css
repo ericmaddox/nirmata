@@ -4284,35 +4284,6 @@ details[open] > summary .disclosure-chevron {
   max-width: 420px;
 }
 
-.team-starter-list {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 8px;
-  justify-content: center;
-  margin-top: 14px;
-  max-width: 560px;
-}
-
-.team-starter-chip {
-  padding: 6px 11px;
-  border-radius: var(--radius-sm);
-  border: 1px solid var(--border-hairline);
-  background: var(--bg-elevated);
-  color: var(--text-secondary);
-  font-size: 12px;
-  line-height: 1.35;
-  transition:
-    background var(--transition-fast),
-    border-color var(--transition-fast),
-    color var(--transition-fast);
-}
-
-.team-starter-chip:hover {
-  background: var(--bg-hover);
-  border-color: var(--border-default);
-  color: var(--text-primary);
-}
-
 .team-user-targets {
   display: flex;
   flex-wrap: wrap;

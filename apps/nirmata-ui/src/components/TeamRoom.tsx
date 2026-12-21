@@ -22,12 +22,6 @@ interface TeamRoomProps {
   onOpenBot: (botId: string) => void;
 }
 
-const STARTER_PROMPTS = [
-  "@forge list files in your workspace",
-  "@forge run hello_world.py and tell me what it printed",
-  "@scout summarize recent Rust 1.x highlights",
-];
-
 const BOT_TONES = ["slate", "amber", "emerald", "violet"] as const;
 type BotTone = (typeof BOT_TONES)[number];
 
@@ -228,22 +222,6 @@ export function TeamRoom({
                 <span className="mono">@scout</span>, or{" "}
                 <span className="mono">@loom</span> to route directly, or send
                 normally for Coordinator.
-              </div>
-              <div className="team-starter-list">
-                {STARTER_PROMPTS.map((prompt) => (
-                  <button
-                    key={prompt}
-                    type="button"
-                    className="team-starter-chip"
-                    onClick={() => {
-                      setDraft(prompt);
-                      setCursor(prompt.length);
-                      textareaRef.current?.focus();
-                    }}
-                  >
-                    {prompt}
-                  </button>
-                ))}
               </div>
             </div>
           ) : (
