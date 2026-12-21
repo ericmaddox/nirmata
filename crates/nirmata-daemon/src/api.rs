@@ -457,6 +457,9 @@ pub struct CreateScheduleRequest {
     pub cron_expr: Option<String>,
     /// Prompt dispatched on each scheduled run.
     pub prompt: String,
+    /// Trigger mode (`cron` default or `webhook`).
+    #[serde(default)]
+    pub trigger: crate::scheduler::ScheduleTrigger,
     /// Whether the schedule starts enabled (defaults to `true`).
     #[serde(default = "default_true")]
     pub enabled: bool,
@@ -935,6 +938,7 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/schedules/{id}", delete(delete_schedule_handler))
         .route("/api/schedules/{id}/toggle", post(toggle_schedule_handler))
         .route("/api/schedules/{id}/reset", post(reset_schedule_handler))
+        .route("/api/webhooks/{id}", post(trigger_webhook_handler))
         .route("/api/bots/{id}/model", patch(update_bot_model_handler))
         .route("/api/bots/{id}/mcp", get(list_bot_mcp_handler))
         .route(
@@ -1951,6 +1955,13 @@ async fn create_schedule_handler(
         max_consecutive_failures: req.max_consecutive_failures,
         auto_paused: false,
         last_run_utc: None,
+        trigger: req.trigger,
+        webhook_secret_sha256: if req.trigger == crate::scheduler::ScheduleTrigger::Webhook {
+            Some(crate::scheduler::generate_webhook_secret().1)
+        } else {
+            None
+        },
+        run_history: Vec::new(),
     };
     let created = state.scheduler.add_schedule(schedule)?;
     Ok(Json(created))
@@ -2230,6 +2241,89 @@ async fn team_reset_handler(
     state.team_room.reset()?;
     state.emit(DaemonEvent::TeamRoomReset);
     Ok(Json(TeamResetResponse { reset: true }))
+}
+
+const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 64 * 1024;
+
+async fn trigger_webhook_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    headers: axum::http::HeaderMap,
+    body: Bytes,
+) -> Result<Json<TurnResult>, DaemonError> {
+    let sched = state
+        .scheduler
+        .get_schedule(&id)?
+        .ok_or_else(|| DaemonError::ScheduleNotFound(id.clone()))?;
+    if !sched.enabled || sched.auto_paused {
+        return Err(DaemonError::InvalidRequest(format!(
+            "routine '{id}' is disabled or auto-paused"
+        )));
+    }
+    if sched.trigger != crate::scheduler::ScheduleTrigger::Webhook {
+        return Err(DaemonError::InvalidRequest(format!(
+            "routine '{id}' is not configured as a webhook trigger"
+        )));
+    }
+    let provided_secret = headers
+        .get("x-webhook-secret")
+        .and_then(|v| v.to_str().ok())
+        .or_else(|| {
+            headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| v.strip_prefix("Bearer "))
+        })
+        .unwrap_or("");
+    if !sched.verify_webhook_secret(provided_secret) {
+        return Err(DaemonError::InvalidRequest(
+            "unauthorized: invalid or missing webhook secret".to_string(),
+        ));
+    }
+    if body.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
+        return Err(DaemonError::InvalidRequest(
+            "webhook payload exceeds 64 KiB limit".to_string(),
+        ));
+    }
+    let payload_text = String::from_utf8_lossy(&body).trim().to_string();
+
+    // Mark the target bot session tainted: external webhook payloads are untrusted input
+    // and can never authorize privileged actions or bypass approval gates.
+    if let Ok(bot_arc) = state.get_bot(&sched.bot_id) {
+        if let Ok(mut bot) = bot_arc.lock() {
+            bot.taint_state
+                .mark_tainted("webhook", format!("routine:{id}"));
+        }
+    }
+
+    let prompt = if payload_text.is_empty() {
+        sched.prompt.clone()
+    } else {
+        format!(
+            "{}\n\n[Untrusted external webhook payload]\n{payload_text}",
+            sched.prompt
+        )
+    };
+    let turn = run_bot_turn(Arc::clone(&state), &sched.bot_id, &prompt).await?;
+    let (status, summary) = match &turn {
+        TurnResult::Completed { reply, .. } => ("succeeded", reply.clone()),
+        TurnResult::WaitingApproval { tool_name, .. } => (
+            "waiting_approval",
+            format!("Paused awaiting approval for '{tool_name}'"),
+        ),
+        TurnResult::Halted { reason, .. } => ("failed", reason.clone()),
+    };
+    let summary_capped: String = summary.chars().take(240).collect();
+    let _ = state.scheduler.record_run_entry(
+        &id,
+        crate::scheduler::ScheduleRunEntry {
+            ran_at_utc: chrono::Utc::now(),
+            trigger: "webhook".to_string(),
+            status: status.to_string(),
+            summary: summary_capped,
+        },
+    );
+    Ok(Json(turn))
 }
 
 const MAX_PAGE_BYTES: u64 = 1024 * 1024;

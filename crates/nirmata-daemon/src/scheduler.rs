@@ -27,6 +27,60 @@ struct PersistedSchedules {
     schedules: Vec<BotSchedule>,
 }
 
+/// Maximum number of run history entries retained per routine.
+pub const MAX_SCHEDULE_RUN_HISTORY: usize = 50;
+
+/// Trigger source for a routine (`cron` interval default, or authenticated `webhook`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScheduleTrigger {
+    /// Fires periodically on `interval_secs` / `cron_expr`.
+    #[default]
+    Cron,
+    /// Fires only when `POST /api/webhooks/{id}` is called with the routine's bearer secret.
+    Webhook,
+}
+
+/// Compact persisted history record for a single routine execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduleRunEntry {
+    /// UTC timestamp when the run finished.
+    pub ran_at_utc: DateTime<Utc>,
+    /// Trigger source (`"cron"` | `"webhook"`).
+    pub trigger: String,
+    /// Outcome status (`"succeeded"` | `"failed"` | `"waiting_approval"`).
+    pub status: String,
+    /// Concise plain-language summary (truncated to 240 chars).
+    pub summary: String,
+}
+
+/// Generates a CSPRNG webhook bearer secret and its hex-encoded SHA-256 hash.
+/// Store **only** the SHA-256 hash on disk; return the plaintext secret once at creation.
+#[must_use]
+pub fn generate_webhook_secret() -> (String, String) {
+    use sha2::{Digest, Sha256};
+    let secret = format!(
+        "{}{}",
+        uuid::Uuid::new_v4().simple(),
+        uuid::Uuid::new_v4().simple()
+    );
+    let mut hasher = Sha256::new();
+    hasher.update(secret.as_bytes());
+    let digest_hex = hex::encode(hasher.finalize());
+    (secret, digest_hex)
+}
+
+fn constant_time_eq_bytes(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (x, y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
 /// Per-bot recurring schedule definition and failure-tracking state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BotSchedule {
@@ -55,6 +109,15 @@ pub struct BotSchedule {
     /// UTC timestamp of the most recent execution attempt.
     #[serde(default)]
     pub last_run_utc: Option<DateTime<Utc>>,
+    /// Routine trigger mode (`cron` default or `webhook`).
+    #[serde(default)]
+    pub trigger: ScheduleTrigger,
+    /// Hex SHA-256 hash of the webhook bearer secret (never stored in plaintext).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret_sha256: Option<String>,
+    /// Bounded ring of recent execution entries (newest last, capped at 50).
+    #[serde(default)]
+    pub run_history: Vec<ScheduleRunEntry>,
 }
 
 impl BotSchedule {
@@ -88,10 +151,23 @@ impl BotSchedule {
         Ok(())
     }
 
+    /// Verifies a plaintext webhook secret against `webhook_secret_sha256` in constant time.
+    #[must_use]
+    pub fn verify_webhook_secret(&self, provided: &str) -> bool {
+        let Some(ref expected_hex) = self.webhook_secret_sha256 else {
+            return false;
+        };
+        use sha2::{Digest, Sha256};
+        let mut hasher = Sha256::new();
+        hasher.update(provided.trim().as_bytes());
+        let actual_hex = hex::encode(hasher.finalize());
+        constant_time_eq_bytes(actual_hex.as_bytes(), expected_hex.to_ascii_lowercase().as_bytes())
+    }
+
     /// Returns `true` if this schedule is eligible and due to run at `now`.
     #[must_use]
     pub fn is_due(&self, now: DateTime<Utc>) -> bool {
-        if !self.enabled || self.auto_paused {
+        if !self.enabled || self.auto_paused || self.trigger == ScheduleTrigger::Webhook {
             return false;
         }
         match self.last_run_utc {
@@ -324,6 +400,28 @@ impl Scheduler {
         };
         self.persist_snapshot(&guard)?;
         Ok(updated)
+    }
+
+    /// Appends a bounded run history entry (capped at `MAX_SCHEDULE_RUN_HISTORY`) and persists.
+    pub fn record_run_entry(
+        &self,
+        schedule_id: &str,
+        entry: ScheduleRunEntry,
+    ) -> Result<(), DaemonError> {
+        let mut guard = self
+            .schedules
+            .write()
+            .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
+        if let Some(sched) = guard.get_mut(schedule_id) {
+            sched.last_run_utc = Some(entry.ran_at_utc);
+            sched.run_history.push(entry);
+            if sched.run_history.len() > MAX_SCHEDULE_RUN_HISTORY {
+                let overflow = sched.run_history.len() - MAX_SCHEDULE_RUN_HISTORY;
+                sched.run_history.drain(0..overflow);
+            }
+        }
+        self.persist_snapshot(&guard)?;
+        Ok(())
     }
 
     /// Executes a single schedule immediately via [`run_bot_turn`], enforcing `enabled` and
@@ -594,6 +692,9 @@ allowed_paths = ["{ws_escaped}"]
                 max_consecutive_failures: 2,
                 auto_paused: false,
                 last_run_utc: None,
+                trigger: ScheduleTrigger::Cron,
+                webhook_secret_sha256: None,
+                run_history: Vec::new(),
             })
             .unwrap();
 
@@ -645,5 +746,48 @@ allowed_paths = ["{ws_escaped}"]
         let reset = scheduler.reset_auto_pause("nightly-check").unwrap();
         assert!(!reset.auto_paused);
         assert_eq!(reset.consecutive_failures, 0);
+    }
+
+    #[test]
+    fn webhook_secret_verifies_constant_time_and_caps_run_history() {
+        let (secret, digest) = generate_webhook_secret();
+        assert_ne!(secret, digest);
+        let sched = BotSchedule {
+            id: "hook-1".to_string(),
+            bot_id: "scout".to_string(),
+            interval_secs: 60,
+            cron_expr: None,
+            prompt: "Handle event".to_string(),
+            enabled: true,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+            auto_paused: false,
+            last_run_utc: None,
+            trigger: ScheduleTrigger::Webhook,
+            webhook_secret_sha256: Some(digest),
+            run_history: Vec::new(),
+        };
+        assert!(!sched.is_due(Utc::now()), "webhook routines must not fire on cron tick");
+        assert!(sched.verify_webhook_secret(&secret));
+        assert!(!sched.verify_webhook_secret("wrong-secret"));
+
+        let scheduler = Scheduler::new();
+        scheduler.add_schedule(sched).unwrap();
+        for i in 0..(MAX_SCHEDULE_RUN_HISTORY + 5) {
+            scheduler
+                .record_run_entry(
+                    "hook-1",
+                    ScheduleRunEntry {
+                        ran_at_utc: Utc::now(),
+                        trigger: "webhook".to_string(),
+                        status: "succeeded".to_string(),
+                        summary: format!("run {i}"),
+                    },
+                )
+                .unwrap();
+        }
+        let saved = scheduler.get_schedule("hook-1").unwrap().unwrap();
+        assert_eq!(saved.run_history.len(), MAX_SCHEDULE_RUN_HISTORY);
+        assert_eq!(saved.run_history.first().unwrap().summary, "run 5");
     }
 }
