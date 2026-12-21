@@ -11,6 +11,9 @@ import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
 import { TeamRoom } from "./components/TeamRoom";
 import { TopBar } from "./components/TopBar";
+import { CreateAgentDrawer } from "./components/CreateAgentDrawer";
+import { ModelRoutingDrawer } from "./components/ModelRoutingDrawer";
+import { McpDrawer } from "./components/McpDrawer";
 import type {
   BotMcpResponse,
   BotMemoryResponse,
@@ -1006,6 +1009,8 @@ export function App() {
         connectionState={connectionState}
         health={health}
         activeBot={activeBot}
+        teamRoomOpen={teamRoomOpen}
+        botCount={bots.length}
         tokensPerSec={activeSession?.workbench.tokens_per_sec ?? 0}
         modelDrawerOpen={modelDrawerOpen}
         onToggleModelDrawer={() => {
@@ -1074,6 +1079,38 @@ export function App() {
             sending={teamSending}
             errorMessage={errorMessage}
             onDismissError={() => setErrorMessage(null)}
+            drawers={
+              <>
+                {createDrawerOpen && (
+                  <CreateAgentDrawer
+                    hasLoom={bots.some((b) => b.id === "loom")}
+                    onCreateBot={handleCreateBot}
+                    onDraftWithLoom={handleDraftWithLoom}
+                    onClose={() => setCreateDrawerOpen(false)}
+                  />
+                )}
+                {modelDrawerOpen && (
+                  <ModelRoutingDrawer
+                    activeBot={activeBot}
+                    onGetOnboardingModels={handleGetOnboardingModels}
+                    onPullModel={handlePullModel}
+                    onGetProvidersStatus={handleGetProvidersStatus}
+                    onSetProviderKey={handleSetProviderKey}
+                    onDeleteProviderKey={handleDeleteProviderKey}
+                    onUpdateBotModel={handleUpdateBotModel}
+                    onClose={() => setModelDrawerOpen(false)}
+                  />
+                )}
+                {mcpDrawerOpen && (
+                  <McpDrawer
+                    activeBot={activeBot}
+                    onGetBotMcp={handleGetBotMcp}
+                    onPinBotMcpTool={handlePinBotMcpTool}
+                    onClose={() => setMcpDrawerOpen(false)}
+                  />
+                )}
+              </>
+            }
             onOpenBot={(botId) => {
               setTeamRoomOpen(false);
               setSelectedBotId(botId);

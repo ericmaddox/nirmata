@@ -245,7 +245,7 @@ function CodeBlockCard({ lang, value }: { lang: string; value: string }) {
   );
 }
 
-function FormattedMessageContent({ content }: { content: string }) {
+export function FormattedMessageContent({ content }: { content: string }) {
   const fenceRegex = /```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g;
   const blocks: Array<
     | { kind: "text"; value: string }

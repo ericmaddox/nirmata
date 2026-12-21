@@ -22,6 +22,8 @@ interface TopBarProps {
   connectionState: ConnectionState;
   health: HealthResponse | null;
   activeBot: BotSummary | null;
+  teamRoomOpen?: boolean;
+  botCount?: number;
   tokensPerSec: number;
   modelDrawerOpen: boolean;
   onToggleModelDrawer: () => void;
@@ -130,6 +132,8 @@ export function TopBar({
   connectionState,
   health,
   activeBot,
+  teamRoomOpen = false,
+  botCount = 0,
   modelDrawerOpen,
   onToggleModelDrawer,
   mcpDrawerOpen,
@@ -165,89 +169,109 @@ export function TopBar({
         <span className="topbar-divider" aria-hidden="true" />
 
         <div className="daemon-conn">
-          {editingUrl ? (
-            <form className="daemon-url-form" onSubmit={handleSaveUrl}>
-              <span
-                className={`conn-dot conn-${connectionState}`}
-                title={`WebSocket: ${connectionState}`}
-              />
-              <input
-                id="daemon-url-input"
-                name="daemonUrl"
-                type="text"
-                className="daemon-url-input mono"
-                value={draftUrl}
-                onChange={(e) => setDraftUrl(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setDraftUrl(daemonUrl);
-                    setDraftToken(daemonToken() ?? "");
-                    setEditingUrl(false);
-                  }
-                }}
-                aria-label="Daemon URL"
-                autoFocus
-              />
-              <input
-                id="daemon-token-input"
-                name="daemonToken"
-                type="password"
-                className="daemon-url-input mono"
-                value={draftToken}
-                onChange={(e) => setDraftToken(e.target.value)}
-                onKeyDown={(e) => {
-                  if (e.key === "Escape") {
-                    e.preventDefault();
-                    setDraftUrl(daemonUrl);
-                    setDraftToken(daemonToken() ?? "");
-                    setEditingUrl(false);
-                  }
-                }}
-                placeholder="Token (optional)"
-                aria-label="Daemon bearer token"
-                autoComplete="off"
-              />
-              <button type="submit" className="btn-xs btn-primary">
-                Apply
-              </button>
-              <button
-                type="button"
-                className="btn-xs btn-ghost"
-                onClick={() => {
-                  setDraftUrl(daemonUrl);
-                  setDraftToken(daemonToken() ?? "");
-                  setEditingUrl(false);
-                }}
-              >
-                Cancel
-              </button>
-            </form>
-          ) : (
-            <button
-              type="button"
-              className="daemon-url-btn"
-              onClick={() => {
-                setDraftUrl(daemonUrl);
-                setDraftToken(daemonToken() ?? "");
-                setEditingUrl(true);
-              }}
-              title={`Daemon ${daemonUrl} (${connectionState}) — click to edit`}
+          <button
+            type="button"
+            className="daemon-url-btn"
+            onClick={() => {
+              setDraftUrl(daemonUrl);
+              setDraftToken(daemonToken() ?? "");
+              setEditingUrl((prev) => !prev);
+            }}
+            aria-expanded={editingUrl}
+            title={`Daemon ${daemonUrl} (${connectionState}) — click to edit`}
+          >
+            <span
+              className={`conn-dot conn-${connectionState}`}
+              aria-hidden="true"
+            />
+            <span className="daemon-url-text mono">
+              {formatDisplayHost(daemonUrl)}
+            </span>
+          </button>
+
+          {editingUrl && (
+            <form
+              className="daemon-url-popover"
+              onSubmit={handleSaveUrl}
+              role="dialog"
+              aria-label="Daemon connection settings"
             >
-              <span
-                className={`conn-dot conn-${connectionState}`}
-                aria-hidden="true"
-              />
-              <span className="daemon-url-text mono">
-                {formatDisplayHost(daemonUrl)}
-              </span>
-            </button>
+              <div className="daemon-url-popover-fields">
+                <input
+                  id="daemon-url-input"
+                  name="daemonUrl"
+                  type="text"
+                  className="daemon-url-input mono"
+                  value={draftUrl}
+                  onChange={(e) => setDraftUrl(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setDraftUrl(daemonUrl);
+                      setDraftToken(daemonToken() ?? "");
+                      setEditingUrl(false);
+                    }
+                  }}
+                  placeholder="http://127.0.0.1:7742"
+                  aria-label="Daemon URL"
+                  autoFocus
+                />
+                <input
+                  id="daemon-token-input"
+                  name="daemonToken"
+                  type="password"
+                  className="daemon-url-input mono"
+                  value={draftToken}
+                  onChange={(e) => setDraftToken(e.target.value)}
+                  onKeyDown={(e) => {
+                    if (e.key === "Escape") {
+                      e.preventDefault();
+                      setDraftUrl(daemonUrl);
+                      setDraftToken(daemonToken() ?? "");
+                      setEditingUrl(false);
+                    }
+                  }}
+                  placeholder="Token (optional)"
+                  aria-label="Daemon bearer token"
+                  autoComplete="off"
+                />
+              </div>
+              <div className="daemon-url-popover-actions">
+                <button
+                  type="button"
+                  className="btn-xs btn-ghost"
+                  onClick={() => {
+                    setDraftUrl(daemonUrl);
+                    setDraftToken(daemonToken() ?? "");
+                    setEditingUrl(false);
+                  }}
+                >
+                  Cancel
+                </button>
+                <button type="submit" className="btn-xs btn-primary">
+                  Apply
+                </button>
+              </div>
+            </form>
           )}
         </div>
       </div>
 
       <div className="topbar-center">
-        {activeBot ? (
+        {teamRoomOpen ? (
+          <div
+            className="topbar-active-context"
+            title={`Team Room · ${botCount} ${botCount === 1 ? "agent" : "agents"}`}
+          >
+            <span className="topbar-bot-name">Team Room</span>
+            <span className="topbar-sep" aria-hidden="true">
+              ·
+            </span>
+            <span className="topbar-model-name mono">
+              {botCount} {botCount === 1 ? "agent" : "agents"}
+            </span>
+          </div>
+        ) : activeBot ? (
           <div
             className="topbar-active-context"
             title={`${activeBot.name} · ${activeBot.provider ?? "ollama"}/${activeBot.model}`}
@@ -274,7 +298,7 @@ export function TopBar({
           title="Configure model providers, API key vault, and daily spend caps"
         >
           <SlidersHorizontal size={13} strokeWidth={1.6} aria-hidden="true" />
-          <span>Models</span>
+          <span className="topbar-btn-label">Models</span>
         </button>
 
         <button
@@ -287,7 +311,7 @@ export function TopBar({
           title="Inspect governed MCP servers and pin SHA-256 tool schemas"
         >
           <Plug size={13} strokeWidth={1.6} aria-hidden="true" />
-          <span>MCP</span>
+          <span className="topbar-btn-label">MCP</span>
         </button>
 
         {onExportDiagnostics && (
@@ -299,7 +323,9 @@ export function TopBar({
             title="Download a redacted diagnostics JSON bundle (secrets stripped)"
           >
             <FileDown size={13} strokeWidth={1.6} aria-hidden="true" />
-            <span>{exportingDiagnostics ? "Exporting…" : "Diagnostics"}</span>
+            <span className="topbar-secondary-label">
+              {exportingDiagnostics ? "Exporting…" : "Diagnostics"}
+            </span>
           </button>
         )}
 
@@ -314,7 +340,7 @@ export function TopBar({
           ) : (
             <ShieldAlert size={14} strokeWidth={1.6} aria-hidden="true" />
           )}
-          <span>{sandbox.label}</span>
+          <span className="sandbox-label">{sandbox.label}</span>
         </div>
 
         <span className="topbar-divider" aria-hidden="true" />
