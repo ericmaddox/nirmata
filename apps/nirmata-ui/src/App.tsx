@@ -11,6 +11,7 @@ import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
 import { TeamRoom } from "./components/TeamRoom";
 import { TopBar } from "./components/TopBar";
+import { BotAvatarModal } from "./components/BotAvatarModal";
 import { CreateAgentDrawer } from "./components/CreateAgentDrawer";
 import { ModelRoutingDrawer } from "./components/ModelRoutingDrawer";
 import { McpDrawer } from "./components/McpDrawer";
@@ -103,6 +104,7 @@ export function App() {
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [modelDrawerOpen, setModelDrawerOpen] = useState(false);
   const [mcpDrawerOpen, setMcpDrawerOpen] = useState(false);
+  const [avatarEditBotId, setAvatarEditBotId] = useState<string | null>(null);
   const [teamRoomOpen, setTeamRoomOpen] = useState(false);
   const [teamMessages, setTeamMessages] = useState<TeamRoomMessage[]>([]);
   const [teamSending, setTeamSending] = useState(false);
@@ -948,6 +950,28 @@ export function App() {
     [api],
   );
 
+  const handleSaveBotAvatar = useCallback(
+    async (
+      botId: string,
+      pngBase64: string,
+      recipe: import("./types").BotAvatarRecipe | null,
+    ): Promise<void> => {
+      await api.updateBotAvatar(botId, { png_base64: pngBase64, recipe });
+      const updatedBots = await api.listBots();
+      setBots(updatedBots);
+    },
+    [api],
+  );
+
+  const handleRemoveBotAvatar = useCallback(
+    async (botId: string): Promise<void> => {
+      await api.deleteBotAvatar(botId);
+      const updatedBots = await api.listBots();
+      setBots(updatedBots);
+    },
+    [api],
+  );
+
   const handleGetBotMcp = useCallback(
     (botId: string, discover?: boolean): Promise<BotMcpResponse> =>
       api.getBotMcp(botId, discover),
@@ -969,6 +993,9 @@ export function App() {
   );
 
   const activeBot = bots.find((b) => b.id === selectedBotId) ?? null;
+  const avatarEditBot = avatarEditBotId
+    ? bots.find((b) => b.id === avatarEditBotId) ?? null
+    : null;
   const activeSession = selectedBotId ? sessions[selectedBotId] ?? null : null;
   const activeTape = selectedBotId ? tapes[selectedBotId] ?? null : null;
   const activeMemory = selectedBotId ? memories[selectedBotId] ?? null : null;
@@ -1050,10 +1077,12 @@ export function App() {
           onSelectTeamRoom={() => setTeamRoomOpen(true)}
           workbench={activeSession?.workbench ?? null}
           createDrawerOpen={createDrawerOpen}
+          daemonUrl={daemonUrl}
           onSelectBot={(id) => {
             setTeamRoomOpen(false);
             setSelectedBotId(id);
           }}
+          onEditBotAvatar={(bot) => setAvatarEditBotId(bot.id)}
           onToggleCreateDrawer={() => {
             setCreateDrawerOpen((prev) => {
               const next = !prev;
@@ -1078,6 +1107,7 @@ export function App() {
             messages={teamMessages}
             sending={teamSending}
             errorMessage={errorMessage}
+            daemonUrl={daemonUrl}
             onDismissError={() => setErrorMessage(null)}
             drawers={
               <>
@@ -1171,6 +1201,8 @@ export function App() {
           morningReport={morningReport}
           handoffResult={handoffResult}
           errorMessage={errorMessage}
+          daemonUrl={daemonUrl}
+          onEditBotAvatar={(bot) => setAvatarEditBotId(bot.id)}
           onCloseCreateDrawer={() => setCreateDrawerOpen(false)}
           onCloseModelDrawer={() => setModelDrawerOpen(false)}
           onCloseMcpDrawer={() => setMcpDrawerOpen(false)}
@@ -1247,6 +1279,15 @@ export function App() {
           }}
         />
       </div>
+
+      {avatarEditBot && (
+        <BotAvatarModal
+          bot={avatarEditBot}
+          onSave={handleSaveBotAvatar}
+          onRemove={handleRemoveBotAvatar}
+          onClose={() => setAvatarEditBotId(null)}
+        />
+      )}
     </div>
   );
 }

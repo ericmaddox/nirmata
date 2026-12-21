@@ -36,6 +36,8 @@ import type {
   SetApprovalModeResponse,
   ToggleSkillResponse,
   TurnResult,
+  UpdateBotAvatarRequest,
+  UpdateBotAvatarResponse,
   UpdateBotModelRequest,
   UpdateBotModelResponse,
 } from "./types";
@@ -112,6 +114,13 @@ function effectiveDaemonToken(baseUrl: string): string | null {
     return embeddedDaemonToken;
   }
   return daemonToken();
+}
+
+export function getEffectiveAuthHeader(
+  baseUrl: string,
+): Record<string, string> {
+  const token = effectiveDaemonToken(baseUrl);
+  return token ? { Authorization: `Bearer ${token}` } : {};
 }
 
 /// Saves the trimmed daemon bearer token, or removes the key when cleared.
@@ -419,6 +428,30 @@ export class DaemonApiClient {
       `/api/bots/${encodeURIComponent(botId)}/reset`,
       {
         method: "POST",
+      },
+    );
+  }
+
+  updateBotAvatar(
+    botId: string,
+    payload: UpdateBotAvatarRequest,
+  ): Promise<UpdateBotAvatarResponse> {
+    return requestJson<UpdateBotAvatarResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/avatar`,
+      {
+        method: "PUT",
+        body: JSON.stringify(payload),
+      },
+    );
+  }
+
+  deleteBotAvatar(botId: string): Promise<UpdateBotAvatarResponse> {
+    return requestJson<UpdateBotAvatarResponse>(
+      this.baseUrl,
+      `/api/bots/${encodeURIComponent(botId)}/avatar`,
+      {
+        method: "DELETE",
       },
     );
   }

@@ -147,6 +147,37 @@ pub struct BotSummary {
     /// Current interactive approval mode (`ask` | `turbo`).
     #[serde(default)]
     pub approval_mode: crate::state::ApprovalMode,
+    /// Short SHA-256 version tag of `bots/<id>/avatar.png` when a custom avatar is saved.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_version: Option<String>,
+    /// Optional editable layered designer recipe saved alongside `avatar.png`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_recipe: Option<crate::avatar::BotAvatarRecipe>,
+}
+
+/// Request body for `PUT /api/bots/{id}/avatar`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct UpdateBotAvatarRequest {
+    /// Base64-encoded 1..=512 px PNG image (`<= 256 KB`), with optional `data:image/png;base64,` prefix.
+    pub png_base64: String,
+    /// Optional structured designer recipe when created in the Bot Avatar Studio.
+    #[serde(default)]
+    pub recipe: Option<crate::avatar::BotAvatarRecipe>,
+}
+
+/// Response returned by `PUT /api/bots/{id}/avatar` and `DELETE /api/bots/{id}/avatar`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateBotAvatarResponse {
+    /// Confirms the avatar operation succeeded.
+    pub ok: bool,
+    /// Target bot identifier.
+    pub bot_id: String,
+    /// Updated short SHA-256 version tag (`None` after delete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_version: Option<String>,
+    /// Updated designer recipe (`None` for raw image uploads or after delete).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub avatar_recipe: Option<crate::avatar::BotAvatarRecipe>,
 }
 
 /// Request body for `POST /api/bots` to scaffold, validate, and hot-load a new bot.
@@ -759,6 +790,7 @@ fn cors_layer() -> CorsLayer {
         .allow_methods([
             axum::http::Method::GET,
             axum::http::Method::POST,
+            axum::http::Method::PUT,
             axum::http::Method::PATCH,
             axum::http::Method::DELETE,
         ])
@@ -961,6 +993,12 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/schedules/{id}/reset", post(reset_schedule_handler))
         .route("/api/webhooks/{id}", post(trigger_webhook_handler))
         .route("/api/bots/{id}/model", patch(update_bot_model_handler))
+        .route(
+            "/api/bots/{id}/avatar",
+            get(get_bot_avatar_handler)
+                .put(update_bot_avatar_handler)
+                .delete(delete_bot_avatar_handler),
+        )
         .route("/api/bots/{id}/mcp", get(list_bot_mcp_handler))
         .route(
             "/api/bots/{id}/mcp/{server}/pin",
@@ -1154,6 +1192,8 @@ async fn list_bots_handler(
         let bot = bot_arc
             .lock()
             .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let (avatar_version, avatar_recipe) =
+            crate::avatar::read_avatar_metadata(&bot.folder.root);
         summaries.push(BotSummary {
             id: bot.folder.config.bot.id.clone(),
             name: bot.folder.config.bot.name.clone(),
@@ -1169,6 +1209,8 @@ async fn list_bots_handler(
             daily_action_cap: bot.folder.config.budgets.daily_action_cap,
             taint_state: bot.taint_state.clone(),
             approval_mode: bot.approval_mode,
+            avatar_version,
+            avatar_recipe,
         });
     }
     summaries.sort_by(|a, b| a.id.cmp(&b.id));
@@ -1364,6 +1406,8 @@ async fn create_bot_handler(
         let bot = bot_arc
             .lock()
             .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        let (avatar_version, avatar_recipe) =
+            crate::avatar::read_avatar_metadata(&bot.folder.root);
         BotSummary {
             id: bot.folder.config.bot.id.clone(),
             name: bot.folder.config.bot.name.clone(),
@@ -1379,6 +1423,8 @@ async fn create_bot_handler(
             daily_action_cap: bot.folder.config.budgets.daily_action_cap,
             taint_state: bot.taint_state.clone(),
             approval_mode: bot.approval_mode,
+            avatar_version,
+            avatar_recipe,
         }
     };
 
@@ -2453,6 +2499,82 @@ async fn trigger_webhook_handler(
         },
     );
     Ok(Json(turn))
+}
+
+async fn get_bot_avatar_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Response, DaemonError> {
+    let bot_root = {
+        let bot_arc = state.get_bot(&id)?;
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.folder.root.clone()
+    };
+
+    match crate::avatar::read_avatar_png(&bot_root)? {
+        Some(bytes) => Ok((
+            StatusCode::OK,
+            [
+                (header::CONTENT_TYPE, "image/png"),
+                (header::CACHE_CONTROL, "private, max-age=3600"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            ],
+            bytes,
+        )
+            .into_response()),
+        None => Ok(StatusCode::NOT_FOUND.into_response()),
+    }
+}
+
+async fn update_bot_avatar_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Json(req): Json<UpdateBotAvatarRequest>,
+) -> Result<Json<UpdateBotAvatarResponse>, DaemonError> {
+    let bot_root = {
+        let bot_arc = state.get_bot(&id)?;
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.folder.root.clone()
+    };
+
+    let png_bytes = crate::avatar::decode_png_base64(&req.png_base64)?;
+    let version =
+        crate::avatar::write_avatar_atomic(&bot_root, &png_bytes, req.recipe.as_ref())?;
+    state.emit(DaemonEvent::BotsUpdated);
+
+    Ok(Json(UpdateBotAvatarResponse {
+        ok: true,
+        bot_id: id,
+        avatar_version: Some(version),
+        avatar_recipe: req.recipe,
+    }))
+}
+
+async fn delete_bot_avatar_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<UpdateBotAvatarResponse>, DaemonError> {
+    let bot_root = {
+        let bot_arc = state.get_bot(&id)?;
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.folder.root.clone()
+    };
+
+    crate::avatar::delete_avatar(&bot_root)?;
+    state.emit(DaemonEvent::BotsUpdated);
+
+    Ok(Json(UpdateBotAvatarResponse {
+        ok: true,
+        bot_id: id,
+        avatar_version: None,
+        avatar_recipe: None,
+    }))
 }
 
 const MAX_PAGE_BYTES: u64 = 1024 * 1024;
