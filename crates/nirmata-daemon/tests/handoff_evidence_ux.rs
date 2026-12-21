@@ -536,3 +536,146 @@ async fn grok_bot_chief_of_staff_strips_required_fields_formats_tool_prose_and_g
     handle.abort();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn malformed_ghost_tool_call_after_handoff_is_replaced_with_verified_worker_prose() {
+    let tmp = TempDir::new().unwrap();
+    let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
+
+    // Exact live repro: Coordinator delegates to Forge -> Forge returns clean prose ->
+    // Coordinator emits broken `{"name": "file_write", ...}` with unescaped quotes.
+    let broken_ghost_call = r#"{"name": "file_write", "arguments": {"path":"./rust_ownership.md","text":"fn main() { println!("{}", s); }"}}"#;
+    let mock = Arc::new(MockModelClient::new(vec![
+        ScriptedResponse::tool_call(
+            "tc-ho-ghost-1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Explain Rust ownership in plain text."}"#,
+        ),
+        ScriptedResponse::text("Rust ownership guarantees memory safety without a GC."),
+        ScriptedResponse::text(broken_ghost_call),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock,
+    ));
+    state
+        .load_bot_folder(&coord_dir, coord_dir.join("workspace"))
+        .unwrap();
+    state.load_bot_folder(&forge_dir, forge_ws).unwrap();
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "ask forge a question" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match turn {
+        TurnResult::Completed { reply, .. } => {
+            assert_eq!(
+                reply, "Forge: Rust ownership guarantees memory safety without a GC.",
+                "malformed ghost tool call must be replaced with Forge's verified prose"
+            );
+        }
+        other => panic!("expected TurnResult::Completed, got {other:?}"),
+    }
+
+    let coord_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !coord_session.messages.iter().any(|m| {
+            matches!(m.role, nirmata_model::Role::Assistant)
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("file_write"))
+        }),
+        "leaked ghost file_write JSON must never appear in Coordinator's transcript"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+}
+
+#[tokio::test]
+async fn non_handoff_ghost_tool_leak_suppresses_raw_json_and_self_corrects_once() {
+    let tmp = TempDir::new().unwrap();
+    let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
+
+    // On a direct non-handoff turn, Coordinator emits a broken/disallowed `file_write` JSON,
+    // receives the one-shot self-correction nudge, and replies cleanly in plain prose.
+    let broken_ghost_call =
+        r#"{"name": "file_write", "arguments": {"path":"./notes.md","text":"hello "world""}}"#;
+    let mock = Arc::new(MockModelClient::new(vec![
+        ScriptedResponse::text(broken_ghost_call),
+        ScriptedResponse::text("Here is the plain-language answer you asked for."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock,
+    ));
+    state
+        .load_bot_folder(&coord_dir, coord_dir.join("workspace"))
+        .unwrap();
+    state.load_bot_folder(&forge_dir, forge_ws).unwrap();
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "explain ownership" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match turn {
+        TurnResult::Completed { reply, .. } => {
+            assert_eq!(reply, "Here is the plain-language answer you asked for.");
+        }
+        other => panic!("expected TurnResult::Completed, got {other:?}"),
+    }
+
+    let coord_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !coord_session.messages.iter().any(|m| {
+            matches!(m.role, nirmata_model::Role::Assistant)
+                && m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("file_write"))
+        }),
+        "suppressed ghost tool-call JSON must not pollute bot.messages"
+    );
+
+    handle.abort();
+    let _ = handle.await;
+}
