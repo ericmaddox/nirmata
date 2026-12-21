@@ -249,6 +249,7 @@ pub fn build_layered_system_prompt(
             - Do not engage in conversational back-and-forth with workers; once a worker returns a verified result, stop delegating and answer the user directly.\n\
             - Always relay the worker's actual answer, observed tool output, or clarifying question clearly in plain prose.\n\
             - Default to idle once the user's request is answered; never invent unrequested file writes or extra tool calls.\n\
+            - When the user asks about a specific worker (e.g. Forge, Scout, Loom) or that worker's workspace, always call `handoff` to that worker — you cannot read another bot's workspace.\n\
             - If the user's request is underspecified (e.g. asks to message a worker without saying what to ask or do), ask the user a brief clarifying question directly.",
             worker_lines.join("\n")
         ));
@@ -1006,6 +1007,11 @@ async fn drive_agent_loop(
                         msg.content = None;
                     } else if let Some(unwrapped) = unwrap_chatter_handoff_json(content) {
                         msg.content = Some(unwrapped);
+                    } else {
+                        let cleaned = strip_stray_tool_response_tags(content);
+                        if cleaned != *content {
+                            msg.content = Some(cleaned);
+                        }
                     }
                 }
             }
@@ -1216,6 +1222,27 @@ fn deduplicate_tool_call_batch(calls: Vec<ToolCall>) -> Vec<ToolCall> {
         }
     }
     out
+}
+
+/// Strips stray `<tool_response>` / `</tool_response>` wrapper tags that Qwen/Hermes
+/// chat templates occasionally emit around final prose replies.
+fn strip_stray_tool_response_tags(text: &str) -> String {
+    let mut cur = text.trim();
+    loop {
+        let mut changed = false;
+        if let Some(rest) = cur.strip_prefix("<tool_response>") {
+            cur = rest.trim_start();
+            changed = true;
+        }
+        if let Some(rest) = cur.strip_suffix("</tool_response>") {
+            cur = rest.trim_end();
+            changed = true;
+        }
+        if !changed {
+            break;
+        }
+    }
+    cur.to_string()
 }
 
 /// Formats a bot id as a clean display name (e.g. `"forge"` -> `"Forge"`).
@@ -4001,6 +4028,8 @@ pub(crate) fn detect_raw_tool_call_summary(text: &str) -> Option<String> {
         let obj = val.as_object()?;
         if let Some(name) = obj
             .get("name")
+            .or_else(|| obj.get("function"))
+            .or_else(|| obj.get("tool"))
             .and_then(|v| v.as_str())
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -4886,6 +4915,16 @@ allowed_paths = ["{ws_escaped}"]
                 "```json\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"2026\"}}\n```"
             ),
             Some("web_search".to_string())
+        );
+        assert_eq!(
+            detect_raw_tool_call_summary(
+                "```json\n{\"function\": \"search_files\", \"arguments\": {\"query\": \"error\", \"path\": \"src\"}}\n```"
+            ),
+            Some("search_files".to_string())
+        );
+        assert_eq!(
+            strip_stray_tool_response_tags("<tool_response>\nWorkspace has 2 files.\n</tool_response>"),
+            "Workspace has 2 files."
         );
         assert_eq!(
             detect_raw_tool_call_summary(

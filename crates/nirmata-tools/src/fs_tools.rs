@@ -55,7 +55,7 @@ impl Tool for FileReadTool {
     fn spec(&self) -> ToolSpec {
         ToolSpec {
             name: "file_read".to_string(),
-            description: "Read a UTF-8 file inside allowed workspace paths, with optional 1-based inclusive line range."
+            description: "Read a UTF-8 file (with optional 1-based inclusive line range) or list entries of a directory inside allowed workspace paths."
                 .to_string(),
             risk_class: RiskClass::ReadOnly,
             parameters_schema: json!({
@@ -63,7 +63,7 @@ impl Tool for FileReadTool {
                 "properties": {
                     "path": {
                         "type": "string",
-                        "description": "Path to the file to read (workspace-relative or absolute within allowed paths)."
+                        "description": "Path to the file or directory to inspect (workspace-relative or absolute within allowed paths)."
                     },
                     "start_line": {
                         "type": "integer",
@@ -120,6 +120,65 @@ impl Tool for FileReadTool {
                     "end_line ({e}) must be >= start_line ({s})"
                 )));
             }
+        }
+
+        let meta = tokio::fs::metadata(&canonical).await?;
+        if meta.is_dir() {
+            const MAX_DIR_ENTRIES: usize = 200;
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            let mut rd = tokio::fs::read_dir(&canonical).await?;
+            while let Some(entry) = rd.next_entry().await? {
+                let name = entry.file_name().to_string_lossy().to_string();
+                let is_dir = entry
+                    .file_type()
+                    .await
+                    .map(|ft| ft.is_dir())
+                    .unwrap_or(false);
+                if is_dir {
+                    dirs.push(format!("{name}/"));
+                } else {
+                    files.push(name);
+                }
+            }
+            dirs.sort();
+            files.sort();
+            let total = dirs.len() + files.len();
+            let mut entries: Vec<String> = dirs.into_iter().chain(files).collect();
+            let truncated = entries.len() > MAX_DIR_ENTRIES;
+            if truncated {
+                entries.truncate(MAX_DIR_ENTRIES);
+            }
+            let display_path = proposal
+                .raw_args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or(".");
+            let output = if entries.is_empty() {
+                format!("Directory '{display_path}' is empty.")
+            } else {
+                let mut lines = vec![format!("Directory listing of '{display_path}':")];
+                for item in entries {
+                    lines.push(format!("- {item}"));
+                }
+                if truncated {
+                    lines.push(format!(
+                        "... ({} more entries omitted)",
+                        total.saturating_sub(MAX_DIR_ENTRIES)
+                    ));
+                }
+                lines.join("\n")
+            };
+            return Ok(ToolOutput {
+                success: true,
+                output,
+                exit_code: None,
+                changed_files: Vec::new(),
+                risk_class: RiskClass::ReadOnly,
+                screenshot_base64: None,
+            });
         }
 
         let content = tokio::fs::read_to_string(&canonical).await?;
@@ -730,5 +789,67 @@ mod tests {
             parse_optional_line(&json!({"start_line": "3"}), "start_line"),
             Err(ToolError::InvalidArguments(_))
         ));
+    }
+
+    #[tokio::test]
+    async fn file_read_on_directory_returns_sorted_listing() {
+        use std::sync::Arc;
+        use nirmata_core::BotConfig;
+        use nirmata_policy::PolicyEngine;
+        use nirmata_sandbox::FailingTestBackend;
+        use tokio::sync::watch;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(ws.join("b.txt"), "b").unwrap();
+        std::fs::write(ws.join("a.py"), "print(1)").unwrap();
+
+        let ws_escaped = serde_json::to_string(&ws.display().to_string()).unwrap();
+        let toml_str = format!(
+            r#"
+[bot]
+id = "forge"
+name = "Forge"
+role = "worker"
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:3b"
+[tools]
+enabled = ["file_read"]
+[permissions]
+profile = "workspace_writer"
+allowed_paths = [{ws_escaped}]
+"#
+        );
+        let bot_config = BotConfig::from_toml_str(&toml_str).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let ctx = ToolContext::new(
+            bot_config,
+            tmp.path().to_path_buf(),
+            ws.clone(),
+            Arc::new(PolicyEngine::new()),
+            Arc::new(FailingTestBackend::default()),
+            rx,
+        );
+
+        let proposal = ToolProposal {
+            tool_name: "file_read".to_string(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: json!({ "path": "." }),
+            is_repaired: false,
+        };
+        let out = FileReadTool.execute(&ctx, &proposal).await.unwrap();
+        assert!(out.success);
+        assert!(out.output.contains("- sub/"), "got: {}", out.output);
+        assert!(out.output.contains("- a.py"), "got: {}", out.output);
+        assert!(out.output.contains("- b.txt"), "got: {}", out.output);
+        assert!(
+            out.output.find("- sub/").unwrap() < out.output.find("- a.py").unwrap(),
+            "subdirectories should be listed before files: {}",
+            out.output
+        );
     }
 }
