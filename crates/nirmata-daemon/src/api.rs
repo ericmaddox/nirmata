@@ -884,6 +884,11 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bots/{id}/chat", post(chat_handler))
         .route("/api/bots/{id}/overnight", post(overnight_handler))
         .route("/api/bots/{id}/session", get(session_handler))
+        .route("/api/bots/{id}/pages", get(list_bot_pages_handler))
+        .route(
+            "/api/bots/{id}/pages/content",
+            get(get_bot_page_content_handler),
+        )
         .route("/api/team/session", get(team_session_handler))
         .route("/api/team/chat", post(team_chat_handler))
         .route("/api/team/reset", post(team_reset_handler))
@@ -2225,4 +2230,236 @@ async fn team_reset_handler(
     state.team_room.reset()?;
     state.emit(DaemonEvent::TeamRoomReset);
     Ok(Json(TeamResetResponse { reset: true }))
+}
+
+const MAX_PAGE_BYTES: u64 = 1024 * 1024;
+const MAX_PAGES_LIST: usize = 100;
+const MAX_PAGES_DEPTH: usize = 4;
+
+/// Metadata for a single workspace artifact surfaced in the **Pages** viewer.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotPageEntry {
+    /// Workspace-relative POSIX path.
+    pub path: String,
+    /// Lowercased file extension (`md`, `html`, `svg`, `json`, `txt`, `py`).
+    pub kind: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Last modification timestamp in UNIX epoch milliseconds.
+    pub modified_ms: u64,
+}
+
+/// Response returned by `GET /api/bots/{id}/pages`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotPagesResponse {
+    /// Bot identifier.
+    pub bot_id: String,
+    /// Workspace artifacts sorted newest-first.
+    pub pages: Vec<BotPageEntry>,
+}
+
+/// Query string for `GET /api/bots/{id}/pages/content`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct PageContentQuery {
+    /// Workspace-relative path of the artifact to read.
+    pub path: String,
+}
+
+/// Response returned by `GET /api/bots/{id}/pages/content`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BotPageContentResponse {
+    /// Bot identifier.
+    pub bot_id: String,
+    /// Workspace-relative POSIX path.
+    pub path: String,
+    /// Lowercased file extension (`md`, `html`, `svg`, `json`, `txt`, `py`).
+    pub kind: String,
+    /// File size in bytes.
+    pub size_bytes: u64,
+    /// Hex-encoded SHA-256 digest of the file contents.
+    pub sha256: String,
+    /// UTF-8 file contents (bounded to 1 MiB).
+    pub content: String,
+}
+
+fn page_kind_for_path(path: &std::path::Path) -> Option<&'static str> {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("md") | Some("markdown") => Some("md"),
+        Some("html") | Some("htm") => Some("html"),
+        Some("svg") => Some("svg"),
+        Some("json") => Some("json"),
+        Some("txt") => Some("txt"),
+        Some("py") => Some("py"),
+        _ => None,
+    }
+}
+
+fn collect_workspace_pages(
+    root: &std::path::Path,
+    dir: &std::path::Path,
+    depth: usize,
+    out: &mut Vec<BotPageEntry>,
+) {
+    if depth > MAX_PAGES_DEPTH || out.len() >= MAX_PAGES_LIST {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_PAGES_LIST {
+            break;
+        }
+        let path = entry.path();
+        let file_name = entry.file_name();
+        let name = file_name.to_string_lossy();
+        if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
+            continue;
+        }
+        let Ok(meta) = entry.metadata() else {
+            continue;
+        };
+        if meta.is_dir() {
+            collect_workspace_pages(root, &path, depth + 1, out);
+        } else if meta.is_file() {
+            if let Some(kind) = page_kind_for_path(&path) {
+                if let Ok(rel) = path.strip_prefix(root) {
+                    let rel_posix = rel.to_string_lossy().replace('\\', "/");
+                    let modified_ms = meta
+                        .modified()
+                        .ok()
+                        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                        .map(|d| d.as_millis() as u64)
+                        .unwrap_or(0);
+                    out.push(BotPageEntry {
+                        path: rel_posix,
+                        kind: kind.to_string(),
+                        size_bytes: meta.len(),
+                        modified_ms,
+                    });
+                }
+            }
+        }
+    }
+}
+
+fn resolve_workspace_page_path(
+    workspace_root: &std::path::Path,
+    raw_rel: &str,
+) -> Result<(std::path::PathBuf, String), DaemonError> {
+    let trimmed = raw_rel.trim();
+    if trimmed.is_empty() {
+        return Err(DaemonError::InvalidRequest("path must not be empty".to_string()));
+    }
+    let rel = std::path::Path::new(trimmed);
+    if rel.is_absolute()
+        || rel
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+    {
+        return Err(DaemonError::InvalidRequest(format!(
+            "page path '{trimmed}' must be workspace-relative without '..'"
+        )));
+    }
+    let canon_root = std::fs::canonicalize(workspace_root).map_err(|_| {
+        DaemonError::InvalidRequest("bot workspace directory does not exist".to_string())
+    })?;
+    let canon_target = std::fs::canonicalize(canon_root.join(rel)).map_err(|_| {
+        DaemonError::InvalidRequest(format!("page '{trimmed}' not found in workspace"))
+    })?;
+    if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
+        return Err(DaemonError::InvalidRequest(format!(
+            "page path '{trimmed}' escapes workspace boundary or is not a file"
+        )));
+    }
+    let normalized = canon_target
+        .strip_prefix(&canon_root)
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| trimmed.to_string());
+    Ok((canon_target, normalized))
+}
+
+async fn list_bot_pages_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+) -> Result<Json<BotPagesResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let workspace_root = bot_arc
+        .lock()
+        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?
+        .workspace_root
+        .clone();
+    let mut pages = Vec::new();
+    if workspace_root.is_dir() {
+        collect_workspace_pages(&workspace_root, &workspace_root, 0, &mut pages);
+    }
+    pages.sort_by(|a, b| b.modified_ms.cmp(&a.modified_ms).then_with(|| a.path.cmp(&b.path)));
+    Ok(Json(BotPagesResponse { bot_id: id, pages }))
+}
+
+async fn get_bot_page_content_handler(
+    State(state): State<Arc<DaemonState>>,
+    Path(id): Path<String>,
+    Query(query): Query<PageContentQuery>,
+) -> Result<Json<BotPageContentResponse>, DaemonError> {
+    let bot_arc = state.get_bot(&id)?;
+    let workspace_root = bot_arc
+        .lock()
+        .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?
+        .workspace_root
+        .clone();
+    let (canon_target, normalized_path) =
+        resolve_workspace_page_path(&workspace_root, &query.path)?;
+    let meta = std::fs::metadata(&canon_target)?;
+    if meta.len() > MAX_PAGE_BYTES {
+        return Err(DaemonError::InvalidRequest(format!(
+            "page '{normalized_path}' exceeds 1 MiB preview limit"
+        )));
+    }
+    let bytes = std::fs::read(&canon_target)?;
+    let content = String::from_utf8(bytes.clone()).map_err(|_| {
+        DaemonError::InvalidRequest(format!("page '{normalized_path}' is not valid UTF-8"))
+    })?;
+    let kind = page_kind_for_path(&canon_target)
+        .unwrap_or("txt")
+        .to_string();
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(&bytes);
+    let sha256 = hex::encode(hasher.finalize());
+    Ok(Json(BotPageContentResponse {
+        bot_id: id,
+        path: normalized_path,
+        kind,
+        size_bytes: meta.len(),
+        sha256,
+        content,
+    }))
+}
+
+#[cfg(test)]
+mod pages_tests {
+    use super::*;
+
+    #[test]
+    fn resolve_workspace_page_path_blocks_traversal_and_allows_valid_file() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(ws.join("reports")).unwrap();
+        std::fs::write(ws.join("reports/summary.md"), "# ok").unwrap();
+        std::fs::write(tmp.path().join("secret.txt"), "nope").unwrap();
+
+        let (resolved, norm) = resolve_workspace_page_path(&ws, "reports/summary.md").unwrap();
+        assert_eq!(norm, "reports/summary.md");
+        assert!(resolved.is_file());
+
+        assert!(resolve_workspace_page_path(&ws, "../secret.txt").is_err());
+        assert!(resolve_workspace_page_path(&ws, "/etc/passwd").is_err());
+        assert!(resolve_workspace_page_path(&ws, "").is_err());
+    }
 }

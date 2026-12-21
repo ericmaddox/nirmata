@@ -1199,6 +1199,15 @@ export function App() {
           onCreateSnapshot={handleCreateSnapshot}
           onRollbackSnapshot={handleRollbackSnapshot}
           onExportTapeEval={handleExportTapeEval}
+          onListPages={(botId) => api.getBotPages(botId)}
+          onGetPageContent={(botId, path) => api.getBotPageContent(botId, path)}
+          onAskAboutPage={(path) => {
+            setTeamRoomOpen(false);
+            setComposerDraft((prev) => ({
+              text: `Please review '${path}' in your workspace and summarize its key points.`,
+              seq: (prev?.seq ?? 0) + 1,
+            }));
+          }}
         />
       </div>
     </div>
