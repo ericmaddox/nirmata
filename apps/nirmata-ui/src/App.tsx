@@ -9,6 +9,7 @@ import {
 import { CenterChat } from "./components/CenterChat";
 import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
+import { TeamRoom } from "./components/TeamRoom";
 import { TopBar } from "./components/TopBar";
 import type {
   BotMcpResponse,
@@ -35,6 +36,7 @@ import type {
   ProviderKind,
   ProvidersStatusResponse,
   RollbackSnapshotResponse,
+  TeamRoomMessage,
   UpdateBotModelRequest,
   UpdateBotModelResponse,
 } from "./types";
@@ -98,6 +100,9 @@ export function App() {
   const [createDrawerOpen, setCreateDrawerOpen] = useState(false);
   const [modelDrawerOpen, setModelDrawerOpen] = useState(false);
   const [mcpDrawerOpen, setMcpDrawerOpen] = useState(false);
+  const [teamRoomOpen, setTeamRoomOpen] = useState(false);
+  const [teamMessages, setTeamMessages] = useState<TeamRoomMessage[]>([]);
+  const [teamSending, setTeamSending] = useState(false);
   const [composerDraft, setComposerDraft] = useState<{
     text: string;
     seq: number;
@@ -186,8 +191,13 @@ export function App() {
 
     const work = (async () => {
       try {
-        const [h, botList] = await Promise.all([api.getHealth(), api.listBots()]);
+        const [h, botList, teamRes] = await Promise.all([
+          api.getHealth(),
+          api.listBots(),
+          api.getTeamSession().catch(() => ({ messages: [] as TeamRoomMessage[] })),
+        ]);
         setHealth(h);
+        setTeamMessages(teamRes.messages);
         setBots(botList);
         setErrorMessage(null);
 
@@ -443,6 +453,18 @@ export function App() {
               },
             };
           });
+          break;
+        }
+        case "team_message_added": {
+          setTeamMessages((prev) =>
+            prev.some((m) => m.id === event.message.id)
+              ? prev
+              : [...prev, event.message],
+          );
+          break;
+        }
+        case "team_room_reset": {
+          setTeamMessages([]);
           break;
         }
       }
@@ -1019,9 +1041,14 @@ export function App() {
         <LeftRoster
           bots={bots}
           selectedBotId={selectedBotId}
+          teamRoomOpen={teamRoomOpen}
+          onSelectTeamRoom={() => setTeamRoomOpen(true)}
           workbench={activeSession?.workbench ?? null}
           createDrawerOpen={createDrawerOpen}
-          onSelectBot={setSelectedBotId}
+          onSelectBot={(id) => {
+            setTeamRoomOpen(false);
+            setSelectedBotId(id);
+          }}
           onToggleCreateDrawer={() => {
             setCreateDrawerOpen((prev) => {
               const next = !prev;
@@ -1040,6 +1067,53 @@ export function App() {
           resettingBotId={resettingBotId}
         />
 
+        {teamRoomOpen ? (
+          <TeamRoom
+            bots={bots}
+            messages={teamMessages}
+            sending={teamSending}
+            errorMessage={errorMessage}
+            onDismissError={() => setErrorMessage(null)}
+            onOpenBot={(botId) => {
+              setTeamRoomOpen(false);
+              setSelectedBotId(botId);
+            }}
+            onReset={() => {
+              void api
+                .resetTeamRoom()
+                .then(() => setTeamMessages([]))
+                .catch((err) =>
+                  setErrorMessage(
+                    `Failed to reset Team Room: ${err instanceof Error ? err.message : String(err)}`,
+                  ),
+                );
+            }}
+            onSendMessage={(message) => {
+              setTeamSending(true);
+              setErrorMessage(null);
+              void api
+                .sendTeamChat(message)
+                .then((res) => {
+                  setTeamMessages((prev) => {
+                    const seen = new Set(prev.map((m) => m.id));
+                    const next = [...prev];
+                    for (const msg of res.messages) {
+                      if (!seen.has(msg.id)) {
+                        next.push(msg);
+                      }
+                    }
+                    return next;
+                  });
+                })
+                .catch((err) =>
+                  setErrorMessage(
+                    `Team Room error: ${err instanceof Error ? err.message : String(err)}`,
+                  ),
+                )
+                .finally(() => setTeamSending(false));
+            }}
+          />
+        ) : (
         <CenterChat
           bot={activeBot}
           bots={bots}
@@ -1090,6 +1164,7 @@ export function App() {
           onRunOvernight={handleRunOvernight}
           onDispatchHandoff={handleDispatchHandoff}
         />
+        )}
 
         <RightWorkbench
           botId={selectedBotId}
