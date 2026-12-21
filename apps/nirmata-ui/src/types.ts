@@ -110,6 +110,27 @@ export interface UpdateBotModelResponse {
   budget: ModelBudgetConfig;
 }
 
+export interface BotAvatarRecipe {
+  shape: string;
+  eyes: string;
+  mouth: string;
+  accessory: string;
+  color: string;
+  backdrop: string;
+}
+
+export interface UpdateBotAvatarRequest {
+  png_base64: string;
+  recipe?: BotAvatarRecipe | null;
+}
+
+export interface UpdateBotAvatarResponse {
+  ok: boolean;
+  bot_id: string;
+  avatar_version?: string | null;
+  avatar_recipe?: BotAvatarRecipe | null;
+}
+
 export interface BotSummary {
   id: string;
   name: string;
@@ -125,6 +146,8 @@ export interface BotSummary {
   daily_action_cap: number;
   taint_state: TaintState;
   approval_mode?: ApprovalMode;
+  avatar_version?: string | null;
+  avatar_recipe?: BotAvatarRecipe | null;
 }
 
 export interface CreateBotRequest {

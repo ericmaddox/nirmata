@@ -3,6 +3,7 @@
 pub mod advisory_gate;
 pub mod agent_loop;
 pub mod api;
+pub mod avatar;
 pub mod error;
 pub mod onboarding;
 pub mod openapi_import;
@@ -36,7 +37,13 @@ pub use api::{
     ProviderStatusEntry, ProvidersStatusResponse, ReplayRequest, RollbackSnapshotResponse,
     SearchMemoryQuery, SetProviderKeyRequest, TeamChatResponse, TeamResetResponse,
     TeamSessionResponse, ToggleScheduleRequest, ToggleSkillRequest,
-    ToggleSkillResponse, UpdateBotModelRequest, UpdateBotModelResponse,
+    ToggleSkillResponse, UpdateBotAvatarRequest, UpdateBotAvatarResponse, UpdateBotModelRequest,
+    UpdateBotModelResponse,
+};
+pub use avatar::{
+    avatar_png_path, avatar_recipe_path, decode_png_base64, delete_avatar, read_avatar_metadata,
+    read_avatar_png, validate_avatar_png, write_avatar_atomic, BotAvatarRecipe,
+    AVATAR_PNG_FILENAME, AVATAR_RECIPE_FILENAME, MAX_AVATAR_DIMENSION, MAX_AVATAR_PNG_BYTES,
 };
 pub use error::DaemonError;
 pub use openapi_import::{

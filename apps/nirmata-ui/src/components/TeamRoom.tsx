@@ -9,6 +9,7 @@ import {
   X,
 } from "lucide-react";
 import type { BotSummary, TeamRoomMessage } from "../types";
+import { BotAvatar } from "./BotAvatar";
 import { FormattedMessageContent } from "./CenterChat";
 
 interface TeamRoomProps {
@@ -16,6 +17,7 @@ interface TeamRoomProps {
   messages: TeamRoomMessage[];
   sending: boolean;
   errorMessage: string | null;
+  daemonUrl?: string;
   drawers?: ReactNode;
   onDismissError: () => void;
   onSendMessage: (message: string) => void;
@@ -46,13 +48,6 @@ function botToneClass(botId?: string | null): string {
     tone = BOT_TONES[hash % BOT_TONES.length];
   }
   return `team-tone-${tone}`;
-}
-
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  if (parts.length === 1) return parts[0].slice(0, 1).toUpperCase();
-  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
 /** Finds the active `@query` mention immediately preceding the textarea cursor. */
@@ -95,12 +90,17 @@ export function TeamRoom({
   messages,
   sending,
   errorMessage,
+  daemonUrl,
   drawers,
   onDismissError,
   onSendMessage,
   onReset,
   onOpenBot,
 }: TeamRoomProps) {
+  const botById = useMemo(
+    () => new Map(bots.map((b) => [b.id.toLowerCase(), b])),
+    [bots],
+  );
   const [draft, setDraft] = useState("");
   const [cursor, setCursor] = useState(0);
   const [activeIdx, setActiveIdx] = useState(0);
@@ -256,6 +256,7 @@ export function TeamRoom({
               }
 
               const toneId = msg.evidence_bot_id ?? msg.sender;
+              const matchedBot = botById.get(toneId.toLowerCase());
 
               return (
                 <article
@@ -265,14 +266,23 @@ export function TeamRoom({
                   }`}
                 >
                   <div className="team-msg-meta">
-                    <span
-                      className={`team-msg-avatar mono ${
-                        isError ? "team-tone-error" : botToneClass(toneId)
-                      }`}
-                      aria-hidden="true"
-                    >
-                      {getInitials(msg.sender_name)}
-                    </span>
+                    {isError ? (
+                      <span
+                        className="team-msg-avatar mono team-tone-error"
+                        aria-hidden="true"
+                      >
+                        !
+                      </span>
+                    ) : (
+                      <BotAvatar
+                        botId={matchedBot?.id ?? toneId}
+                        botName={matchedBot?.name ?? msg.sender_name}
+                        avatarVersion={matchedBot?.avatar_version}
+                        avatarRecipe={matchedBot?.avatar_recipe}
+                        daemonUrl={daemonUrl}
+                        size={20}
+                      />
+                    )}
                     <span className="team-msg-sender">{msg.sender_name}</span>
                     {msg.evidence_bot_id && (
                       <button
@@ -344,12 +354,14 @@ export function TeamRoom({
                     insertMention(bot.id);
                   }}
                 >
-                  <span
-                    className={`team-msg-avatar mono ${botToneClass(bot.id)}`}
-                    aria-hidden="true"
-                  >
-                    {getInitials(bot.name)}
-                  </span>
+                  <BotAvatar
+                    botId={bot.id}
+                    botName={bot.name}
+                    avatarVersion={bot.avatar_version}
+                    avatarRecipe={bot.avatar_recipe}
+                    daemonUrl={daemonUrl}
+                    size={22}
+                  />
                   <span className="mention-option-main">
                     <span className="mention-option-top">
                       <span className="mention-option-handle mono">

@@ -39,6 +39,7 @@ import type {
 } from "../types";
 import { copyToClipboard, formatDisplayPath, generateUuid } from "../utils";
 import { ApprovalCard } from "./ApprovalCard";
+import { BotAvatar } from "./BotAvatar";
 import { CreateAgentDrawer } from "./CreateAgentDrawer";
 import { McpDrawer } from "./McpDrawer";
 import { ModelRoutingDrawer } from "./ModelRoutingDrawer";
@@ -69,6 +70,8 @@ interface CenterChatProps {
   morningReport: MorningReport | null;
   handoffResult: HandoffRequest | null;
   errorMessage: string | null;
+  daemonUrl?: string;
+  onEditBotAvatar?: (bot: BotSummary) => void;
   onCloseCreateDrawer: () => void;
   onCloseModelDrawer: () => void;
   onCloseMcpDrawer: () => void;
@@ -309,6 +312,8 @@ export function CenterChat({
   handoffResult,
   errorMessage,
   streamingReply,
+  daemonUrl,
+  onEditBotAvatar,
   onCloseCreateDrawer,
   onCloseModelDrawer,
   onCloseMcpDrawer,
@@ -507,6 +512,15 @@ export function CenterChat({
         {bot ? (
           <>
             <div className="chat-header-left">
+              <BotAvatar
+                botId={bot.id}
+                botName={bot.name}
+                avatarVersion={bot.avatar_version}
+                avatarRecipe={bot.avatar_recipe}
+                daemonUrl={daemonUrl}
+                size={22}
+                onEdit={onEditBotAvatar ? () => onEditBotAvatar(bot) : undefined}
+              />
               <h1 className="chat-bot-name">{bot.name}</h1>
               {bot.role === "lead" && (
                 <span className="chat-header-role mono">Lead</span>
@@ -891,6 +905,21 @@ export function CenterChat({
                 !morningReport &&
                 !handoffResult && (
                   <div className="transcript-empty">
+                    <div className="transcript-empty-avatar">
+                      <BotAvatar
+                        botId={bot.id}
+                        botName={bot.name}
+                        avatarVersion={bot.avatar_version}
+                        avatarRecipe={bot.avatar_recipe}
+                        daemonUrl={daemonUrl}
+                        size={48}
+                        onEdit={
+                          onEditBotAvatar
+                            ? () => onEditBotAvatar(bot)
+                            : undefined
+                        }
+                      />
+                    </div>
                     <div className="transcript-empty-heading">{bot.name}</div>
                     <div className="wb-empty-sub">
                       {bot.description || "Session ready."} ·{" "}

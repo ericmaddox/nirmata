@@ -9,6 +9,7 @@ import {
   SlidersHorizontal,
 } from "lucide-react";
 import { daemonToken } from "../api";
+import { BotAvatar } from "./BotAvatar";
 import type {
   BotSummary,
   ConnectionState,
@@ -276,6 +277,14 @@ export function TopBar({
             className="topbar-active-context"
             title={`${activeBot.name} · ${activeBot.provider ?? "ollama"}/${activeBot.model}`}
           >
+            <BotAvatar
+              botId={activeBot.id}
+              botName={activeBot.name}
+              avatarVersion={activeBot.avatar_version}
+              avatarRecipe={activeBot.avatar_recipe}
+              daemonUrl={daemonUrl}
+              size={16}
+            />
             <span className="topbar-bot-name">{activeBot.name}</span>
             <span className="topbar-sep" aria-hidden="true">
               ·

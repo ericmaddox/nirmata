@@ -1,5 +1,6 @@
 import { Loader2, OctagonX, Plus, RotateCcw, ShieldAlert, Users } from "lucide-react";
 import type { BotSummary, WorkbenchState } from "../types";
+import { BotAvatar } from "./BotAvatar";
 
 interface LeftRosterProps {
   bots: BotSummary[];
@@ -8,7 +9,9 @@ interface LeftRosterProps {
   onSelectTeamRoom: () => void;
   workbench: WorkbenchState | null;
   createDrawerOpen: boolean;
+  daemonUrl?: string;
   onSelectBot: (botId: string) => void;
+  onEditBotAvatar?: (bot: BotSummary) => void;
   onToggleCreateDrawer: () => void;
   onKillBot: (botId: string) => void;
   onReviveBot: (botId: string) => void;
@@ -16,13 +19,6 @@ interface LeftRosterProps {
   togglingSkillKey: string | null;
   killingBotId: string | null;
   resettingBotId: string | null;
-}
-
-function getInitials(name: string): string {
-  const parts = name.trim().split(/\s+/).filter(Boolean);
-  if (parts.length === 0) return "?";
-  if (parts.length === 1) return parts[0].slice(0, 1).toUpperCase();
-  return `${parts[0][0]}${parts[1][0]}`.toUpperCase();
 }
 
 function formatStatusLabel(status: BotSummary["status"]): string {
@@ -41,7 +37,9 @@ export function LeftRoster({
   onSelectTeamRoom,
   workbench,
   createDrawerOpen,
+  daemonUrl,
   onSelectBot,
+  onEditBotAvatar,
   onToggleCreateDrawer,
   onKillBot,
   onReviveBot,
@@ -135,16 +133,28 @@ export function LeftRoster({
                     isKilled ? "bot-item-killed" : ""
                   }`}
                 >
+                  <div
+                    className="bot-item-avatar"
+                    onClick={() => onSelectBot(bot.id)}
+                  >
+                    <BotAvatar
+                      botId={bot.id}
+                      botName={bot.name}
+                      avatarVersion={bot.avatar_version}
+                      avatarRecipe={bot.avatar_recipe}
+                      daemonUrl={daemonUrl}
+                      size={30}
+                      onEdit={
+                        onEditBotAvatar ? () => onEditBotAvatar(bot) : undefined
+                      }
+                    />
+                  </div>
                   <button
                     type="button"
                     className="bot-select-btn"
                     onClick={() => onSelectBot(bot.id)}
                     aria-current={isSelected ? "true" : undefined}
                   >
-                    <div className="bot-monogram" aria-hidden="true">
-                      {getInitials(bot.name)}
-                    </div>
-
                     <div className="bot-meta">
                       <div className="bot-name-row">
                         <span className="bot-name">{bot.name}</span>
