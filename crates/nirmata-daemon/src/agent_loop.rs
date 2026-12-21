@@ -366,7 +366,17 @@ pub async fn run_bot_turn(
     bot_id: &str,
     user_message: &str,
 ) -> Result<TurnResult, DaemonError> {
-    run_scoped_bot_turn(state, bot_id, user_message, None, None, false, false, None).await
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, false, false, None, false).await
+}
+
+/// Executes a turn pinned to [`crate::state::ApprovalMode::Ask`] regardless of the bot's
+/// configured approval mode (used for untrusted external triggers such as webhooks).
+pub async fn run_bot_turn_pinned_ask(
+    state: Arc<DaemonState>,
+    bot_id: &str,
+    user_message: &str,
+) -> Result<TurnResult, DaemonError> {
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, false, false, None, true).await
 }
 
 /// Executes a single autonomous overnight turn on `bot_id`.
@@ -380,7 +390,7 @@ pub(crate) async fn run_overnight_turn(
     bot_id: &str,
     user_message: &str,
 ) -> Result<TurnResult, DaemonError> {
-    run_scoped_bot_turn(state, bot_id, user_message, None, None, true, false, None).await
+    run_scoped_bot_turn(state, bot_id, user_message, None, None, true, false, None, false).await
 }
 
 /// Maximum steps permitted for a single delegated worker handoff turn so small local models
@@ -410,6 +420,7 @@ async fn run_scoped_bot_turn(
     overnight_mode: bool,
     is_delegated: bool,
     delegated_turbo_from: Option<String>,
+    force_ask: bool,
 ) -> Result<TurnResult, DaemonError> {
     if state.is_global_killed() {
         return Err(DaemonError::BotKilled(
@@ -479,6 +490,7 @@ async fn run_scoped_bot_turn(
         is_delegated,
         message_start_idx,
         delegated_turbo_from,
+        force_ask,
     )
     .await;
     state.persist_bot_session(bot_id);
@@ -725,6 +737,7 @@ pub async fn resolve_approval(
         record.is_delegated,
         record.message_start_idx,
         record.delegated_turbo_from,
+        false,
     )
     .await;
     state.persist_bot_session(&bot_id);
@@ -746,6 +759,7 @@ async fn drive_agent_loop(
     is_delegated: bool,
     message_start_idx: Option<usize>,
     delegated_turbo_from: Option<String>,
+    force_ask: bool,
 ) -> Result<TurnResult, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
     let mut nudged_missing_tool = false;
@@ -779,6 +793,7 @@ async fn drive_agent_loop(
                 is_delegated,
                 message_start_idx,
                 delegated_turbo_from.as_deref(),
+                force_ask,
             )
             .await?
             {
@@ -1174,6 +1189,7 @@ async fn drive_agent_loop(
             is_delegated,
             message_start_idx,
             delegated_turbo_from.as_deref(),
+            force_ask,
         )
         .await?
         {
@@ -1582,6 +1598,7 @@ async fn process_tool_calls(
     is_delegated: bool,
     message_start_idx: Option<usize>,
     delegated_turbo_from: Option<&str>,
+    force_ask: bool,
 ) -> Result<Option<TurnResult>, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
     let secrets = state.redaction_secrets_snapshot();
@@ -2258,11 +2275,12 @@ async fn process_tool_calls(
                     continue;
                 }
 
-                // Taint-escalated and JSON-repaired calls MUST always prompt for explicit
-                // human approval across all modes (Turbo, Auto, allow_rules, overnight).
-                let auto_approve_mode: Option<&'static str> = if is_tainted || was_repaired {
-                    None
-                } else if rule_override == Some(true) {
+                // Forced-Ask (webhooks), taint-escalated, and JSON-repaired calls MUST always
+                // prompt for explicit human approval across all modes.
+                let auto_approve_mode: Option<&'static str> =
+                    if force_ask || is_tainted || was_repaired {
+                        None
+                    } else if rule_override == Some(true) {
                     Some("allow_rule")
                 } else if !overnight_mode
                     && (delegated_turbo_from.is_some()
@@ -3787,6 +3805,7 @@ async fn execute_handoff_with_card(
         false,
         true,
         delegated_turbo_from,
+        false,
     )
     .await;
 

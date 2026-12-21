@@ -36,7 +36,9 @@ use tokio::task::JoinHandle;
 use tower_http::cors::{AllowOrigin, CorsLayer};
 use uuid::Uuid;
 
-use crate::agent_loop::{execute_handoff, resolve_approval, run_bot_turn, TurnResult};
+use crate::agent_loop::{
+    execute_handoff, resolve_approval, run_bot_turn, run_bot_turn_pinned_ask, TurnResult,
+};
 use crate::error::DaemonError;
 use crate::overnight::{MorningReport, OvernightSession};
 use crate::replay::{
@@ -752,6 +754,18 @@ async fn auth_middleware(
         return Ok(next.run(req).await);
     };
     if req.uri().path() == "/api/health" {
+        return Ok(next.run(req).await);
+    }
+    // External webhook triggers authenticate via their own per-routine webhook secret
+    // (constant-time SHA-256 verified inside `trigger_webhook_handler`) rather than the
+    // global daemon bearer token.
+    if req.method() == axum::http::Method::POST
+        && req
+            .uri()
+            .path()
+            .strip_prefix("/api/webhooks/")
+            .is_some_and(|rest| !rest.is_empty() && !rest.contains('/'))
+    {
         return Ok(next.run(req).await);
     }
     let header_token = req
@@ -2065,7 +2079,8 @@ async fn list_schedules_handler(
     {
         schedules.retain(|s| s.bot_id == bot_id);
     }
-    Ok(Json(schedules))
+    let redacted: Vec<BotSchedule> = schedules.iter().map(BotSchedule::redacted_for_api).collect();
+    Ok(Json(redacted))
 }
 
 async fn toggle_schedule_handler(
@@ -2075,7 +2090,7 @@ async fn toggle_schedule_handler(
 ) -> Result<Json<BotSchedule>, DaemonError> {
     let req: ToggleScheduleRequest = parse_optional_json(&body)?;
     let updated = state.scheduler.toggle_schedule(&id, req.enabled)?;
-    Ok(Json(updated))
+    Ok(Json(updated.redacted_for_api()))
 }
 
 async fn reset_schedule_handler(
@@ -2083,7 +2098,7 @@ async fn reset_schedule_handler(
     Path(id): Path<String>,
 ) -> Result<Json<BotSchedule>, DaemonError> {
     let updated = state.scheduler.reset_auto_pause(&id)?;
-    Ok(Json(updated))
+    Ok(Json(updated.redacted_for_api()))
 }
 
 async fn delete_schedule_handler(
@@ -2094,12 +2109,34 @@ async fn delete_schedule_handler(
     Ok(Json(DeleteScheduleResponse { deleted: id }))
 }
 
+/// Response returned by `POST /api/schedules`.
+///
+/// For webhook routines, `webhook_secret` is returned **once** at creation time and never
+/// stored in plaintext or returned again; `webhook_secret_sha256` is always omitted.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CreateScheduleResponse {
+    /// Created schedule metadata (with `webhook_secret_sha256` stripped).
+    #[serde(flatten)]
+    pub schedule: BotSchedule,
+    /// One-time plaintext webhook secret returned only when `trigger == webhook`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_secret: Option<String>,
+}
+
 async fn create_schedule_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<CreateScheduleRequest>,
-) -> Result<Json<BotSchedule>, DaemonError> {
+) -> Result<Json<CreateScheduleResponse>, DaemonError> {
     // Verify target bot exists before registering schedule (fail-closed).
     let _ = state.get_bot(&req.bot_id)?;
+    let (plaintext_secret, secret_sha256) =
+        if req.trigger == crate::scheduler::ScheduleTrigger::Webhook {
+            let (plain, hash) = crate::scheduler::generate_webhook_secret();
+            let _ = state.register_redaction_secret(&plain);
+            (Some(plain), Some(hash))
+        } else {
+            (None, None)
+        };
     let schedule = BotSchedule {
         id: req
             .id
@@ -2115,15 +2152,14 @@ async fn create_schedule_handler(
         auto_paused: false,
         last_run_utc: None,
         trigger: req.trigger,
-        webhook_secret_sha256: if req.trigger == crate::scheduler::ScheduleTrigger::Webhook {
-            Some(crate::scheduler::generate_webhook_secret().1)
-        } else {
-            None
-        },
+        webhook_secret_sha256: secret_sha256,
         run_history: Vec::new(),
     };
     let created = state.scheduler.add_schedule(schedule)?;
-    Ok(Json(created))
+    Ok(Json(CreateScheduleResponse {
+        schedule: created.redacted_for_api(),
+        webhook_secret: plaintext_secret,
+    }))
 }
 
 async fn providers_status_handler(
@@ -2511,6 +2547,7 @@ async fn preview_openapi_handler(
 }
 
 const MAX_WEBHOOK_PAYLOAD_BYTES: usize = 64 * 1024;
+const MAX_WEBHOOK_TIMESTAMP_SKEW_SECS: i64 = 300;
 
 async fn trigger_webhook_handler(
     State(state): State<Arc<DaemonState>>,
@@ -2518,40 +2555,83 @@ async fn trigger_webhook_handler(
     headers: axum::http::HeaderMap,
     body: Bytes,
 ) -> Result<Json<TurnResult>, DaemonError> {
-    let sched = state
-        .scheduler
-        .get_schedule(&id)?
-        .ok_or_else(|| DaemonError::ScheduleNotFound(id.clone()))?;
-    if !sched.enabled || sched.auto_paused {
-        return Err(DaemonError::InvalidRequest(format!(
-            "routine '{id}' is disabled or auto-paused"
-        )));
-    }
-    if sched.trigger != crate::scheduler::ScheduleTrigger::Webhook {
-        return Err(DaemonError::InvalidRequest(format!(
-            "routine '{id}' is not configured as a webhook trigger"
-        )));
-    }
     let provided_secret = headers
         .get("x-webhook-secret")
+        .or_else(|| headers.get("x-nirmata-webhook-secret"))
         .and_then(|v| v.to_str().ok())
         .or_else(|| {
             headers
                 .get(axum::http::header::AUTHORIZATION)
                 .and_then(|v| v.to_str().ok())
-                .and_then(|v| v.strip_prefix("Bearer "))
+                .and_then(extract_bearer_header)
         })
         .unwrap_or("");
-    if !sched.verify_webhook_secret(provided_secret) {
-        return Err(DaemonError::InvalidRequest(
-            "unauthorized: invalid or missing webhook secret".to_string(),
+
+    // Constant-time anti-enumeration auth check: missing routine, non-webhook routine,
+    // disabled/paused routine, or wrong/missing secret ALL return an identical 401.
+    let sched_opt = state.scheduler.get_schedule(&id)?;
+    let authorized_sched = match sched_opt {
+        Some(sched)
+            if sched.trigger == crate::scheduler::ScheduleTrigger::Webhook
+                && sched.enabled
+                && !sched.auto_paused =>
+        {
+            if sched.verify_webhook_secret(provided_secret) {
+                Some(sched)
+            } else {
+                None
+            }
+        }
+        _ => {
+            let _ = crate::scheduler::dummy_verify_webhook_secret(provided_secret);
+            None
+        }
+    };
+    let Some(sched) = authorized_sched else {
+        return Err(DaemonError::Unauthorized(
+            "invalid webhook credentials".to_string(),
         ));
-    }
+    };
+
     if body.len() > MAX_WEBHOOK_PAYLOAD_BYTES {
         return Err(DaemonError::InvalidRequest(
             "webhook payload exceeds 64 KiB limit".to_string(),
         ));
     }
+
+    // Optional timestamp skew check (rejects stale/future replays if header is present).
+    if let Some(raw_ts) = headers
+        .get("x-webhook-timestamp")
+        .or_else(|| headers.get("x-nirmata-webhook-timestamp"))
+        .and_then(|v| v.to_str().ok())
+    {
+        let ts: i64 = raw_ts
+            .trim()
+            .parse()
+            .map_err(|_| DaemonError::Unauthorized("invalid webhook timestamp".to_string()))?;
+        let now = chrono::Utc::now().timestamp();
+        if (now - ts).abs() > MAX_WEBHOOK_TIMESTAMP_SKEW_SECS {
+            return Err(DaemonError::Unauthorized(
+                "webhook timestamp outside allowed skew window".to_string(),
+            ));
+        }
+    }
+
+    // Replay protection + per-routine rate limit + concurrency lease.
+    let replay_key = headers
+        .get("x-webhook-nonce")
+        .or_else(|| headers.get("x-nirmata-webhook-nonce"))
+        .or_else(|| headers.get("idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|n| format!("nonce:{n}"))
+        .unwrap_or_else(|| {
+            use sha2::{Digest, Sha256};
+            format!("body:{}", hex::encode(Sha256::digest(&body)))
+        });
+    let _lease = state.webhook_guard.acquire(&id, &replay_key)?;
+
     let payload_text = String::from_utf8_lossy(&body).trim().to_string();
 
     // Mark the target bot session tainted: external webhook payloads are untrusted input
@@ -2571,7 +2651,8 @@ async fn trigger_webhook_handler(
             sched.prompt
         )
     };
-    let turn = run_bot_turn(Arc::clone(&state), &sched.bot_id, &prompt).await?;
+    // Pin webhook-triggered turns to Ask mode regardless of bot's configured approval mode.
+    let turn = run_bot_turn_pinned_ask(Arc::clone(&state), &sched.bot_id, &prompt).await?;
     let (status, summary) = match &turn {
         TurnResult::Completed { reply, .. } => ("succeeded", reply.clone()),
         TurnResult::WaitingApproval { tool_name, .. } => (

@@ -120,7 +120,27 @@ pub struct BotSchedule {
     pub run_history: Vec<ScheduleRunEntry>,
 }
 
+/// Constant-time dummy SHA-256 verification used when a routine ID does not exist or is not
+/// a webhook trigger, preventing timing-based routine-ID enumeration.
+#[must_use]
+pub fn dummy_verify_webhook_secret(provided: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    const DUMMY_HEX: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+    let mut hasher = Sha256::new();
+    hasher.update(provided.as_bytes());
+    let provided_hex = hex::encode(hasher.finalize());
+    let _ = constant_time_eq_bytes(provided_hex.as_bytes(), DUMMY_HEX.as_bytes());
+    false
+}
+
 impl BotSchedule {
+    /// Returns a clone with `webhook_secret_sha256` stripped for safe API responses.
+    #[must_use]
+    pub fn redacted_for_api(&self) -> Self {
+        let mut copy = self.clone();
+        copy.webhook_secret_sha256 = None;
+        copy
+    }
     /// Validates required schedule invariants (fail-closed).
     pub fn validate(&self) -> Result<(), DaemonError> {
         if self.id.trim().is_empty() {

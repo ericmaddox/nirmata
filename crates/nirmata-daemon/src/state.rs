@@ -943,6 +943,117 @@ impl BotRuntime {
     }
 }
 
+/// Per-routine replay cache, sliding-window rate limiter, and concurrency guard for webhooks.
+pub(crate) struct WebhookGuard {
+    inner: std::sync::Mutex<WebhookGuardState>,
+}
+
+struct WebhookGuardState {
+    seen_replays: HashMap<String, std::time::Instant>,
+    rate_windows: HashMap<String, Vec<std::time::Instant>>,
+    in_flight: HashMap<String, usize>,
+}
+
+/// RAII lease releasing a routine's in-flight webhook concurrency slot on drop.
+pub(crate) struct WebhookLease {
+    guard: Arc<WebhookGuard>,
+    routine_id: String,
+}
+
+impl Drop for WebhookLease {
+    fn drop(&mut self) {
+        if let Ok(mut st) = self.guard.inner.lock() {
+            if let Some(count) = st.in_flight.get_mut(&self.routine_id) {
+                *count = count.saturating_sub(1);
+                if *count == 0 {
+                    st.in_flight.remove(&self.routine_id);
+                }
+            }
+        }
+    }
+}
+
+const WEBHOOK_REPLAY_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const WEBHOOK_MAX_REPLAY_ENTRIES: usize = 4096;
+const WEBHOOK_RATE_WINDOW: std::time::Duration = std::time::Duration::from_secs(60);
+const WEBHOOK_MAX_PER_WINDOW: usize = 10;
+const WEBHOOK_MAX_CONCURRENT_PER_ROUTINE: usize = 1;
+
+impl WebhookGuard {
+    pub(crate) fn new() -> Self {
+        Self {
+            inner: std::sync::Mutex::new(WebhookGuardState {
+                seen_replays: HashMap::new(),
+                rate_windows: HashMap::new(),
+                in_flight: HashMap::new(),
+            }),
+        }
+    }
+
+    /// Checks replay cache, per-routine rate limit, and concurrency cap atomically.
+    pub(crate) fn acquire(
+        self: &Arc<Self>,
+        routine_id: &str,
+        replay_key: &str,
+    ) -> Result<WebhookLease, DaemonError> {
+        let now = std::time::Instant::now();
+        let mut st = self
+            .inner
+            .lock()
+            .map_err(|_| DaemonError::Internal("webhook_guard lock poisoned".to_string()))?;
+
+        // 1. Prune expired replay entries and reject duplicates within TTL.
+        st.seen_replays
+            .retain(|_, seen_at| now.duration_since(*seen_at) < WEBHOOK_REPLAY_TTL);
+        let full_key = format!("{routine_id}:{replay_key}");
+        if st.seen_replays.contains_key(&full_key) {
+            return Err(DaemonError::Conflict(
+                "duplicate webhook delivery rejected (replay protection)".to_string(),
+            ));
+        }
+
+        // 2. Sliding-window per-routine rate limit.
+        let window = st.rate_windows.entry(routine_id.to_string()).or_default();
+        window.retain(|ts| now.duration_since(*ts) < WEBHOOK_RATE_WINDOW);
+        if window.len() >= WEBHOOK_MAX_PER_WINDOW {
+            return Err(DaemonError::TooManyRequests(
+                "webhook rate limit exceeded".to_string(),
+            ));
+        }
+
+        // 3. Per-routine concurrency cap.
+        let active = st.in_flight.get(routine_id).copied().unwrap_or(0);
+        if active >= WEBHOOK_MAX_CONCURRENT_PER_ROUTINE {
+            return Err(DaemonError::TooManyRequests(
+                "webhook concurrency limit exceeded".to_string(),
+            ));
+        }
+
+        // Commit state.
+        if st.seen_replays.len() >= WEBHOOK_MAX_REPLAY_ENTRIES {
+            if let Some(oldest_key) = st
+                .seen_replays
+                .iter()
+                .min_by_key(|(_, ts)| *ts)
+                .map(|(k, _)| k.clone())
+            {
+                st.seen_replays.remove(&oldest_key);
+            }
+        }
+        st.seen_replays.insert(full_key, now);
+        st.rate_windows
+            .entry(routine_id.to_string())
+            .or_default()
+            .push(now);
+        *st.in_flight.entry(routine_id.to_string()).or_insert(0) += 1;
+
+        Ok(WebhookLease {
+            guard: Arc::clone(self),
+            routine_id: routine_id.to_string(),
+        })
+    }
+}
+
 /// Shared, thread-safe state of the headless Nirmata daemon.
 pub struct DaemonState {
     /// Loaded bot runtimes keyed by `bot_id`.
@@ -987,6 +1098,8 @@ pub struct DaemonState {
     pub team_room: crate::team_room::TeamRoomStore,
     /// Opt-in Shared Team Memory store (`<bots_dir>/.nirmata/team_memory.json`).
     pub team_memory: crate::team_memory::TeamMemoryStore,
+    /// Replay protection, rate limiter, and concurrency guard for `POST /api/webhooks/{id}`.
+    pub(crate) webhook_guard: Arc<WebhookGuard>,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -1040,6 +1153,7 @@ impl DaemonState {
             auth_token: RwLock::new(None),
             team_room: crate::team_room::TeamRoomStore::new(),
             team_memory: crate::team_memory::TeamMemoryStore::new(),
+            webhook_guard: Arc::new(WebhookGuard::new()),
         };
         state.hydrate_vault_redaction_secrets();
         state
