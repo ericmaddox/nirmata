@@ -61,7 +61,8 @@ struct CapturingModelClient {
     inner: MockModelClient,
     captured_prompts: Arc<Mutex<Vec<String>>>,
     call_count: Arc<Mutex<usize>>,
-    barrier: Option<Arc<Notify>>,
+    release_rx: Option<watch::Receiver<bool>>,
+    entered_notify: Option<Arc<Notify>>,
 }
 
 impl CapturingModelClient {
@@ -74,12 +75,14 @@ impl CapturingModelClient {
             inner: MockModelClient::new(responses),
             captured_prompts,
             call_count,
-            barrier: None,
+            release_rx: None,
+            entered_notify: None,
         }
     }
 
-    fn with_barrier(mut self, barrier: Arc<Notify>) -> Self {
-        self.barrier = Some(barrier);
+    fn with_gate(mut self, release_rx: watch::Receiver<bool>, entered_notify: Arc<Notify>) -> Self {
+        self.release_rx = Some(release_rx);
+        self.entered_notify = Some(entered_notify);
         self
     }
 }
@@ -96,8 +99,16 @@ impl ModelClient for CapturingModelClient {
         }
         *self.call_count.lock().unwrap() += 1;
 
-        if let Some(ref notify) = self.barrier {
-            notify.notified().await;
+        if let Some(ref entered) = self.entered_notify {
+            entered.notify_waiters();
+        }
+        if let Some(ref rx) = self.release_rx {
+            let mut rx = rx.clone();
+            while !*rx.borrow() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
         }
 
         self.inner.chat(request).await
@@ -720,7 +731,9 @@ async fn p5_6b_team_room_enforces_concurrency_cap() {
         "\"file_read\"",
     );
 
-    let barrier = Arc::new(Notify::new());
+    let (release_tx, release_rx) = watch::channel(false);
+    let entered = Arc::new(Notify::new());
+    let calls = Arc::new(Mutex::new(0));
     let client = Arc::new(
         CapturingModelClient::new(
             vec![
@@ -731,9 +744,9 @@ async fn p5_6b_team_room_enforces_concurrency_cap() {
                 ScriptedResponse::text("five"),
             ],
             Arc::new(Mutex::new(vec![])),
-            Arc::new(Mutex::new(0)),
+            Arc::clone(&calls),
         )
-        .with_barrier(Arc::clone(&barrier)),
+        .with_gate(release_rx, Arc::clone(&entered)),
     );
 
     let state = Arc::new(
@@ -751,7 +764,7 @@ async fn p5_6b_team_room_enforces_concurrency_cap() {
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
 
-    // Launch 5 simultaneous Team Room turns while model is blocked on barrier.
+    // Launch 5 simultaneous Team Room turns while model is held on the level-triggered gate.
     let mut futs = Vec::new();
     for i in 0..5 {
         let client = http.clone();
@@ -767,11 +780,14 @@ async fn p5_6b_team_room_enforces_concurrency_cap() {
         }));
     }
 
-    // Give requests time to enter the handler and hit the concurrency cap, then release barrier.
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    barrier.notify_waiters();
-    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    barrier.notify_waiters();
+    // Wait until the 2 permitted concurrent turns are in-flight (with a hard deadline),
+    // give the excess requests a moment to hit 429, then release the level-triggered gate.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    while *calls.lock().unwrap() < 2 && tokio::time::Instant::now() < deadline {
+        let _ = tokio::time::timeout(std::time::Duration::from_millis(50), entered.notified()).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let _ = release_tx.send(true);
 
     let mut statuses = Vec::new();
     for f in futs {
