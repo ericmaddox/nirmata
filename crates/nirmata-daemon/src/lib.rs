@@ -30,7 +30,7 @@ pub use api::{
     BotSummary, BotTapeResponse, ChatTurnRequest,
     ClearTaintResponse, CreateBotRequest, CreateScheduleRequest, CreateSnapshotResponse,
     DeleteMemoryResponse, DeleteScheduleResponse, DiagnosticsBotReport, DiagnosticsExportResponse,
-    GlobalKillResponse, GlobalResetResponse,
+    DiagnosticsTapeEventSummary, GlobalKillResponse, GlobalResetResponse,
     HealthResponse, KillRequest, ListMemoryQuery, ListSchedulesQuery, ListSnapshotsResponse,
     McpDiscoveredTool, McpListQuery, McpServerStatus, MemorySearchResponse, OvernightRunRequest,
     PinMcpToolRequest, PinMcpToolResponse, PromoteMemoryResponse, ProviderKeyResponse,

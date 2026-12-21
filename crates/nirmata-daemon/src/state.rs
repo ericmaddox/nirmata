@@ -1018,7 +1018,7 @@ impl DaemonState {
         let global_kill = KillHandle::new();
         let _global_kill_rx = global_kill.subscribe();
         let provider_key_store = default_provider_key_store();
-        Self {
+        let state = Self {
             bots: RwLock::new(HashMap::new()),
             policy_engine,
             tool_registry,
@@ -1040,6 +1040,25 @@ impl DaemonState {
             auth_token: RwLock::new(None),
             team_room: crate::team_room::TeamRoomStore::new(),
             team_memory: crate::team_memory::TeamMemoryStore::new(),
+        };
+        state.hydrate_vault_redaction_secrets();
+        state
+    }
+
+    /// Loads all stored cloud provider API keys from `provider_key_store` and registers them
+    /// for audit-tape redaction so keys persisted across restarts are scrubbed immediately.
+    pub fn hydrate_vault_redaction_secrets(&self) {
+        for provider in ProviderKind::ALL {
+            if !provider.requires_key() {
+                continue;
+            }
+            let vault_key = provider_vault_key(provider);
+            if let Ok(Some(secret)) = self.provider_key_store.get_secret(&vault_key) {
+                let trimmed = secret.trim();
+                if !trimmed.is_empty() {
+                    let _ = self.register_redaction_secret(trimmed);
+                }
+            }
         }
     }
 
@@ -1058,10 +1077,12 @@ impl DaemonState {
         self.auth_token.read().ok().and_then(|g| g.clone())
     }
 
-    /// Replaces the backing [`KeychainStore`] used for cloud model provider API keys.
+    /// Replaces the backing [`KeychainStore`] used for cloud model provider API keys
+    /// and hydrates all existing vault keys into the redaction secret set.
     #[must_use]
     pub fn with_provider_key_store(mut self, store: Arc<dyn KeychainStore>) -> Self {
         self.provider_key_store = store;
+        self.hydrate_vault_redaction_secrets();
         self
     }
 

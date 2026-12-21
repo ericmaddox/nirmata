@@ -182,13 +182,87 @@ pub fn compute_event_hash(event: &TapeEvent) -> String {
 ///
 /// Empty secret strings are ignored. Returns the redacted JSON value along with a
 /// sorted, deduplicated list of field paths where redaction took place.
+/// Sensitive JSON object keys whose string values are unconditionally redacted.
+const SENSITIVE_FIELD_NAMES: &[&str] = &[
+    "api_key",
+    "apikey",
+    "authorization",
+    "webhook_secret",
+    "webhook_secret_sha256",
+    "password",
+    "passwd",
+    "secret",
+    "client_secret",
+    "access_token",
+    "refresh_token",
+    "private_key",
+    "bearer_token",
+];
+
+fn is_sensitive_field_name(key: &str) -> bool {
+    let lower = key.trim().to_ascii_lowercase();
+    SENSITIVE_FIELD_NAMES.contains(&lower.as_str())
+}
+
+fn is_token_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'+' | b'/' | b'=')
+}
+
+/// Scrubs common provider API key prefixes and `Bearer <token>` patterns inside freeform strings.
+fn redact_secret_patterns(input: &str) -> (String, bool) {
+    const PREFIXES: &[(&str, usize)] = &[
+        ("sk-ant-", 16),
+        ("sk-proj-", 16),
+        ("sk-", 20),
+        ("AIza", 20),
+        ("ghp_", 20),
+        ("gho_", 20),
+        ("Bearer ", 12),
+        ("bearer ", 12),
+    ];
+
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0usize;
+    let mut modified = false;
+
+    while i < bytes.len() {
+        let mut matched_len = None;
+        let mut keep_bearer_prefix = false;
+        for &(prefix, min_tail) in PREFIXES {
+            if input[i..].starts_with(prefix) {
+                let tail_start = i + prefix.len();
+                let mut end = tail_start;
+                while end < bytes.len() && is_token_char(bytes[end]) {
+                    end += 1;
+                }
+                if end - tail_start >= min_tail {
+                    matched_len = Some(end - i);
+                    keep_bearer_prefix = prefix.eq_ignore_ascii_case("bearer ");
+                    break;
+                }
+            }
+        }
+        if let Some(len) = matched_len {
+            if keep_bearer_prefix {
+                out.push_str("Bearer ");
+            }
+            out.push_str(REDACTION_MARKER);
+            i += len;
+            modified = true;
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+
+    (out, modified)
+}
+
 #[must_use]
 pub fn redact_secrets(payload: Value, secrets: &[&str]) -> (Value, Vec<String>) {
     let active_secrets: Vec<&str> = secrets.iter().copied().filter(|s| !s.is_empty()).collect();
-    if active_secrets.is_empty() {
-        return (payload, Vec::new());
-    }
-
     let mut redacted_paths = BTreeSet::new();
     let redacted = redact_value(payload, "", &active_secrets, &mut redacted_paths);
     (redacted, redacted_paths.into_iter().collect())
@@ -208,6 +282,11 @@ fn redact_value(
                     s = s.replace(secret, REDACTION_MARKER);
                     modified = true;
                 }
+            }
+            let (pattern_scrubbed, pattern_hit) = redact_secret_patterns(&s);
+            if pattern_hit {
+                s = pattern_scrubbed;
+                modified = true;
             }
             if modified {
                 let field_path = if path.is_empty() { "$" } else { path };
@@ -238,7 +317,21 @@ fn redact_value(
                 } else {
                     format!("{path}.{k}")
                 };
-                let redacted_v = redact_value(v, &child_path, secrets, redacted_paths);
+                let redacted_v = if is_sensitive_field_name(&k) {
+                    match v {
+                        Value::String(ref s) if !s.is_empty() => {
+                            redacted_paths.insert(child_path);
+                            if s.len() > 7 && s[..7].eq_ignore_ascii_case("bearer ") {
+                                Value::String(format!("Bearer {REDACTION_MARKER}"))
+                            } else {
+                                Value::String(REDACTION_MARKER.to_string())
+                            }
+                        }
+                        other => redact_value(other, &child_path, secrets, redacted_paths),
+                    }
+                } else {
+                    redact_value(v, &child_path, secrets, redacted_paths)
+                };
                 new_map.insert(k, redacted_v);
             }
             Value::Object(new_map)
@@ -702,5 +795,26 @@ mod tests {
             "\"mcp_schema_mismatch\""
         );
         assert_eq!(TapeLog::verify_events(log.events()).unwrap(), 2);
+    }
+
+    #[test]
+    fn redact_secrets_scrubs_sensitive_field_names_and_key_patterns_without_explicit_list() {
+        let payload = json!({
+            "api_key": "custom-unlisted-value",
+            "webhook_secret_sha256": "deadbeef1234",
+            "stdout": "leaked sk-proj-abcdefghijklmnop1234 and Bearer tok_1234567890abcdef",
+            "safe": "hello world"
+        });
+        let (redacted, paths) = redact_secrets(payload, &[]);
+        assert_eq!(redacted["api_key"], REDACTION_MARKER);
+        assert_eq!(redacted["webhook_secret_sha256"], REDACTION_MARKER);
+        let stdout = redacted["stdout"].as_str().unwrap();
+        assert!(!stdout.contains("sk-proj-"));
+        assert!(!stdout.contains("tok_1234567890abcdef"));
+        assert!(stdout.contains(REDACTION_MARKER));
+        assert_eq!(redacted["safe"], "hello world");
+        assert!(paths.contains(&"api_key".to_string()));
+        assert!(paths.contains(&"webhook_secret_sha256".to_string()));
+        assert!(paths.contains(&"stdout".to_string()));
     }
 }

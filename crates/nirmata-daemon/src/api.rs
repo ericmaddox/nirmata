@@ -50,6 +50,25 @@ use crate::state::{BotStatus, DaemonEvent, DaemonState, PendingApproval, ToolCar
 /// Default local OpenAI-compatible model endpoint used when scaffolding new bots via `POST /api/bots`.
 const DEFAULT_BOT_MODEL_ENDPOINT: &str = "http://127.0.0.1:11434/v1";
 
+/// Strict allowlisted metadata summary of a single audit tape event included in diagnostics exports.
+///
+/// Never embeds raw tool arguments, tool outputs, handoff assignments, approval tokens, or hashes.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiagnosticsTapeEventSummary {
+    /// Monotonic sequence number in the bot's audit tape.
+    pub seq: u64,
+    /// UTC timestamp when the event was recorded.
+    pub timestamp: chrono::DateTime<chrono::Utc>,
+    /// Event category.
+    pub event_type: TapeEventType,
+    /// Tool name when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_name: Option<String>,
+    /// Coarse status indicator (`"ok"`, `"error"`, `"denied"`, etc.) when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+}
+
 /// Per-bot sanitized summary included in a diagnostics export bundle.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsBotReport {
@@ -63,7 +82,7 @@ pub struct DiagnosticsBotReport {
     pub model: String,
     /// Permission profile.
     pub profile: PermissionProfile,
-    /// Current approval mode (`ask` or `turbo`).
+    /// Current approval mode (`ask`, `auto`, or `turbo`).
     pub approval_mode: crate::state::ApprovalMode,
     /// Current lifecycle status.
     pub status: BotStatus,
@@ -75,8 +94,8 @@ pub struct DiagnosticsBotReport {
     pub tape_chain_valid: bool,
     /// Total number of events in the bot's audit tape.
     pub total_tape_events: usize,
-    /// Most recent redacted audit tape events (at most 25).
-    pub recent_tape_events: Vec<TapeEvent>,
+    /// Most recent allowlisted audit tape metadata summaries (at most 25; no raw payloads).
+    pub recent_tape_events: Vec<DiagnosticsTapeEventSummary>,
 }
 
 /// Sanitized diagnostics export bundle returned by `POST /api/diagnostics/export`.
@@ -1115,7 +1134,38 @@ async fn diagnostics_export_handler(
         let all_events = bot.tape.events();
         let tape_chain_valid = TapeLog::verify_events(all_events).is_ok();
         let recent_start = all_events.len().saturating_sub(25);
-        let recent_tape_events = all_events[recent_start..].to_vec();
+        let recent_tape_events: Vec<DiagnosticsTapeEventSummary> = all_events[recent_start..]
+            .iter()
+            .map(|ev| {
+                let tool_name = ev
+                    .payload
+                    .get("tool_name")
+                    .or_else(|| ev.payload.get("tool"))
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(64).collect());
+                let status = ev
+                    .payload
+                    .get("status")
+                    .and_then(|v| v.as_str())
+                    .map(|s| s.chars().take(32).collect())
+                    .or_else(|| {
+                        ev.payload.get("success").and_then(|v| v.as_bool()).map(|ok| {
+                            if ok {
+                                "ok".to_string()
+                            } else {
+                                "error".to_string()
+                            }
+                        })
+                    });
+                DiagnosticsTapeEventSummary {
+                    seq: ev.seq,
+                    timestamp: ev.timestamp_utc,
+                    event_type: ev.event_type,
+                    tool_name,
+                    status,
+                }
+            })
+            .collect();
         let taint_status = match &bot.taint_state {
             TaintState::Clean => "clean".to_string(),
             TaintState::Tainted { sources, .. } => format!("tainted ({} source(s))", sources.len()),
