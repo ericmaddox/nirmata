@@ -24,6 +24,28 @@ pub const TEAM_MEMORY_REL_PATH: &str = ".nirmata/team_memory.json";
 /// Maximum retained shared team memory entries.
 pub const MAX_TEAM_MEMORY_ENTRIES: usize = 200;
 
+/// Maximum UTF-8 byte length of a single shared team memory entry (4 KiB).
+/// Oversized writes are rejected fail-closed rather than silently truncated.
+pub const MAX_TEAM_MEMORY_ENTRY_BYTES: usize = 4096;
+
+/// Validates a `source_bot` attribution identifier (empty defaults to `"operator"`).
+pub fn validate_source_bot(raw: &str) -> Result<String, DaemonError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok("operator".to_string());
+    }
+    if trimmed.len() > 64
+        || !trimmed
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    {
+        return Err(DaemonError::InvalidRequest(format!(
+            "invalid source_bot '{trimmed}': must be 1..=64 ASCII alphanumeric, '-', or '_' characters"
+        )));
+    }
+    Ok(trimmed.to_string())
+}
+
 /// Per-bot memory isolation scope.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -110,7 +132,8 @@ impl TeamMemoryStore {
         entries.into_iter().rev().take(limit).collect()
     }
 
-    /// Adds a new attributed entry and persists atomically if configured.
+    /// Adds a new attributed entry and persists atomically under the write lock
+    /// so concurrent writers cannot race on snapshots.
     pub fn add(
         &self,
         source_bot: &str,
@@ -122,49 +145,49 @@ impl TeamMemoryStore {
                 "team memory content must not be empty".to_string(),
             ));
         }
-        let source = source_bot.trim();
+        if trimmed.len() > MAX_TEAM_MEMORY_ENTRY_BYTES {
+            return Err(DaemonError::InvalidRequest(format!(
+                "team memory entry exceeds maximum size of {MAX_TEAM_MEMORY_ENTRY_BYTES} bytes"
+            )));
+        }
+        let validated_source = validate_source_bot(source_bot)?;
         let entry = TeamMemoryEntry {
             id: Uuid::new_v4().to_string(),
-            source_bot: if source.is_empty() {
-                "operator".to_string()
-            } else {
-                source.to_string()
-            },
+            source_bot: validated_source,
             content: trimmed.to_string(),
             created_at_ms: SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0),
         };
-        let snapshot = {
-            let mut guard = self
-                .entries
-                .write()
-                .map_err(|_| DaemonError::Internal("team memory lock poisoned".to_string()))?;
-            guard.push(entry.clone());
-            if guard.len() > MAX_TEAM_MEMORY_ENTRIES {
-                let overflow = guard.len() - MAX_TEAM_MEMORY_ENTRIES;
-                guard.drain(0..overflow);
-            }
-            guard.clone()
-        };
-        self.persist_snapshot(&snapshot)?;
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| DaemonError::Internal("team memory lock poisoned".to_string()))?;
+        let mut next = guard.clone();
+        next.push(entry.clone());
+        if next.len() > MAX_TEAM_MEMORY_ENTRIES {
+            let overflow = next.len() - MAX_TEAM_MEMORY_ENTRIES;
+            next.drain(0..overflow);
+        }
+        self.persist_snapshot(&next)?;
+        *guard = next;
         Ok(entry)
     }
 
     /// Deletes an entry by ID, returning `true` if removed.
     pub fn delete(&self, entry_id: &str) -> Result<bool, DaemonError> {
-        let (removed, snapshot) = {
-            let mut guard = self
-                .entries
-                .write()
-                .map_err(|_| DaemonError::Internal("team memory lock poisoned".to_string()))?;
-            let before = guard.len();
-            guard.retain(|e| e.id != entry_id);
-            (guard.len() < before, guard.clone())
-        };
+        let mut guard = self
+            .entries
+            .write()
+            .map_err(|_| DaemonError::Internal("team memory lock poisoned".to_string()))?;
+        let mut next = guard.clone();
+        let before = next.len();
+        next.retain(|e| e.id != entry_id);
+        let removed = next.len() < before;
         if removed {
-            self.persist_snapshot(&snapshot)?;
+            self.persist_snapshot(&next)?;
+            *guard = next;
         }
         Ok(removed)
     }
@@ -199,7 +222,17 @@ fn load_team_memory(path: &Path) -> Result<Vec<TeamMemoryEntry>, DaemonError> {
     if !path.exists() {
         return Ok(Vec::new());
     }
-    let raw = fs::read_to_string(path)?;
+    let raw = match fs::read_to_string(path) {
+        Ok(s) => s,
+        Err(err) => {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "unreadable team_memory.json failed closed with empty entries"
+            );
+            return Ok(Vec::new());
+        }
+    };
     let parsed: PersistedTeamMemory = match serde_json::from_str(&raw) {
         Ok(p) => p,
         Err(err) => {

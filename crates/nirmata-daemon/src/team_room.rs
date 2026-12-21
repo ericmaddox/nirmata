@@ -27,6 +27,9 @@ pub const TEAM_SESSION_REL_PATH: &str = ".nirmata/team_session.json";
 /// Maximum retained Team Room messages (oldest trimmed on write).
 pub const MAX_TEAM_MESSAGES: usize = 500;
 
+/// Maximum simultaneous in-flight Team Room turns (excess requests fail closed with 429).
+pub const MAX_CONCURRENT_TEAM_TURNS: usize = 2;
+
 /// A single message rendered inside the shared Team Room transcript.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct TeamRoomMessage {
@@ -82,6 +85,7 @@ impl Default for PersistedTeamSession {
 pub struct TeamRoomStore {
     messages: RwLock<Vec<TeamRoomMessage>>,
     persist_path: RwLock<Option<PathBuf>>,
+    turn_semaphore: Arc<tokio::sync::Semaphore>,
 }
 
 impl Default for TeamRoomStore {
@@ -97,7 +101,20 @@ impl TeamRoomStore {
         Self {
             messages: RwLock::new(Vec::new()),
             persist_path: RwLock::new(None),
+            turn_semaphore: Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_TEAM_TURNS)),
         }
+    }
+
+    /// Attempts to acquire a concurrency permit for an in-flight Team Room turn.
+    /// Fails closed with [`DaemonError::TooManyRequests`] when the cap is reached.
+    pub fn try_acquire_turn_permit(&self) -> Result<tokio::sync::OwnedSemaphorePermit, DaemonError> {
+        Arc::clone(&self.turn_semaphore)
+            .try_acquire_owned()
+            .map_err(|_| {
+                DaemonError::TooManyRequests(format!(
+                    "Team Room concurrency cap ({MAX_CONCURRENT_TEAM_TURNS} simultaneous turns) reached; wait for an active turn to finish"
+                ))
+            })
     }
 
     /// Attaches an on-disk persistence path and loads any existing valid session.
@@ -191,9 +208,19 @@ fn save_team_session_atomic(path: &Path, messages: &[TeamRoomMessage]) -> Result
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
+    // Never persist plaintext approval tokens to team_session.json; live approvals
+    // remain resolvable via DaemonState's in-memory pending approval store.
+    let sanitized: Vec<TeamRoomMessage> = messages
+        .iter()
+        .cloned()
+        .map(|mut m| {
+            m.approval_token = None;
+            m
+        })
+        .collect();
     let envelope = PersistedTeamSession {
         schema_version: TEAM_SESSION_SCHEMA_VERSION,
-        messages: messages.to_vec(),
+        messages: sanitized,
     };
     let json = serde_json::to_string_pretty(&envelope)
         .map_err(|e| DaemonError::Internal(format!("failed to serialize team session: {e}")))?;
@@ -307,6 +334,8 @@ pub async fn run_team_chat(
         ));
     }
 
+    let _turn_permit = state.team_room.try_acquire_turn_permit()?;
+
     let (available_ids, bot_names, default_bot) = {
         let guard = state
             .bots
@@ -315,16 +344,24 @@ pub async fn run_team_chat(
         let mut ids: Vec<String> = guard.keys().cloned().collect();
         ids.sort();
         let mut names = std::collections::HashMap::with_capacity(guard.len());
-        let mut lead_id: Option<String> = None;
-        for (id, arc) in guard.iter() {
-            if let Ok(bot) = arc.lock() {
-                names.insert(id.clone(), bot.folder.config.bot.name.clone());
-                if bot.folder.config.bot.role == BotRole::Lead && lead_id.is_none() {
-                    lead_id = Some(id.clone());
+        let mut lead_ids: Vec<String> = Vec::new();
+        for id in &ids {
+            if let Some(arc) = guard.get(id) {
+                if let Ok(bot) = arc.lock() {
+                    names.insert(id.clone(), bot.folder.config.bot.name.clone());
+                    if bot.folder.config.bot.role == BotRole::Lead {
+                        lead_ids.push(id.clone());
+                    }
                 }
             }
         }
-        let default = lead_id.or_else(|| ids.first().cloned());
+        // Deterministic Lead selection: prefer "coordinator" if it is a Lead, otherwise
+        // the lexicographically first Lead bot ID, otherwise the lexicographically first bot ID.
+        let default = if lead_ids.iter().any(|id| id == "coordinator") {
+            Some("coordinator".to_string())
+        } else {
+            lead_ids.first().cloned().or_else(|| ids.first().cloned())
+        };
         (ids, names, default)
     };
 

@@ -5,15 +5,36 @@ on:
     tags:
       - "v*"
 
-permissions:
-  contents: write
-  id-token: write
-  attestations: write
+permissions: {}
 
 jobs:
+  verify-tag:
+    name: Verify Release Tag Matches Crate & UI Versions
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+
+      - name: Check tag matches Cargo.toml and package.json versions
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER=$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "([^"]+)"/\1/')
+          UI_VER=$(node -p "require('./apps/nirmata-ui/package.json').version")
+          if [ "${TAG_VER}" != "${CARGO_VER}" ] || [ "${TAG_VER}" != "${UI_VER}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} does not match Cargo.toml (${CARGO_VER}) and apps/nirmata-ui/package.json (${UI_VER})"
+            exit 1
+          fi
+          echo "Verified tag ${GITHUB_REF_NAME} matches Cargo.toml and package.json (${TAG_VER})"
+
   publish-tauri:
     name: Build Tauri v2 Installer (${{ matrix.platform }})
+    needs: verify-tag
     runs-on: ${{ matrix.platform }}
+    permissions:
+      contents: write
     strategy:
       fail-fast: false
       matrix:
@@ -27,20 +48,20 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v5
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
 
       - name: Setup Node.js
-        uses: actions/setup-node@v5
+        uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
         with:
           node-version: "22"
           cache: npm
           cache-dependency-path: apps/nirmata-ui/package-lock.json
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           workspaces: apps/nirmata-ui/src-tauri -> target
 
@@ -54,8 +75,8 @@ jobs:
         working-directory: apps/nirmata-ui
         run: npm ci
 
-      - name: Build and upload Tauri v2 installers
-        uses: tauri-apps/tauri-action@v0
+      - name: Build and upload Tauri v2 installers to draft release
+        uses: tauri-apps/tauri-action@84b9d35b5fc46c1e45415bdb6144030364f7ebc5 # v0
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           NO_STRIP: true
@@ -86,17 +107,21 @@ jobs:
             - **macOS**: Right-click `Nirmata.app` → **Open** (or allow under *System Settings → Privacy & Security*).
             - **Windows**: On SmartScreen, click **More info → Run anyway**.
             - **Linux**: For `.AppImage`, run `chmod +x Nirmata_*.AppImage && ./Nirmata_*.AppImage`.
-          releaseDraft: false
+          releaseDraft: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           args: ${{ matrix.args }}
 
   finalize-release:
-    name: Publish SHA256SUMS & Build Provenance Attestations
+    name: Finalize SHA256SUMS, Provenance Attestations & Publish
     needs: publish-tauri
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
 
     steps:
-      - name: Download release installer assets
+      - name: Download draft release installer assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -120,7 +145,7 @@ jobs:
           LC_ALL=C sha256sum * | sort -k2 > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
 
-      - name: Upload combined SHA256SUMS.txt to release
+      - name: Upload combined SHA256SUMS.txt to draft release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -129,6 +154,14 @@ jobs:
             --clobber
 
       - name: Attest build provenance for release installers
-        uses: actions/attest-build-provenance@v2
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
         with:
           subject-path: "release-assets/*"
+
+      - name: Publish finalized release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release edit "${GITHUB_REF_NAME}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --draft=false

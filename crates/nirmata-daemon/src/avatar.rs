@@ -6,12 +6,17 @@
 //! accepted — raw SVGs are never stored or served, eliminating stored SVG XSS.
 
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use uuid::Uuid;
 
 use crate::error::DaemonError;
+
+/// Maximum on-disk byte size for `avatar.json` recipe metadata.
+const MAX_AVATAR_RECIPE_BYTES: usize = 8 * 1024;
 
 /// On-disk filename for a bot's custom rasterized avatar PNG.
 pub const AVATAR_PNG_FILENAME: &str = "avatar.png";
@@ -134,7 +139,103 @@ pub fn validate_avatar_png(bytes: &[u8]) -> Result<(u32, u32), DaemonError> {
             "avatar PNG dimensions ({width}x{height}) must be between 1x1 and {MAX_AVATAR_DIMENSION}x{MAX_AVATAR_DIMENSION}"
         )));
     }
+
+    // Walk every PNG chunk from offset 8 to EOF to reject truncated/malformed payloads
+    // and require a valid zero-length IEND terminator at EOF.
+    let mut offset: usize = 8;
+    let mut saw_iend = false;
+    while offset < bytes.len() {
+        if bytes.len() - offset < 12 {
+            return Err(DaemonError::InvalidRequest(
+                "avatar PNG contains a truncated chunk header".to_string(),
+            ));
+        }
+        let chunk_len = u32::from_be_bytes([
+            bytes[offset],
+            bytes[offset + 1],
+            bytes[offset + 2],
+            bytes[offset + 3],
+        ]) as usize;
+        let chunk_type = &bytes[offset + 4..offset + 8];
+        if !chunk_type.iter().all(u8::is_ascii_alphabetic) {
+            return Err(DaemonError::InvalidRequest(
+                "avatar PNG contains an invalid chunk type".to_string(),
+            ));
+        }
+        let next_offset = offset
+            .checked_add(12)
+            .and_then(|v| v.checked_add(chunk_len))
+            .ok_or_else(|| {
+                DaemonError::InvalidRequest("avatar PNG chunk length overflow".to_string())
+            })?;
+        if next_offset > bytes.len() {
+            return Err(DaemonError::InvalidRequest(
+                "avatar PNG chunk is truncated before EOF".to_string(),
+            ));
+        }
+        if chunk_type == b"IEND" {
+            if chunk_len != 0 {
+                return Err(DaemonError::InvalidRequest(
+                    "avatar PNG IEND chunk must have zero length".to_string(),
+                ));
+            }
+            if next_offset != bytes.len() {
+                return Err(DaemonError::InvalidRequest(
+                    "avatar PNG contains trailing data after IEND".to_string(),
+                ));
+            }
+            saw_iend = true;
+            break;
+        }
+        offset = next_offset;
+    }
+
+    if !saw_iend {
+        return Err(DaemonError::InvalidRequest(
+            "avatar PNG is missing a terminating IEND chunk".to_string(),
+        ));
+    }
+
     Ok((width, height))
+}
+
+/// Reads at most `max_bytes` from a regular (non-symlink) file, failing closed if the file
+/// is a symlink or exceeds `max_bytes` so planted files or `/dev/zero` symlinks cannot OOM the daemon.
+fn read_file_bounded(path: &Path, max_bytes: usize) -> Result<Option<Vec<u8>>, DaemonError> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(DaemonError::Internal(format!(
+                "failed to stat avatar file: {err}"
+            )));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(DaemonError::InvalidRequest(
+            "avatar file must be a regular file (symlinks are refused)".to_string(),
+        ));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(DaemonError::InvalidRequest(format!(
+            "avatar file exceeds maximum size of {} bytes",
+            max_bytes
+        )));
+    }
+    let file = fs::File::open(path).map_err(|err| {
+        DaemonError::Internal(format!("failed to open avatar file: {err}"))
+    })?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    file.take((max_bytes as u64).saturating_add(1))
+        .read_to_end(&mut buf)
+        .map_err(|err| DaemonError::Internal(format!("failed to read avatar file: {err}")))?;
+    if buf.len() > max_bytes {
+        return Err(DaemonError::InvalidRequest(format!(
+            "avatar file exceeds maximum size of {} bytes",
+            max_bytes
+        )));
+    }
+    Ok(Some(buf))
 }
 
 /// Decodes a standard RFC 4648 base64 string (optionally stripping a `data:image/png;base64,` prefix).
@@ -207,14 +308,17 @@ pub fn decode_png_base64(input: &str) -> Result<Vec<u8>, DaemonError> {
 #[must_use]
 pub fn read_avatar_metadata(bot_root: &Path) -> (Option<String>, Option<BotAvatarRecipe>) {
     let png_path = avatar_png_path(bot_root);
-    let version = fs::read(&png_path)
+    let version = read_file_bounded(&png_path, MAX_AVATAR_PNG_BYTES)
         .ok()
+        .flatten()
         .filter(|bytes| validate_avatar_png(bytes).is_ok())
         .map(|bytes| avatar_version_tag(&bytes));
 
     let recipe_path = avatar_recipe_path(bot_root);
-    let recipe = fs::read_to_string(&recipe_path)
+    let recipe = read_file_bounded(&recipe_path, MAX_AVATAR_RECIPE_BYTES)
         .ok()
+        .flatten()
+        .and_then(|bytes| String::from_utf8(bytes).ok())
         .and_then(|raw| serde_json::from_str::<BotAvatarRecipe>(&raw).ok())
         .filter(|r| r.validate().is_ok());
 
@@ -224,15 +328,12 @@ pub fn read_avatar_metadata(bot_root: &Path) -> (Option<String>, Option<BotAvata
 /// Reads validated raw PNG bytes for `GET /api/bots/{id}/avatar`.
 pub fn read_avatar_png(bot_root: &Path) -> Result<Option<Vec<u8>>, DaemonError> {
     let png_path = avatar_png_path(bot_root);
-    match fs::read(&png_path) {
-        Ok(bytes) => {
+    match read_file_bounded(&png_path, MAX_AVATAR_PNG_BYTES)? {
+        Some(bytes) => {
             validate_avatar_png(&bytes)?;
             Ok(Some(bytes))
         }
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(err) => Err(DaemonError::Internal(format!(
-            "failed to read bot avatar: {err}"
-        ))),
+        None => Ok(None),
     }
 }
 
@@ -248,7 +349,10 @@ pub fn write_avatar_atomic(
     }
 
     let png_path = avatar_png_path(bot_root);
-    let tmp_png = bot_root.join(format!(".{AVATAR_PNG_FILENAME}.tmp"));
+    let tmp_png = bot_root.join(format!(
+        ".{AVATAR_PNG_FILENAME}.tmp.{}",
+        Uuid::new_v4().simple()
+    ));
     fs::write(&tmp_png, png_bytes).map_err(|err| {
         DaemonError::Internal(format!("failed to write temporary avatar PNG: {err}"))
     })?;
@@ -263,7 +367,10 @@ pub fn write_avatar_atomic(
             let json = serde_json::to_string_pretty(r).map_err(|err| {
                 DaemonError::Internal(format!("failed to serialize avatar recipe: {err}"))
             })?;
-            let tmp_json = bot_root.join(format!(".{AVATAR_RECIPE_FILENAME}.tmp"));
+            let tmp_json = bot_root.join(format!(
+                ".{AVATAR_RECIPE_FILENAME}.tmp.{}",
+                Uuid::new_v4().simple()
+            ));
             fs::write(&tmp_json, json).map_err(|err| {
                 DaemonError::Internal(format!("failed to write temporary avatar recipe: {err}"))
             })?;
@@ -308,6 +415,9 @@ mod tests {
         bytes.extend_from_slice(&height.to_be_bytes());
         bytes.extend_from_slice(&[8, 6, 0, 0, 0]); // bit depth, color type, etc.
         bytes.extend_from_slice(&[0, 0, 0, 0]); // placeholder CRC
+        bytes.extend_from_slice(&0u32.to_be_bytes());
+        bytes.extend_from_slice(b"IEND");
+        bytes.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
         bytes
     }
 

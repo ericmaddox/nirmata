@@ -22,6 +22,15 @@ All notable changes to Nirmata are documented in this file.
 - **Opt-In Shared Team Memory (PR #42)**: Isolated per-bot memory by default with explicit `MemoryScope::Shared` opt-in.
 - **Interactive Browser Takeover, OpenAPI 3.x Policy Previewer & Tailscale Serve Guide (PR #43)**: Pause/resume live browser takeover, OpenAPI allowlist previewer, and `docs/remote-access.md`.
 
+## [1.0.3] - 2026-12-21
+
+### Added
+- **Grok-Bot Chief-of-Staff Handoff UX (PR #34)**: Natural-language Lead handoff formatting, echo/raw-JSON reply guard, and cleaner delegation prompts.
+
+### Fixed
+- **Slim Dev Builds & Headless Chrome Cleanup (PR #33)**: Reduced debug artifact size (`debug = "line-tables-only"`, `incremental = false`) and ensured headless Chrome sessions shut down cleanly without leaking temp profiles.
+- **Chief-of-Staff Tool-Leak Guardrails & Tool Aliases (PRs #35–#36)**: Suppressed raw tool-call JSON leaks on Lead replies, accepted `function`/`tool` aliases, supported directory listing in `file_read`, and stripped `<tool_response>` tags.
+
 ## [1.0.2] - 2026-12-20
 
 ### Fixed
