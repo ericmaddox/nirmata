@@ -404,3 +404,173 @@ async fn p3_5_webhook_turn_pinned_to_ask_mode_under_turbo() {
 
     handle.abort();
 }
+
+#[tokio::test]
+async fn p3_6_webhook_force_ask_and_taint_propagate_through_handoff_and_approval_resume() {
+    let tmp = TempDir::new().unwrap();
+    let (forge_dir, forge_ws) = setup_worker_bot(tmp.path());
+
+    // Also create a Lead (coordinator) bot with handoff enabled.
+    let coord_dir = tmp.path().join("coordinator");
+    let coord_ws = coord_dir.join("workspace");
+    fs::create_dir_all(&coord_ws).unwrap();
+    fs::create_dir_all(coord_dir.join("skills")).unwrap();
+    fs::create_dir_all(coord_dir.join("memory")).unwrap();
+    let coord_ws_esc = coord_ws.to_string_lossy().replace('\\', "\\\\");
+    fs::write(
+        coord_dir.join("bot.toml"),
+        format!(
+            r#"[bot]
+id = "coordinator"
+name = "Coordinator"
+role = "lead"
+
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "mock-model"
+max_context_tokens = 16384
+
+[tools]
+enabled = ["handoff"]
+
+[permissions]
+profile = "lead_coordinator"
+allowed_paths = ["{coord_ws_esc}"]
+"#
+        ),
+    )
+    .unwrap();
+    fs::write(coord_dir.join("SOUL.md"), "# Coordinator\n").unwrap();
+
+    let daemon_token = "daemon-master-token-p3-6";
+    let state = build_state(
+        &forge_dir,
+        &forge_ws,
+        daemon_token,
+        vec![
+            // Coordinator receives webhook and hands off to Forge.
+            ScriptedResponse::tool_call(
+                "tc-handoff-1",
+                "handoff",
+                json!({
+                    "to_bot": "forge",
+                    "assignment": "Run two shell commands.",
+                    "tool_scope": ["shell"]
+                })
+                .to_string(),
+            ),
+            // Forge proposes shell #1 -> MUST prompt (not auto-approved via Turbo or delegated Turbo).
+            ScriptedResponse::tool_call(
+                "tc-forge-sh-1",
+                "shell",
+                json!({ "command": "echo first" }).to_string(),
+            ),
+            // After human approves shell #1, Forge proposes shell #2 -> MUST STILL prompt (force_ask survives resume!).
+            ScriptedResponse::tool_call(
+                "tc-forge-sh-2",
+                "shell",
+                json!({ "command": "echo second" }).to_string(),
+            ),
+            ScriptedResponse::text("Ran both."),
+            ScriptedResponse::text("Coordinator done."),
+        ],
+    );
+    state
+        .load_bot_folder(&coord_dir, coord_ws)
+        .unwrap();
+
+    // Put BOTH Coordinator (Lead) and Forge (Worker) in Turbo mode!
+    {
+        let c = state.get_bot("coordinator").unwrap();
+        c.lock().unwrap().approval_mode = ApprovalMode::Turbo;
+        let f = state.get_bot("forge").unwrap();
+        f.lock().unwrap().approval_mode = ApprovalMode::Turbo;
+    }
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    // Register webhook targeting Coordinator.
+    let created: Value = http
+        .post(format!("{base}/api/schedules"))
+        .bearer_auth(daemon_token)
+        .json(&json!({
+            "id": "hook-lead-handoff",
+            "bot_id": "coordinator",
+            "interval_secs": 3600,
+            "prompt": "Delegate to forge.",
+            "enabled": true,
+            "trigger": "webhook"
+        }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let secret = created["webhook_secret"].as_str().unwrap().to_string();
+
+    // 1. Trigger webhook into Turbo Coordinator -> hands off to Turbo Forge -> Forge MUST pause for approval!
+    let res = http
+        .post(format!("{base}/api/webhooks/hook-lead-handoff"))
+        .header("x-webhook-secret", &secret)
+        .header("x-webhook-nonce", "nonce-handoff-1")
+        .body(r#"{"task":"run"}"#)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res.status(), 200);
+
+    // Forge must have a pending approval for shell #1 (NOT auto-approved via Turbo or delegated Turbo).
+    let forge_session: nirmata_daemon::BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .bearer_auth(daemon_token)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        forge_session.pending_approvals.len(),
+        1,
+        "webhook -> Turbo Lead -> Turbo Worker handoff MUST pause Forge for approval (got {:?})",
+        forge_session.pending_approvals
+    );
+    let token1 = forge_session.pending_approvals[0].token_id.clone();
+
+    // Forge must also be marked tainted (propagated from webhook-tainted Coordinator).
+    {
+        let f = state.get_bot("forge").unwrap();
+        assert!(
+            f.lock().unwrap().taint_state.is_tainted(),
+            "worker receiving handoff from webhook-tainted Lead must inherit taint"
+        );
+    }
+
+    // Clear Forge's taint explicitly BEFORE approving shell #1 to prove `force_ask` ITSELF
+    // survives approval-resume independently of taint!
+    {
+        let f = state.get_bot("forge").unwrap();
+        f.lock().unwrap().taint_state = nirmata_core::TaintState::Clean;
+    }
+
+    // 2. Human approves shell #1 -> Forge proposes shell #2 -> MUST STILL prompt (force_ask survives resume)!
+    let res2 = http
+        .post(format!("{base}/api/approvals/{token1}/approve"))
+        .bearer_auth(daemon_token)
+        .json(&json!({}))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(res2.status(), 200);
+    let turn2: TurnResult = res2.json().await.unwrap();
+    assert!(
+        matches!(turn2, TurnResult::WaitingApproval { .. }),
+        "second shell call after approval-resume must STILL prompt (force_ask must survive resume even if taint cleared), got {turn2:?}"
+    );
+
+    handle.abort();
+}

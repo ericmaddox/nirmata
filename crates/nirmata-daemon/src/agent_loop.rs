@@ -615,6 +615,7 @@ pub async fn resolve_approval(
                 record.is_delegated,
                 Some(&record.card_id),
                 Some(&record.tool_call_id),
+                record.force_ask,
             )
             .await
         } else {
@@ -737,7 +738,7 @@ pub async fn resolve_approval(
         record.is_delegated,
         record.message_start_idx,
         record.delegated_turbo_from,
-        false,
+        record.force_ask,
     )
     .await;
     state.persist_bot_session(&bot_id);
@@ -2072,6 +2073,7 @@ async fn process_tool_calls(
                         run_id: Some(run_id.to_string()),
                         message_start_idx,
                         delegated_turbo_from: delegated_turbo_from.map(str::to_string),
+                        force_ask,
                     },
                 );
             }
@@ -2167,6 +2169,7 @@ async fn process_tool_calls(
                 is_delegated,
                 Some(&card_id),
                 Some(&tc.id),
+                force_ask,
             )
             .await
         } else {
@@ -2385,6 +2388,7 @@ async fn process_tool_calls(
                                 is_delegated,
                                 Some(&card_id),
                                 Some(&tc.id),
+                                force_ask,
                             )
                             .await
                         } else {
@@ -2501,6 +2505,7 @@ async fn process_tool_calls(
                             run_id: Some(run_id.to_string()),
                             message_start_idx,
                             delegated_turbo_from: delegated_turbo_from.map(str::to_string),
+                            force_ask,
                         },
                     );
                 }
@@ -3291,6 +3296,7 @@ async fn execute_handoff_tool_proposal(
     is_delegated: bool,
     from_card_id: Option<&str>,
     from_tool_call_id: Option<&str>,
+    force_ask: bool,
 ) -> Result<ToolExecutionOutcome, nirmata_tools::ToolError> {
     // 1. Strict 1-hop & Lead-only enforcement (fail-closed before policy or execution).
     if ctx.bot_config.bot.role != BotRole::Lead || is_delegated {
@@ -3414,6 +3420,7 @@ async fn execute_handoff_tool_proposal(
         req,
         from_card_id.map(str::to_string),
         from_tool_call_id.map(str::to_string),
+        force_ask,
     ))
     .await
     .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
@@ -3593,7 +3600,7 @@ pub async fn execute_handoff(
     state: Arc<DaemonState>,
     req: HandoffRequest,
 ) -> Result<HandoffRequest, DaemonError> {
-    execute_handoff_with_card(state, req, None, None).await
+    execute_handoff_with_card(state, req, None, None, false).await
 }
 
 async fn execute_handoff_with_card(
@@ -3601,6 +3608,7 @@ async fn execute_handoff_with_card(
     mut req: HandoffRequest,
     from_card_id: Option<String>,
     from_tool_call_id: Option<String>,
+    force_ask: bool,
 ) -> Result<HandoffRequest, DaemonError> {
     req.validate()?;
 
@@ -3790,11 +3798,33 @@ async fn execute_handoff_with_card(
         Some(req.tool_scope.clone())
     };
 
-    let delegated_turbo_from = from_arc
+    let (from_is_tainted, from_is_turbo) = from_arc
         .lock()
         .ok()
-        .filter(|b| b.approval_mode == crate::state::ApprovalMode::Turbo)
-        .map(|_| req.from_bot.clone());
+        .map(|b| {
+            (
+                b.taint_state.is_tainted(),
+                b.approval_mode == crate::state::ApprovalMode::Turbo,
+            )
+        })
+        .unwrap_or((false, false));
+
+    // Propagate Lead's taint transitively to the worker so untrusted webhook/web context
+    // cannot escape approval gates across a handoff boundary.
+    if from_is_tainted {
+        if let Ok(mut to_bot) = to_arc.lock() {
+            to_bot
+                .taint_state
+                .mark_tainted("handoff", format!("from:{}", req.from_bot));
+        }
+    }
+
+    let worker_force_ask = force_ask || from_is_tainted;
+    let delegated_turbo_from = if !worker_force_ask && from_is_turbo {
+        Some(req.from_bot.clone())
+    } else {
+        None
+    };
 
     let turn_outcome = run_scoped_bot_turn(
         Arc::clone(&state),
@@ -3805,7 +3835,7 @@ async fn execute_handoff_with_card(
         false,
         true,
         delegated_turbo_from,
-        false,
+        worker_force_ask,
     )
     .await;
 

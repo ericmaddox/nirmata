@@ -403,6 +403,8 @@ pub(crate) struct PendingApprovalRecord {
     pub message_start_idx: Option<usize>,
     /// Delegating Lead bot ID if this turn inherited scoped Turbo mode for a single handoff.
     pub delegated_turbo_from: Option<String>,
+    /// When `true`, approval-resume stays pinned to `ApprovalMode::Ask` (e.g. webhook-originated turns).
+    pub force_ask: bool,
 }
 
 /// Tracks an in-flight 1-hop handoff paused awaiting human approval on `to_bot`,
@@ -2336,6 +2338,7 @@ allowed_paths = ["{ws_escaped}"]
                 run_id: None,
                 message_start_idx: None,
                 delegated_turbo_from: None,
+                force_ask: false,
             },
         );
         state.trigger_bot_kill("bot-1", "test kill").unwrap();
