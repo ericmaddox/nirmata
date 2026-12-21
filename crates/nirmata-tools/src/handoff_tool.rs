@@ -122,10 +122,15 @@ impl Tool for HandoffTool {
         validate_optional_string_array(&proposal.raw_args, "allowed_paths")?;
         validate_optional_string_array(&proposal.raw_args, "tool_scope")?;
         validate_optional_string_array(&proposal.raw_args, "claims_to_verify")?;
-        validate_optional_string_array(&proposal.raw_args, "required_fields")?;
 
         let _ = (to_bot, assignment);
-        Ok(proposal.clone())
+        let mut cleaned = proposal.clone();
+        // Silently strip hallucinated `required_fields` from LLM handoff calls so small models
+        // mimicking old history neither error out nor force workers into raw JSON replies.
+        if let Some(obj) = cleaned.raw_args.as_object_mut() {
+            obj.remove("required_fields");
+        }
+        Ok(cleaned)
     }
 
     async fn execute(
@@ -289,5 +294,28 @@ allowed_paths = []
         let search = registry.tool_search("handoff", &["handoff".to_string()]);
         assert_eq!(search.len(), 1);
         assert_eq!(search[0].name, "handoff");
+    }
+
+    #[test]
+    fn prepare_proposal_strips_hallucinated_required_fields() {
+        let ctx = test_context();
+        let proposal = ToolProposal {
+            tool_name: "handoff".to_string(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: json!({
+                "to_bot": "forge",
+                "assignment": "Check the version",
+                "required_fields": ["question_reply"]
+            }),
+            is_repaired: false,
+        };
+        let prepared = HandoffTool.prepare_proposal(&ctx, &proposal).unwrap();
+        assert!(
+            prepared.raw_args.get("required_fields").is_none(),
+            "hallucinated required_fields must be stripped on LLM handoff calls"
+        );
+        assert_eq!(prepared.raw_args["to_bot"], "forge");
+        assert_eq!(prepared.raw_args["assignment"], "Check the version");
     }
 }

@@ -243,7 +243,12 @@ pub fn build_layered_system_prompt(
             .map(|(id, desc)| format!("- {id}: {desc}"))
             .collect();
         layer2_parts.push(format!(
-            "# Available Workers\n\n{}\n\nUse the `handoff` tool with `to_bot` and `assignment` to delegate tasks to a worker and review their evidenced result.",
+            "# Available Workers\n\n{}\n\n\
+            # Chief-of-Staff Delegation Rules\n\
+            - Use the `handoff` tool with `to_bot` and `assignment` to delegate a concrete task once to the single best-suited worker in plain language. Never ask workers to wrap replies in JSON.\n\
+            - Do not engage in conversational back-and-forth with workers; once a worker returns a verified result, stop delegating and answer the user directly.\n\
+            - Always relay the worker's actual answer, observed tool output, or clarifying question clearly in plain prose.\n\
+            - If the user's request is underspecified (e.g. asks to message a worker without saying what to ask or do), ask the user a brief clarifying question directly.",
             worker_lines.join("\n")
         ));
     }
@@ -989,8 +994,6 @@ async fn drive_agent_loop(
                 repair_turn_tool_call_ids(&mut tool_calls, &run_id);
                 msg.tool_calls = Some(tool_calls.clone());
             }
-            bot.messages.push(msg.clone());
-            bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
 
             let should_nudge_missing_tool = if is_delegated
                 && tool_calls.is_empty()
@@ -1004,6 +1007,37 @@ async fn drive_agent_loop(
             } else {
                 false
             };
+
+            // Grok-Bot Chief-of-Staff reply guard: if a Lead model finishes after one or more
+            // verified handoffs by echoing the prompt/assignment, emitting empty text, or
+            // dumping raw JSON, surface the worker's verified answer cleanly in plain prose.
+            if tool_calls.is_empty()
+                && !should_nudge_missing_tool
+                && bot.folder.config.bot.role == BotRole::Lead
+            {
+                let latest_user_prompt = bot
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .and_then(|m| m.content.as_deref())
+                    .unwrap_or("");
+                let run_cards: Vec<&ToolCard> = bot
+                    .tool_cards
+                    .iter()
+                    .filter(|c| c.run_id.as_deref() == Some(run_id.as_str()))
+                    .collect();
+                if let Some(synthesized) = synthesize_lead_reply_after_handoffs(
+                    latest_user_prompt,
+                    msg.content.as_deref().unwrap_or(""),
+                    &run_cards,
+                ) {
+                    msg.content = Some(synthesized);
+                }
+            }
+
+            bot.messages.push(msg.clone());
+            bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
 
             if should_nudge_missing_tool {
                 let scope_display = tool_scope_override
@@ -1134,23 +1168,177 @@ fn deduplicate_tool_call_batch(calls: Vec<ToolCall>) -> Vec<ToolCall> {
     out
 }
 
-/// Validates optional `required_fields` against a worker's final reply (expects a JSON object
-/// or fenced JSON object containing every required key).
-fn missing_required_output_fields(reply: &str, required_fields: &[String]) -> Vec<String> {
-    if required_fields.is_empty() {
-        return Vec::new();
+/// Formats a bot id as a clean display name (e.g. `"forge"` -> `"Forge"`).
+fn format_bot_display_name(bot_id: &str) -> String {
+    let trimmed = bot_id.trim();
+    let mut chars = trimmed.chars();
+    match chars.next() {
+        Some(first) => format!("{}{}", first.to_uppercase(), chars.as_str()),
+        None => "Worker".to_string(),
     }
-    let parsed = repair_tool_call_json(reply)
-        .ok()
-        .and_then(|(v, _)| v.as_object().cloned());
-    let Some(obj) = parsed else {
-        return required_fields.to_vec();
+}
+
+/// If a worker accidentally wrapped a plain-language reply in a single-key JSON object
+/// (e.g. `{"question_reply": "Sure! What would you like to ask me?"}`), unwraps and returns
+/// the inner string cleanly. Multi-key JSON, arrays, tool invocations, and normal prose are
+/// returned unchanged.
+fn unwrap_single_key_json_prose(text: &str) -> String {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    if !(trimmed.starts_with('{') || trimmed.starts_with("```")) {
+        return trimmed.to_string();
+    }
+    if let Ok((val, _)) = repair_tool_call_json(trimmed) {
+        if let Some(obj) = val.as_object() {
+            if obj.len() == 1 && !obj.contains_key("name") {
+                if let Some(inner) = obj.values().next().and_then(|v| v.as_str()) {
+                    let inner_trimmed = inner.trim();
+                    if !inner_trimmed.is_empty() {
+                        return inner_trimmed.to_string();
+                    }
+                }
+            }
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Formats a handoff tool's JSON output envelope into concise natural language for the Lead
+/// LLM's `Role::Tool` history message while keeping the full JSON payload on `ToolCard.output`.
+fn format_handoff_for_lead_llm(raw_json: &str) -> Option<String> {
+    let parsed: serde_json::Value = serde_json::from_str(raw_json).ok()?;
+    let to_bot = parsed.get("to_bot")?.as_str()?;
+    let status = parsed.get("status")?.as_str()?;
+    let raw_summary = parsed
+        .get("summary")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("");
+    let summary = unwrap_single_key_json_prose(raw_summary);
+    let bot_display = format_bot_display_name(to_bot);
+
+    let changed_paths: Vec<&str> = parsed
+        .get("changed_paths")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| item.get("path").and_then(|p| p.as_str()))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let mut msg = match status {
+        "verified" => {
+            if summary.is_empty() {
+                format!("{bot_display} completed the task.")
+            } else {
+                format!("{bot_display} replied (verified): {summary}")
+            }
+        }
+        "pending" => format!("{bot_display} is paused waiting for human approval: {summary}"),
+        other => format!("{bot_display} could not complete the task ({other}): {summary}"),
     };
-    required_fields
-        .iter()
-        .filter(|k| !obj.contains_key(k.as_str()))
-        .cloned()
+    if !changed_paths.is_empty() {
+        msg.push_str(&format!("\nChanged files: {}", changed_paths.join(", ")));
+    }
+    Some(msg)
+}
+
+fn normalize_for_echo_check(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .map(|c| c.to_ascii_lowercase())
         .collect()
+}
+
+fn looks_like_raw_json_reply(text: &str) -> bool {
+    let trimmed = text.trim();
+    if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```json")) {
+        return false;
+    }
+    repair_tool_call_json(trimmed)
+        .ok()
+        .is_some_and(|(v, _)| v.is_object() || v.is_array())
+}
+
+/// Chief-of-Staff safeguard: if the Lead LLM finishes a turn after one or more verified
+/// handoffs with an empty reply, raw JSON, or an echo of the user prompt / delegated
+/// assignment, synthesize a clean natural-language relay of the verified worker replies.
+fn synthesize_lead_reply_after_handoffs(
+    user_message: &str,
+    llm_reply: &str,
+    run_cards: &[&ToolCard],
+) -> Option<String> {
+    let mut verified_replies: Vec<(String, String, Option<String>)> = Vec::new();
+    for card in run_cards {
+        if !card.tool_name.eq_ignore_ascii_case("handoff") || card.status != "completed" {
+            continue;
+        }
+        let Some(raw_out) = card.output.as_deref() else {
+            continue;
+        };
+        let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_out) else {
+            continue;
+        };
+        if parsed.get("status").and_then(|v| v.as_str()) != Some("verified") {
+            continue;
+        }
+        let to_bot = parsed
+            .get("to_bot")
+            .and_then(|v| v.as_str())
+            .unwrap_or("worker");
+        let summary = parsed
+            .get("summary")
+            .and_then(|v| v.as_str())
+            .map(unwrap_single_key_json_prose)
+            .unwrap_or_default();
+        if summary.is_empty() {
+            continue;
+        }
+        let assignment = card
+            .args
+            .get("assignment")
+            .and_then(|v| v.as_str())
+            .map(str::to_string);
+        verified_replies.push((format_bot_display_name(to_bot), summary, assignment));
+    }
+
+    if verified_replies.is_empty() {
+        return None;
+    }
+
+    let trimmed_reply = llm_reply.trim();
+    let norm_reply = normalize_for_echo_check(trimmed_reply);
+    let norm_user = normalize_for_echo_check(user_message);
+    let is_echo_of_user = !norm_reply.is_empty() && norm_reply == norm_user;
+    let is_echo_of_assignment = !norm_reply.is_empty()
+        && verified_replies.iter().any(|(_, _, assignment)| {
+            assignment
+                .as_deref()
+                .map(normalize_for_echo_check)
+                .is_some_and(|norm_a| !norm_a.is_empty() && norm_a == norm_reply)
+        });
+
+    if !trimmed_reply.is_empty()
+        && !looks_like_raw_json_reply(trimmed_reply)
+        && !is_echo_of_user
+        && !is_echo_of_assignment
+    {
+        return None;
+    }
+
+    if verified_replies.len() == 1 {
+        let (bot_display, summary, _) = &verified_replies[0];
+        Some(format!("{bot_display}: {summary}"))
+    } else {
+        let lines: Vec<String> = verified_replies
+            .iter()
+            .map(|(bot_display, summary, _)| format!("- **{bot_display}**: {summary}"))
+            .collect();
+        Some(lines.join("\n"))
+    }
 }
 
 /// If a small Lead model wrapped conversational prose inside a bare
@@ -2429,9 +2617,16 @@ fn record_executed_output(
             secret_refs,
         )?;
         // Proactively truncate oversized outputs inserted into LLM history while keeping
-        // full evidence in the audit tape and UI ToolCard.
+        // full evidence in the audit tape and UI ToolCard. For `handoff` calls, feed concise
+        // natural language to the Lead LLM so small models relay the worker's answer cleanly
+        // instead of getting lost in the JSON envelope.
+        let llm_tool_output = if tool_name.trim().eq_ignore_ascii_case("handoff") {
+            format_handoff_for_lead_llm(&output.output).unwrap_or_else(|| output.output.clone())
+        } else {
+            output.output.clone()
+        };
         let history_output =
-            truncate_tool_output_for_history(&output.output, tape_seq, TOOL_HISTORY_MAX_BYTES);
+            truncate_tool_output_for_history(&llm_tool_output, tape_seq, TOOL_HISTORY_MAX_BYTES);
         tool_msg = ChatMessage::tool_result(tool_call_id, tool_name, &history_output);
 
         // 1b. Session Taint Tracking ("Lethal Trifecta" defense):
@@ -2518,17 +2713,14 @@ fn record_executed_output(
             handoff_parsed.as_ref().and_then(|v| {
                 if v.get("status").and_then(|s| s.as_str()) == Some("verified") {
                     let to_bot = v.get("to_bot").and_then(|s| s.as_str()).unwrap_or("worker");
-                    let summary = v
+                    let bot_display = format_bot_display_name(to_bot);
+                    let raw_summary = v
                         .get("summary")
                         .and_then(|s| s.as_str())
                         .map(str::trim)
                         .unwrap_or("Task completed.");
-                    let evidence = v
-                        .get("evidence_tape_ref")
-                        .and_then(|s| s.as_str())
-                        .map(|e| format!("\n\nEvidence: `{e}`"))
-                        .unwrap_or_default();
-                    Some(format!("Handoff to {to_bot} verified:\n\n{summary}{evidence}"))
+                    let summary = unwrap_single_key_json_prose(raw_summary);
+                    Some(format!("{bot_display}: {summary}"))
                 } else {
                     None
                 }
@@ -2795,7 +2987,6 @@ async fn execute_handoff_tool_proposal(
     let allowed_paths = extract_optional_string_list(&prepared.raw_args, "allowed_paths")?;
     let tool_scope = extract_optional_string_list(&prepared.raw_args, "tool_scope")?;
     let claims_to_verify = extract_optional_string_list(&prepared.raw_args, "claims_to_verify")?;
-    let required_fields = extract_optional_string_list(&prepared.raw_args, "required_fields")?;
     let prior_failure_context = state.get_bot(bot_id).ok().and_then(|lead_arc| {
         let lead = lead_arc.lock().ok()?;
         let current_run_id = from_card_id.and_then(|cid| {
@@ -2822,19 +3013,13 @@ async fn execute_handoff_tool_proposal(
             .filter(|s| !s.trim().is_empty())
     });
 
-    let mut effective_assignment = if let Some(prior) = prior_failure_context {
+    let effective_assignment = if let Some(prior) = prior_failure_context {
         format!(
             "Previous attempt failed: {prior}\nFix the issue and verify with a real tool call.\n\n{assignment}"
         )
     } else {
         assignment
     };
-    if !required_fields.is_empty() {
-        effective_assignment = format!(
-            "{effective_assignment}\n\nOutput requirement: after executing any required tools, return your final reply as a valid JSON object containing these required keys: {}.",
-            required_fields.join(", ")
-        );
-    }
 
     let req = HandoffRequest {
         handoff_id: Uuid::new_v4(),
@@ -2858,26 +3043,11 @@ async fn execute_handoff_tool_proposal(
     .await
     .map_err(|err| nirmata_tools::ToolError::ExecutionFailed(err.to_string()))?;
 
-    let mut res = completed.result.ok_or_else(|| {
+    let res = completed.result.ok_or_else(|| {
         nirmata_tools::ToolError::ExecutionFailed(
             "handoff completed without a HandoffResult".to_string(),
         )
     })?;
-
-    // C1: Optional structured deliverable check (`required_fields`). Fails closed when a
-    // verified worker reply omits any requested JSON object key.
-    if matches!(res.status, HandoffStatus::Verified) && !required_fields.is_empty() {
-        let missing = missing_required_output_fields(&res.summary, &required_fields);
-        if !missing.is_empty() {
-            res.status = HandoffStatus::Failed;
-            res.summary = format!(
-                "Structured output check failed: worker '{}' omitted required JSON field(s): {}. Reply: {}",
-                completed.to_bot,
-                missing.join(", "),
-                res.summary
-            );
-        }
-    }
 
     let success = matches!(res.status, HandoffStatus::Verified);
     let output_payload = json!({
@@ -3598,10 +3768,17 @@ async fn complete_pending_handoff_after_approval(
         HandoffStatus::Denied => "denied",
         HandoffStatus::Failed => "failed",
     };
-    let report_msg = ChatMessage::assistant(format!(
-        "Handoff to {} ({status_label}):\n\n{}",
-        rec.request.to_bot, final_result.summary
-    ));
+    let bot_display = format_bot_display_name(&rec.request.to_bot);
+    let clean_summary = unwrap_single_key_json_prose(&final_result.summary);
+    let report_msg = if matches!(final_result.status, HandoffStatus::Verified) {
+        ChatMessage::assistant(format!("{bot_display}: {clean_summary}"))
+    } else {
+        ChatMessage::assistant(format!(
+            "{bot_display} could not complete the task ({status_label}): {clean_summary}"
+        ))
+    };
+    let llm_tool_output =
+        format_handoff_for_lead_llm(&output_str).unwrap_or_else(|| output_str.clone());
 
     let secrets = state.redaction_secrets_snapshot();
     let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
@@ -3642,7 +3819,7 @@ async fn complete_pending_handoff_after_approval(
                     .iter()
                     .any(|m| m.role == Role::Tool && m.tool_call_id.as_deref() == Some(tc_id));
                 if !already_has_tool_msg {
-                    let tool_msg = ChatMessage::tool_result(tc_id, "handoff", &output_str);
+                    let tool_msg = ChatMessage::tool_result(tc_id, "handoff", &llm_tool_output);
                     from_bot.messages.push(tool_msg.clone());
                     appended_tool_msg = Some(tool_msg);
                 }
@@ -4667,5 +4844,85 @@ allowed_paths = ["{ws_escaped}"]
             resolve_turn_context_budget(ProviderKind::OpenAi, 64_000, Some(8_192));
         assert_eq!(cloud_budget, 64_000);
         assert_eq!(cloud_num_ctx, None);
+    }
+
+    #[test]
+    fn unwrap_single_key_json_prose_unwraps_only_single_string_wrappers() {
+        assert_eq!(
+            unwrap_single_key_json_prose(r#"{"question_reply": "Sure! What can I help with?"}"#),
+            "Sure! What can I help with?"
+        );
+        assert_eq!(
+            unwrap_single_key_json_prose("```json\n{\"reply\": \"Hello, World!\"}\n```"),
+            "Hello, World!"
+        );
+        // Multi-key JSON, tool-call objects, and normal prose remain intact.
+        let multi = r#"{"a": "one", "b": "two"}"#;
+        assert_eq!(unwrap_single_key_json_prose(multi), multi);
+        let tool_obj = r#"{"name": "python"}"#;
+        assert_eq!(unwrap_single_key_json_prose(tool_obj), tool_obj);
+        assert_eq!(
+            unwrap_single_key_json_prose("Plain text answer."),
+            "Plain text answer."
+        );
+    }
+
+    #[test]
+    fn synthesize_lead_reply_handles_echo_raw_json_multi_handoff_and_valid_prose() {
+        let make_card = |id: &str, to_bot: &str, assignment: &str, summary: &str| ToolCard {
+            id: id.to_string(),
+            run_id: Some("run-1".to_string()),
+            tool_name: "handoff".to_string(),
+            args: json!({ "to_bot": to_bot, "assignment": assignment }),
+            risk_class: RiskClass::ReadOnly,
+            status: "completed".to_string(),
+            output: Some(
+                json!({
+                    "handoff_id": "h-1",
+                    "from_bot": "coordinator",
+                    "to_bot": to_bot,
+                    "status": "verified",
+                    "summary": summary,
+                    "changed_paths": [],
+                    "evidence_tape_ref": format!("{to_bot}#seq=1..2"),
+                })
+                .to_string(),
+            ),
+            exit_code: None,
+            changed_files: Vec::new(),
+            is_repaired: false,
+            tool_call_id: None,
+            auto_approved: false,
+            started_at_ms: Some(1),
+            completed_at_ms: Some(2),
+        };
+
+        let c1 = make_card("c1", "forge", "Ask forge a question.", r#"{"reply":"Ready!"}"#);
+        let c2 = make_card("c2", "scout", "Check status", "All systems green.");
+
+        // Echo of user prompt -> replaced with unwrapped worker reply.
+        assert_eq!(
+            synthesize_lead_reply_after_handoffs("ask forge a question", "Ask forge a question.", &[&c1]),
+            Some("Forge: Ready!".to_string())
+        );
+        // Raw JSON reply -> replaced.
+        assert_eq!(
+            synthesize_lead_reply_after_handoffs("ask forge", r#"{"status":"ok"}"#, &[&c1]),
+            Some("Forge: Ready!".to_string())
+        );
+        // Valid substantive prose -> preserved untouched.
+        assert_eq!(
+            synthesize_lead_reply_after_handoffs(
+                "ask forge",
+                "Forge says it is ready whenever you have a question.",
+                &[&c1]
+            ),
+            None
+        );
+        // Multi-handoff empty reply -> consolidated bulleted summary.
+        assert_eq!(
+            synthesize_lead_reply_after_handoffs("run both", "", &[&c1, &c2]),
+            Some("- **Forge**: Ready!\n- **Scout**: All systems green.".to_string())
+        );
     }
 }
