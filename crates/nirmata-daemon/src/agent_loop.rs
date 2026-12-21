@@ -2092,50 +2092,69 @@ async fn process_tool_calls(
                 approval_token,
                 reason,
             }) => {
-                // Turbo mode auto-approves `PolicyDecision::Ask` (never `Deny`) inside the
-                // enforced OS sandbox while preserving exact single-use token binding, TOCTOU
-                // SHA-256 verification, and full audit-tape provenance. Overnight mode stays
-                // conservative and always holds destructive/external actions for human review.
-                let is_turbo = !overnight_mode
-                    && (delegated_turbo_from.is_some()
-                        || bot_arc
-                            .lock()
-                            .ok()
-                            .is_some_and(|b| b.approval_mode == crate::state::ApprovalMode::Turbo));
-                if is_turbo && state.policy_engine.approvals().approve(&approval_token).is_ok() {
+                // Rule overrides & approval mode evaluation (strict precedence):
+                // 1. `block_rules` -> hard deny even in Turbo mode.
+                // 2. `allow_rules` -> auto-approve exact tool/host match with audit provenance.
+                // 3. `Turbo` -> auto-approve `PolicyDecision::Ask` inside OS sandbox (not overnight).
+                // 4. `Auto` -> evaluate with `DeterministicIntentGate`; fall back to `Ask` if unsure.
+                let (approval_mode, allow_rules, block_rules, latest_user_intent) = bot_arc
+                    .lock()
+                    .ok()
+                    .map(|b| {
+                        let intent = b
+                            .messages
+                            .iter()
+                            .rev()
+                            .find(|m| m.role == Role::User)
+                            .and_then(|m| m.content.as_deref())
+                            .unwrap_or("")
+                            .to_string();
+                        (
+                            b.approval_mode,
+                            b.allow_rules.clone(),
+                            b.block_rules.clone(),
+                            intent,
+                        )
+                    })
+                    .unwrap_or((
+                        crate::state::ApprovalMode::Ask,
+                        Vec::new(),
+                        Vec::new(),
+                        String::new(),
+                    ));
+
+                let rule_override = crate::state::evaluate_rule_override(
+                    &tool_name,
+                    &parsed_args,
+                    &allow_rules,
+                    &block_rules,
+                );
+                if rule_override == Some(false) {
+                    let rule_target =
+                        crate::state::rule_target_for_proposal(&tool_name, &parsed_args);
+                    let deny_reason = format!(
+                        "Blocked by explicit bot rule '{rule_target}' (block rules override all approval modes, including Turbo)."
+                    );
                     if let Ok(mut bot) = bot_arc.lock() {
                         let _ = bot.log_tape(
-                            TapeEventType::ToolApproved,
+                            TapeEventType::ToolDenied,
                             json!({
                                 "token_id": approval_token,
                                 "tool_name": tool_name,
-                                "is_repaired": was_repaired,
-                                "auto": true,
-                                "mode": "turbo",
-                                "delegated_from": delegated_turbo_from,
-                                "reason": reason,
+                                "rule": rule_target,
+                                "reason": deny_reason,
                             }),
                             &secret_refs,
                         );
                     }
-                    let auto_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
-                        execute_handoff_tool_proposal(
-                            state,
-                            bot_id,
-                            &ctx,
-                            &prepared_proposal,
-                            Some(&approval_token),
-                            is_delegated,
-                            Some(&card_id),
-                            Some(&tc.id),
-                        )
-                        .await
-                    } else {
-                        state
-                            .tool_registry
-                            .execute(&ctx, &prepared_proposal, Some(&approval_token))
-                            .await
-                    };
+                    let deny_out = Ok(ToolExecutionOutcome::Executed(ToolOutput {
+                        success: false,
+                        output: deny_reason,
+                        exit_code: None,
+                        changed_files: Vec::new(),
+                        risk_class,
+                        screenshot_base64: None,
+                    }));
                     if let Some(halted) = handle_tool_execution_result(
                         state,
                         bot_id,
@@ -2145,13 +2164,106 @@ async fn process_tool_calls(
                         &tool_name,
                         &parsed_args,
                         was_repaired,
-                        true,
-                        auto_res,
+                        false,
+                        deny_out,
                         collected_changed_files,
                     )? {
                         return Ok(Some(halted));
                     }
                     continue;
+                }
+
+                let auto_approve_mode: Option<&'static str> = if rule_override == Some(true) {
+                    Some("allow_rule")
+                } else if !overnight_mode
+                    && (delegated_turbo_from.is_some()
+                        || approval_mode == crate::state::ApprovalMode::Turbo)
+                {
+                    Some("turbo")
+                } else if !overnight_mode && approval_mode == crate::state::ApprovalMode::Auto {
+                    let (allowed_paths, allowed_hosts, proposer_model) = bot_arc
+                        .lock()
+                        .ok()
+                        .map(|b| {
+                            (
+                                b.folder.config.permissions.allowed_paths.clone(),
+                                b.folder.config.permissions.network_allowlist.clone(),
+                                b.folder.config.effective_model().to_string(),
+                            )
+                        })
+                        .unwrap_or_default();
+                    let scope = crate::advisory_gate::IntentScope {
+                        approved_goal: latest_user_intent,
+                        allowed_paths: allowed_paths_override
+                            .cloned()
+                            .unwrap_or(allowed_paths),
+                        allowed_verbs: vec![tool_name.clone()],
+                        allowed_hosts,
+                        proposer_model,
+                    };
+                    let verdict = crate::advisory_gate::DeterministicIntentGate::new()
+                        .evaluate(&scope, &prepared_proposal, risk_class);
+                    if verdict.is_aligned() {
+                        Some("auto")
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                if let Some(mode_label) = auto_approve_mode {
+                    if state.policy_engine.approvals().approve(&approval_token).is_ok() {
+                        if let Ok(mut bot) = bot_arc.lock() {
+                            let _ = bot.log_tape(
+                                TapeEventType::ToolApproved,
+                                json!({
+                                    "token_id": approval_token,
+                                    "tool_name": tool_name,
+                                    "is_repaired": was_repaired,
+                                    "auto": true,
+                                    "mode": mode_label,
+                                    "delegated_from": delegated_turbo_from,
+                                    "reason": reason,
+                                }),
+                                &secret_refs,
+                            );
+                        }
+                        let auto_res = if tool_name.trim().eq_ignore_ascii_case("handoff") {
+                            execute_handoff_tool_proposal(
+                                state,
+                                bot_id,
+                                &ctx,
+                                &prepared_proposal,
+                                Some(&approval_token),
+                                is_delegated,
+                                Some(&card_id),
+                                Some(&tc.id),
+                            )
+                            .await
+                        } else {
+                            state
+                                .tool_registry
+                                .execute(&ctx, &prepared_proposal, Some(&approval_token))
+                                .await
+                        };
+                        if let Some(halted) = handle_tool_execution_result(
+                            state,
+                            bot_id,
+                            run_id,
+                            &tc.id,
+                            &card_id,
+                            &tool_name,
+                            &parsed_args,
+                            was_repaired,
+                            true,
+                            auto_res,
+                            collected_changed_files,
+                        )? {
+                            return Ok(Some(halted));
+                        }
+                        continue;
+                    }
                 }
 
                 let waiting_card = ToolCard {

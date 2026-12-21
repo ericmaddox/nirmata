@@ -12,7 +12,13 @@ export type BotStatus =
   | "paused"
   | "killed";
 
-export type ApprovalMode = "ask" | "turbo";
+export type ApprovalMode = "ask" | "auto" | "turbo";
+
+export interface BotRulesResponse {
+  bot_id: string;
+  allow_rules: string[];
+  block_rules: string[];
+}
 
 export interface SetApprovalModeResponse {
   bot_id: string;

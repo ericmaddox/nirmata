@@ -1171,6 +1171,8 @@ mod tests {
                 network_allowlist: Vec::new(),
                 allow_public_web: false,
                 allowed_interpreters: Vec::new(),
+                allow_rules: Vec::new(),
+                block_rules: Vec::new(),
             },
             budgets: BudgetsConfig::default(),
             mcp_servers: Vec::new(),

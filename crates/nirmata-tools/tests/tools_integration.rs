@@ -112,6 +112,8 @@ fn make_bot_config(
             network_allowlist: network_allowlist.into_iter().map(String::from).collect(),
             allow_public_web: false,
             allowed_interpreters: Vec::new(),
+            allow_rules: Vec::new(),
+            block_rules: Vec::new(),
         },
         budgets: BudgetsConfig::default(),
         mcp_servers: Vec::new(),

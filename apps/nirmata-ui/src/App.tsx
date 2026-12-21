@@ -585,11 +585,11 @@ export function App() {
     }
   };
 
-  const handleApprove = async (tokenId: string) => {
+  const handleApprove = async (tokenId: string, remember?: "allow") => {
     setResolvingToken(tokenId);
     setErrorMessage(null);
     try {
-      await api.approveToken(tokenId);
+      await api.approveToken(tokenId, remember);
       if (selectedBotId) {
         await Promise.all([
           fetchSession(selectedBotId),
@@ -609,11 +609,11 @@ export function App() {
     }
   };
 
-  const handleDeny = async (tokenId: string) => {
+  const handleDeny = async (tokenId: string, remember?: "block") => {
     setResolvingToken(tokenId);
     setErrorMessage(null);
     try {
-      await api.denyToken(tokenId);
+      await api.denyToken(tokenId, remember);
       if (selectedBotId) {
         await Promise.all([fetchSession(selectedBotId), fetchTape(selectedBotId)]);
       }
@@ -661,7 +661,7 @@ export function App() {
 
   const handleSetApprovalMode = async (
     botId: string,
-    mode: "ask" | "turbo",
+    mode: import("./types").ApprovalMode,
   ) => {
     setErrorMessage(null);
     try {

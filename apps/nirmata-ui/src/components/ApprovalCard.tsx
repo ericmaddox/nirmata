@@ -5,8 +5,8 @@ import { formatDisplayPath } from "../utils";
 interface ApprovalCardProps {
   approval: PendingApproval;
   resolvingToken: string | null;
-  onApprove: (tokenId: string) => void;
-  onDeny: (tokenId: string) => void;
+  onApprove: (tokenId: string, remember?: "allow") => void;
+  onDeny: (tokenId: string, remember?: "block") => void;
 }
 
 function formatJson(value: unknown): string {
@@ -190,11 +190,29 @@ export function ApprovalCard({
         </button>
         <button
           type="button"
+          className="btn-ghost"
+          disabled={busy}
+          title={`Always allow exact target '${approval.tool_name}' for this bot`}
+          onClick={() => onApprove(approval.token_id, "allow")}
+        >
+          Always allow
+        </button>
+        <button
+          type="button"
           className="btn-ghost approval-deny-btn"
           disabled={busy}
           onClick={() => onDeny(approval.token_id)}
         >
           Deny
+        </button>
+        <button
+          type="button"
+          className="btn-ghost approval-deny-btn"
+          disabled={busy}
+          title={`Block exact target '${approval.tool_name}' for this bot (overrides Turbo)`}
+          onClick={() => onDeny(approval.token_id, "block")}
+        >
+          Block
         </button>
       </div>
     </section>

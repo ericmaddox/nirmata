@@ -9,8 +9,8 @@ interface ToolActivityGroupProps {
   botNames?: Record<string, string>;
   approvalsByCardId: Record<string, PendingApproval>;
   resolvingToken: string | null;
-  onApprove: (tokenId: string) => void;
-  onDeny: (tokenId: string) => void;
+  onApprove: (tokenId: string, remember?: "allow") => void;
+  onDeny: (tokenId: string, remember?: "block") => void;
 }
 
 /**
