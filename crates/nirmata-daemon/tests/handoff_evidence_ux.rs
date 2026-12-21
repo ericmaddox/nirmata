@@ -178,6 +178,20 @@ async fn action_handoff_nudges_once_strips_extracted_json_and_verifies_on_recove
         .json()
         .await
         .unwrap();
+    // Content-extracted (repaired) tool calls are excluded from Turbo auto-approve and must
+    // prompt for explicit human approval first.
+    let turn = match turn {
+        TurnResult::WaitingApproval { token_id, .. } => http
+            .post(format!("{base}/api/approvals/{token_id}/approve"))
+            .json(&json!({}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap(),
+        other => panic!("expected WaitingApproval for repaired handoff, got {other:?}"),
+    };
     assert!(matches!(turn, TurnResult::Completed { .. }));
 
     // File must actually have been written after the one-shot nudge.

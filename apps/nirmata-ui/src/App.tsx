@@ -1221,6 +1221,10 @@ export function App() {
           onToggleSchedule={handleToggleSchedule}
           onResetSchedule={handleResetSchedule}
           onDeleteSchedule={handleDeleteSchedule}
+          onGetBotRules={(botId) => api.getBotRules(botId)}
+          onDeleteBotRule={(botId, kind, rule) =>
+            api.deleteBotRule(botId, kind, rule)
+          }
           onDismissError={() => setErrorMessage(null)}
           onDismissMorningReport={() => setMorningReport(null)}
           onDismissHandoffResult={() => setHandoffResult(null)}
