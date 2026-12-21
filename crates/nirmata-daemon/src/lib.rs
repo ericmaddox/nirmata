@@ -11,6 +11,7 @@ pub mod scheduler;
 pub mod session_store;
 pub mod snapshots;
 pub mod state;
+pub mod team_memory;
 pub mod team_room;
 
 pub use advisory_gate::{
@@ -57,6 +58,10 @@ pub use snapshots::{
 pub use state::{
     BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval, PromptLayerStats,
     ToolCard, WorkbenchState,
+};
+pub use team_memory::{
+    team_memory_path, MemoryScope, TeamMemoryEntry, TeamMemoryStore, TEAM_MEMORY_REL_PATH,
+    TEAM_MEMORY_SCHEMA_VERSION,
 };
 pub use team_room::{
     parse_mentions, run_team_chat, team_session_path, PersistedTeamSession, TeamRoomMessage,

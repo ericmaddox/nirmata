@@ -63,6 +63,9 @@ pub struct PersistedBotSession {
     /// Exact per-bot hard block rules (exact tool name or `host:<hostname>`). Overrides even Turbo.
     #[serde(default)]
     pub block_rules: Vec<String>,
+    /// Memory isolation scope (`isolated` default or opt-in `shared`).
+    #[serde(default)]
+    pub memory_scope: crate::team_memory::MemoryScope,
 }
 
 /// Returns the canonical path to `<memory_dir>/session.json`.
@@ -221,6 +224,7 @@ mod tests {
             approval_mode: ApprovalMode::Ask,
             allow_rules: Vec::new(),
             block_rules: Vec::new(),
+            memory_scope: crate::team_memory::MemoryScope::Isolated,
         }
     }
 
