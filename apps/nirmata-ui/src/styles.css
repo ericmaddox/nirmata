@@ -360,6 +360,7 @@ button:disabled {
 }
 
 .daemon-conn {
+  position: relative;
   display: flex;
   align-items: center;
   min-width: 0;
@@ -410,24 +411,53 @@ button:disabled {
 
 .daemon-url-text {
   font-variant-numeric: tabular-nums;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
-.daemon-url-form {
-  display: inline-flex;
+.daemon-url-popover {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 45;
+  width: 280px;
+  padding: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  background: var(--bg-elevated);
+  border: 1px solid var(--border-default);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.55);
+}
+
+.daemon-url-popover-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.daemon-url-popover-actions {
+  display: flex;
   align-items: center;
+  justify-content: flex-end;
   gap: 6px;
 }
 
 .daemon-url-input {
-  width: 176px;
-  height: 24px;
+  width: 100%;
+  height: 26px;
   padding: 0 8px;
   background: var(--bg-code);
-  border: 1px solid var(--border-focus);
+  border: 1px solid var(--border-default);
   border-radius: var(--radius-sm);
   color: var(--text-primary);
   font-size: 11.5px;
   outline: none;
+}
+
+.daemon-url-input:focus {
+  border-color: var(--border-focus);
 }
 
 .topbar-active-context {
@@ -514,6 +544,62 @@ button:disabled {
 
 .sandbox-off {
   color: var(--semantic-amber);
+}
+
+@media (max-width: 1240px) {
+  .topbar {
+    gap: 8px;
+    padding: 0 10px;
+  }
+
+  .topbar-left,
+  .topbar-right {
+    gap: 6px;
+  }
+
+  .topbar-models-btn {
+    padding: 0 7px;
+    font-size: 11.5px;
+  }
+}
+
+@media (max-width: 1120px) {
+  .workspace-grid {
+    grid-template-columns: 210px minmax(0, 1fr) 296px;
+  }
+
+  .topbar-secondary-label,
+  .sandbox-label {
+    display: none;
+  }
+
+  .daemon-url-text {
+    max-width: 110px;
+  }
+}
+
+@media (max-width: 960px) {
+  .workspace-grid {
+    grid-template-columns: 188px minmax(0, 1fr) 264px;
+  }
+
+  .topbar-btn-label {
+    display: none;
+  }
+
+  .topbar-models-btn {
+    padding: 0 6px;
+  }
+
+  .topbar-divider {
+    display: none;
+  }
+}
+
+@media (max-width: 820px) {
+  .topbar-center {
+    display: none;
+  }
 }
 
 .topbar-kill-btn,

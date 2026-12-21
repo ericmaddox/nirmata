@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import {
   AlertTriangle,
   ArrowUp,
@@ -16,6 +16,7 @@ interface TeamRoomProps {
   messages: TeamRoomMessage[];
   sending: boolean;
   errorMessage: string | null;
+  drawers?: ReactNode;
   onDismissError: () => void;
   onSendMessage: (message: string) => void;
   onReset: () => void;
@@ -94,6 +95,7 @@ export function TeamRoom({
   messages,
   sending,
   errorMessage,
+  drawers,
   onDismissError,
   onSendMessage,
   onReset,
@@ -189,6 +191,8 @@ export function TeamRoom({
           </button>
         </div>
       </header>
+
+      {drawers}
 
       {errorMessage && (
         <div className="inline-alert inline-alert-error" role="alert">
