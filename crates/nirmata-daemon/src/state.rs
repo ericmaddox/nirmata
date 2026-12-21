@@ -1064,10 +1064,14 @@ impl DaemonState {
 
     /// Sets the daemon API bearer token. Empty/whitespace clears auth.
     pub fn set_auth_token(&self, token: Option<String>) {
+        let cleaned = token
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
+        if let Some(ref secret) = cleaned {
+            let _ = self.register_redaction_secret(secret);
+        }
         if let Ok(mut guard) = self.auth_token.write() {
-            *guard = token
-                .map(|t| t.trim().to_string())
-                .filter(|t| !t.is_empty());
+            *guard = cleaned;
         }
     }
 

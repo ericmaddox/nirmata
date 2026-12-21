@@ -186,6 +186,7 @@ pub fn compute_event_hash(event: &TapeEvent) -> String {
 const SENSITIVE_FIELD_NAMES: &[&str] = &[
     "api_key",
     "apikey",
+    "x-api-key",
     "authorization",
     "webhook_secret",
     "webhook_secret_sha256",
@@ -217,6 +218,7 @@ fn redact_secret_patterns(input: &str) -> (String, bool) {
         ("AIza", 20),
         ("ghp_", 20),
         ("gho_", 20),
+        ("AKIA", 16),
         ("Bearer ", 12),
         ("bearer ", 12),
     ];
@@ -321,7 +323,10 @@ fn redact_value(
                     match v {
                         Value::String(ref s) if !s.is_empty() => {
                             redacted_paths.insert(child_path);
-                            if s.len() > 7 && s[..7].eq_ignore_ascii_case("bearer ") {
+                            if s.get(..7)
+                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("bearer "))
+                                && s.len() > 7
+                            {
                                 Value::String(format!("Bearer {REDACTION_MARKER}"))
                             } else {
                                 Value::String(REDACTION_MARKER.to_string())
@@ -816,5 +821,19 @@ mod tests {
         assert!(paths.contains(&"api_key".to_string()));
         assert!(paths.contains(&"webhook_secret_sha256".to_string()));
         assert!(paths.contains(&"stdout".to_string()));
+    }
+
+    #[test]
+    fn redact_secrets_handles_multibyte_utf8_crossing_byte_7_without_panic() {
+        // 6 ASCII bytes + a 4-byte emoji crosses byte boundary 7; must never panic.
+        let payload = json!({
+            "authorization": "123456🚀secret",
+            "x-api-key": "ééééééé",
+            "note": "AKIAIOSFODNN7EXAMPLE123"
+        });
+        let (redacted, _) = redact_secrets(payload, &[]);
+        assert_eq!(redacted["authorization"], REDACTION_MARKER);
+        assert_eq!(redacted["x-api-key"], REDACTION_MARKER);
+        assert_eq!(redacted["note"], REDACTION_MARKER);
     }
 }
