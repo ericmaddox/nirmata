@@ -2,6 +2,26 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.0] - 2026-12-21
+
+### Added
+- **Bot Avatar Studio (PR #46)**: Replaced single-letter monograms (`C`, `F`, `L`, `S`) across the sidebar, Team Room, active chat header/empty state, and top bar with expressive, customizable bot avatars. Includes a Grok-Bot-style layered SVG mascot designer (6 silhouettes, 6 eye styles, 6 expressions, 7 accessories, 8+ custom colors, 4 backdrops, Randomize/Default) and a drag-and-drop `256×256` PNG crop/upload studio. Validated PNGs and optional editable recipes are stored outside each bot's sandboxed `workspace/` at `bots/<id>/avatar.png` via `GET`/`PUT`/`DELETE /api/bots/{id}/avatar` (raw SVG uploads rejected) and rendered via authenticated `blob:` URLs without relaxing Tauri's CSP.
+- **README Desktop Screenshots & v1.2 Documentation (PR #47)**: Added desktop workbench, RAM-aware local model picker, and cloud provider vault screenshots to `docs/assets/` and updated `README.md` for all v1.1–v1.2 features.
+
+### Fixed
+- **Team Room UI, Global Drawers & Responsive TopBar (PR #45)**: Rebuilt `TeamRoom` directly on Nirmata's `CenterChat` design system (fixing header overlap, floating unstyled composer, and markdown/code rendering), wired **Models** / **MCP** / **+ New** drawers to work while Team Room is open, moved the daemon URL editor into an anchored popover, tightened right-workbench tab spacing so all 6 tabs fit cleanly, and added responsive TopBar/workspace breakpoints for non-fullscreen windows.
+- **CORS `PUT` Support (PR #46)**: Added `PUT` to `cors_layer()` in `nirmata-daemon` so browser/Tauri webviews can save custom bot avatars without preflight rejection.
+
+## [1.1.0] - 2026-12-21
+
+### Added
+- **Team Room & Deterministic `@mention` Routing (PR #38)**: Shared multi-agent thread with `@bot` autocomplete and deterministic routing.
+- **3-Mode Approvals (`Ask · Auto · Turbo`) & Exact Per-Bot Rules (PR #39)**: Added `DeterministicIntentGate` (`Auto` mode) and per-bot `allow_rules`/`block_rules` (`Block > Allow > Turbo > Auto > Ask`).
+- **Sandboxed Pages Workspace Artifact Viewer (PR #40)**: Inspect generated HTML, SVG, Markdown, JSON, and Python files from the right workbench.
+- **Routines with Constant-Time Authenticated Webhooks & Run History (PR #41)**: Added `POST /api/webhooks/{id}` with SHA-256 secret verification and automatic payload tainting.
+- **Opt-In Shared Team Memory (PR #42)**: Isolated per-bot memory by default with explicit `MemoryScope::Shared` opt-in.
+- **Interactive Browser Takeover, OpenAPI 3.x Policy Previewer & Tailscale Serve Guide (PR #43)**: Pause/resume live browser takeover, OpenAPI allowlist previewer, and `docs/remote-access.md`.
+
 ## [1.0.2] - 2026-12-20
 
 ### Fixed
