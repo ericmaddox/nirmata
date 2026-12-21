@@ -248,6 +248,7 @@ pub fn build_layered_system_prompt(
             - Use the `handoff` tool with `to_bot` and `assignment` to delegate a concrete task once to the single best-suited worker in plain language. Never ask workers to wrap replies in JSON.\n\
             - Do not engage in conversational back-and-forth with workers; once a worker returns a verified result, stop delegating and answer the user directly.\n\
             - Always relay the worker's actual answer, observed tool output, or clarifying question clearly in plain prose.\n\
+            - Default to idle once the user's request is answered; never invent unrequested file writes or extra tool calls.\n\
             - If the user's request is underspecified (e.g. asks to message a worker without saying what to ask or do), ask the user a brief clarifying question directly.",
             worker_lines.join("\n")
         ));
@@ -723,6 +724,19 @@ async fn drive_agent_loop(
 ) -> Result<TurnResult, DaemonError> {
     let bot_arc = state.get_bot(bot_id)?;
     let mut nudged_missing_tool = false;
+    let mut nudged_raw_tool_leak = false;
+    let turn_user_message: String = {
+        let bot = bot_arc
+            .lock()
+            .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+        bot.messages
+            .iter()
+            .rev()
+            .find(|m| m.role == Role::User)
+            .and_then(|m| m.content.as_deref())
+            .unwrap_or("")
+            .to_string()
+    };
 
     loop {
         // First drain any remaining tool calls from an interrupted multi-tool turn.
@@ -958,7 +972,13 @@ async fn drive_agent_loop(
         });
         let resp = resp?;
 
-        let (assistant_msg, workbench_snapshot, tool_calls, should_nudge_missing_tool) = {
+        let (
+            assistant_msg,
+            workbench_snapshot,
+            tool_calls,
+            should_nudge_missing_tool,
+            should_nudge_raw_tool_leak,
+        ) = {
             let mut bot = bot_arc
                 .lock()
                 .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
@@ -1010,33 +1030,44 @@ async fn drive_agent_loop(
 
             // Grok-Bot Chief-of-Staff reply guard: if a Lead model finishes after one or more
             // verified handoffs by echoing the prompt/assignment, emitting empty text, or
-            // dumping raw JSON, surface the worker's verified answer cleanly in plain prose.
+            // dumping raw/malformed tool-call JSON, surface the worker's verified answer
+            // cleanly in plain prose (zero extra LLM calls).
+            let mut synthesized_lead_reply = false;
             if tool_calls.is_empty()
                 && !should_nudge_missing_tool
                 && bot.folder.config.bot.role == BotRole::Lead
             {
-                let latest_user_prompt = bot
-                    .messages
-                    .iter()
-                    .rev()
-                    .find(|m| m.role == Role::User)
-                    .and_then(|m| m.content.as_deref())
-                    .unwrap_or("");
                 let run_cards: Vec<&ToolCard> = bot
                     .tool_cards
                     .iter()
                     .filter(|c| c.run_id.as_deref() == Some(run_id.as_str()))
                     .collect();
                 if let Some(synthesized) = synthesize_lead_reply_after_handoffs(
-                    latest_user_prompt,
+                    &turn_user_message,
                     msg.content.as_deref().unwrap_or(""),
                     &run_cards,
                 ) {
                     msg.content = Some(synthesized);
+                    synthesized_lead_reply = true;
                 }
             }
 
-            bot.messages.push(msg.clone());
+            // 3B Sandwich Guardrail: on non-handoff turns, if the model leaked raw or
+            // disallowed tool-call JSON in plain text, suppress it from history/UI and issue
+            // a one-shot deterministic correction nudge.
+            let should_nudge_raw_tool_leak = tool_calls.is_empty()
+                && !should_nudge_missing_tool
+                && !synthesized_lead_reply
+                && !overnight_mode
+                && !nudged_raw_tool_leak
+                && msg
+                    .content
+                    .as_deref()
+                    .is_some_and(looks_like_raw_json_or_tool_leak);
+
+            if !should_nudge_raw_tool_leak {
+                bot.messages.push(msg.clone());
+            }
             bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
 
             if should_nudge_missing_tool {
@@ -1047,24 +1078,40 @@ async fn drive_agent_loop(
                 bot.messages.push(ChatMessage::user(format!(
                     "You have not executed any tool from your assigned tool_scope ({scope_display}) yet. Do not fabricate output—call the required tool now and report the observed result."
                 )));
+            } else if should_nudge_raw_tool_leak {
+                bot.messages.push(ChatMessage::user(
+                    "Your previous output contained raw or disallowed tool-call JSON instead of a normal reply. Do not emit raw tool JSON or call unavailable tools—answer the user directly in plain language.",
+                ));
             } else if tool_calls.is_empty() && !overnight_mode {
                 bot.status = BotStatus::Idle;
             }
 
-            (msg, bot.workbench.clone(), tool_calls, should_nudge_missing_tool)
+            (
+                msg,
+                bot.workbench.clone(),
+                tool_calls,
+                should_nudge_missing_tool,
+                should_nudge_raw_tool_leak,
+            )
         };
 
         state.emit(DaemonEvent::WorkbenchUpdated {
             bot_id: bot_id.to_string(),
             workbench: workbench_snapshot,
         });
-        state.emit(DaemonEvent::ChatMessageAdded {
-            bot_id: bot_id.to_string(),
-            message: assistant_msg.clone(),
-        });
+        if !should_nudge_raw_tool_leak {
+            state.emit(DaemonEvent::ChatMessageAdded {
+                bot_id: bot_id.to_string(),
+                message: assistant_msg.clone(),
+            });
+        }
 
         if should_nudge_missing_tool {
             nudged_missing_tool = true;
+            continue;
+        }
+        if should_nudge_raw_tool_leak {
+            nudged_raw_tool_leak = true;
             continue;
         }
 
@@ -1243,6 +1290,11 @@ fn format_handoff_for_lead_llm(raw_json: &str) -> Option<String> {
     if !changed_paths.is_empty() {
         msg.push_str(&format!("\nChanged files: {}", changed_paths.join(", ")));
     }
+    if status == "verified" {
+        msg.push_str(
+            "\n\n[Task complete — relay this answer directly to the user in plain prose. Do not call additional tools or write files unless the user asked for another step.]",
+        );
+    }
     Some(msg)
 }
 
@@ -1253,14 +1305,49 @@ fn normalize_for_echo_check(text: &str) -> String {
         .collect()
 }
 
-fn looks_like_raw_json_reply(text: &str) -> bool {
+/// Returns true if `text` is a raw JSON object/array or a raw/malformed tool-call leak
+/// (including unescaped quotes inside `{"name": "file_write", "arguments": ...}` or
+/// `<tool_call>` tags). Normal prose with embedded Markdown code blocks returns false.
+fn looks_like_raw_json_or_tool_leak(text: &str) -> bool {
     let trimmed = text.trim();
-    if !(trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```json")) {
+    if trimmed.is_empty() {
         return false;
     }
-    repair_tool_call_json(trimmed)
-        .ok()
-        .is_some_and(|(v, _)| v.is_object() || v.is_array())
+    if detect_raw_tool_call_summary(trimmed).is_some() {
+        return true;
+    }
+    if trimmed.contains("<tool_call>") || trimmed.contains("</tool_call>") {
+        return true;
+    }
+    if (trimmed.starts_with('{') || trimmed.starts_with('[') || trimmed.starts_with("```json"))
+        && repair_tool_call_json(trimmed)
+            .ok()
+            .is_some_and(|(v, _)| v.is_object() || v.is_array())
+    {
+        return true;
+    }
+    // Catch syntactically broken tool-call JSON (e.g. unescaped quotes in code strings)
+    // emitted at the start of the message or inside a leading fenced block.
+    let candidate = if let Some(after_open) = trimmed.strip_prefix("```") {
+        after_open
+            .find('\n')
+            .map(|nl| after_open[nl + 1..].trim())
+            .unwrap_or("")
+    } else {
+        trimmed
+    };
+    if candidate.starts_with('{') {
+        let has_name_and_args = candidate.contains("\"name\"")
+            && (candidate.contains("\"arguments\"") || candidate.contains("\"parameters\""));
+        let starts_with_tool_key = candidate.starts_with("{\"tool\"")
+            || candidate.starts_with("{ \"tool\"")
+            || candidate.starts_with("{\"function\"")
+            || candidate.starts_with("{ \"function\"");
+        if has_name_and_args || starts_with_tool_key {
+            return true;
+        }
+    }
+    false
 }
 
 /// Chief-of-Staff safeguard: if the Lead LLM finishes a turn after one or more verified
@@ -1322,7 +1409,7 @@ fn synthesize_lead_reply_after_handoffs(
         });
 
     if !trimmed_reply.is_empty()
-        && !looks_like_raw_json_reply(trimmed_reply)
+        && !looks_like_raw_json_or_tool_leak(trimmed_reply)
         && !is_echo_of_user
         && !is_echo_of_assignment
     {
@@ -4923,6 +5010,17 @@ allowed_paths = ["{ws_escaped}"]
         assert_eq!(
             synthesize_lead_reply_after_handoffs("run both", "", &[&c1, &c2]),
             Some("- **Forge**: Ready!\n- **Scout**: All systems green.".to_string())
+        );
+        // Malformed ghost tool-call JSON with unescaped quotes -> replaced cleanly.
+        let broken_tool_leak = r#"{"name": "file_write", "arguments": {"path": "./rust.md", "text": "println!("{}", s)"}}"#;
+        assert!(looks_like_raw_json_or_tool_leak(broken_tool_leak));
+        assert!(looks_like_raw_json_or_tool_leak("<tool_call>{\"name\":\"shell\"}</tool_call>"));
+        assert!(!looks_like_raw_json_or_tool_leak(
+            "Here is an example:\n```json\n{\"name\": \"demo\", \"arguments\": {}}\n```"
+        ));
+        assert_eq!(
+            synthesize_lead_reply_after_handoffs("ask forge", broken_tool_leak, &[&c1]),
+            Some("Forge: Ready!".to_string())
         );
     }
 }
