@@ -5093,7 +5093,7 @@ async fn handoff_retry_budget_and_verified_means_success() {
         .filter_map(|c| serde_json::from_str::<serde_json::Value>(c.output.as_deref()?).ok()?
             .get("status")?.as_str().map(str::to_string))
         .collect();
-    assert_eq!(statuses, vec!["verified", "verified", "verified", "failed", "failed"],
+    assert_eq!(statuses, vec!["completed", "completed", "completed", "failed", "failed"],
         "4th paraphrased handoff must hit budget; worker tool failure must not verify");
     server_handle.abort();
 }

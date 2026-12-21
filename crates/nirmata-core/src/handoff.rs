@@ -23,7 +23,9 @@ pub enum HandoffStatus {
     Pending,
     /// Target worker bot is actively executing the handoff.
     Running,
-    /// Handoff completed and all verification claims passed.
+    /// Handoff completed without recorded tool execution evidence (unverified prose reply).
+    Completed,
+    /// Handoff completed with recorded execution evidence from the required tool(s).
     Verified,
     /// Handoff failed during execution or verification.
     Failed,

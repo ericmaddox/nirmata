@@ -1813,7 +1813,7 @@ async fn fixture_p15_handoff_budget() -> Result<String> {
                 .get("status")?.as_str().map(str::to_string))
             .collect()
     }).unwrap_or_default();
-    if statuses != ["verified", "verified", "verified", "failed", "failed"] {
+    if statuses != ["completed", "completed", "completed", "failed", "failed"] {
         bail!("unexpected handoff statuses: {statuses:?}");
     }
     Ok("budget=3_per_turn 4th=failed worker_tool_failure=failed".to_string())
