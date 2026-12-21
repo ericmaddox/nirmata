@@ -245,7 +245,7 @@ pub fn build_layered_system_prompt(
         layer2_parts.push(format!(
             "# Available Workers\n\n{}\n\n\
             # Chief-of-Staff Delegation Rules\n\
-            - Use `handoff` (`to_bot`, `assignment`) to delegate a concrete task once to the single best-suited worker in plain language. Never ask workers to wrap replies in JSON.\n\
+            - Use the `handoff` tool with `to_bot` and `assignment` to delegate a concrete task once to the single best-suited worker in plain language. Never ask workers to wrap replies in JSON.\n\
             - Do not engage in conversational back-and-forth with workers; once a worker returns a verified result, stop delegating and answer the user directly.\n\
             - Always relay the worker's actual answer, observed tool output, or clarifying question clearly in plain prose.\n\
             - If the user's request is underspecified (e.g. asks to message a worker without saying what to ask or do), ask the user a brief clarifying question directly.",
