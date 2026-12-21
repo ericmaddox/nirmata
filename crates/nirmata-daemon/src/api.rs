@@ -1079,6 +1079,12 @@ pub fn serve_with_listener(
             "refusing to bind non-loopback address {addr} without daemon auth: set NIRMATA_DAEMON_TOKEN"
         )));
     }
+    if addr.ip().is_loopback() && state.auth_token().is_none() {
+        tracing::warn!(
+            bind = %addr,
+            "nirmata daemon listening on loopback WITHOUT NIRMATA_DAEMON_TOKEN; local reverse proxies (such as `tailscale serve`) will expose an unauthenticated daemon unless NIRMATA_DAEMON_TOKEN is set"
+        );
+    }
     let scheduler_state = Arc::clone(&state);
     let router = build_router(state);
     let handle = tokio::spawn(async move {
@@ -2465,7 +2471,13 @@ async fn add_team_memory_handler(
     State(state): State<Arc<DaemonState>>,
     Json(req): Json<AddTeamMemoryRequest>,
 ) -> Result<Json<crate::team_memory::TeamMemoryEntry>, DaemonError> {
-    let entry = state.team_memory.add(&req.source_bot, &req.content)?;
+    let source = crate::team_memory::validate_source_bot(&req.source_bot)?;
+    if source != "operator" && state.get_bot(&source).is_err() {
+        return Err(DaemonError::InvalidRequest(format!(
+            "source_bot '{source}' is not a loaded bot (use 'operator' or a loaded bot id)"
+        )));
+    }
+    let entry = state.team_memory.add(&source, &req.content)?;
     Ok(Json(entry))
 }
 
@@ -2498,11 +2510,21 @@ async fn browser_takeover_handler(
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, DaemonError> {
     let bot_arc = state.get_bot(&id)?;
+    let secrets = state.redaction_secrets_snapshot();
+    let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
     {
         let mut bot = bot_arc
             .lock()
             .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
         bot.status = BotStatus::Paused;
+        let _ = bot.log_tape(
+            nirmata_core::TapeEventType::OvernightPaused,
+            serde_json::json!({
+                "reason": "browser_takeover_paused",
+                "takeover_active": true,
+            }),
+            &secret_refs,
+        );
     }
     state.emit(DaemonEvent::BotStatusChanged {
         bot_id: id.clone(),
@@ -2839,9 +2861,12 @@ fn collect_workspace_pages(
         if name.starts_with('.') || matches!(name.as_ref(), "target" | "node_modules") {
             continue;
         }
-        let Ok(meta) = entry.metadata() else {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
             continue;
         };
+        if meta.file_type().is_symlink() {
+            continue;
+        }
         if meta.is_dir() {
             collect_workspace_pages(root, &path, depth + 1, out);
         } else if meta.is_file() {
@@ -2876,23 +2901,38 @@ fn resolve_workspace_page_path(
     }
     let rel = std::path::Path::new(trimmed);
     if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir | std::path::Component::RootDir))
+        || rel.components().any(|c| match c {
+            std::path::Component::ParentDir | std::path::Component::RootDir => true,
+            std::path::Component::Normal(part) => part.to_string_lossy().starts_with('.'),
+            _ => false,
+        })
     {
         return Err(DaemonError::InvalidRequest(format!(
-            "page path '{trimmed}' must be workspace-relative without '..'"
+            "page path '{trimmed}' must be workspace-relative without '..' or hidden dotfiles"
         )));
     }
     let canon_root = std::fs::canonicalize(workspace_root).map_err(|_| {
         DaemonError::InvalidRequest("bot workspace directory does not exist".to_string())
     })?;
-    let canon_target = std::fs::canonicalize(canon_root.join(rel)).map_err(|_| {
+    let joined = canon_root.join(rel);
+    if let Ok(sym_meta) = std::fs::symlink_metadata(&joined) {
+        if sym_meta.file_type().is_symlink() {
+            return Err(DaemonError::InvalidRequest(format!(
+                "page path '{trimmed}' is a symlink and cannot be served"
+            )));
+        }
+    }
+    let canon_target = std::fs::canonicalize(&joined).map_err(|_| {
         DaemonError::InvalidRequest(format!("page '{trimmed}' not found in workspace"))
     })?;
     if !canon_target.starts_with(&canon_root) || !canon_target.is_file() {
         return Err(DaemonError::InvalidRequest(format!(
             "page path '{trimmed}' escapes workspace boundary or is not a file"
+        )));
+    }
+    if page_kind_for_path(&canon_target).is_none() {
+        return Err(DaemonError::InvalidRequest(format!(
+            "page '{trimmed}' has an unsupported file extension (allowlist enforced)"
         )));
     }
     let normalized = canon_target
@@ -2944,7 +2984,11 @@ async fn get_bot_page_content_handler(
         DaemonError::InvalidRequest(format!("page '{normalized_path}' is not valid UTF-8"))
     })?;
     let kind = page_kind_for_path(&canon_target)
-        .unwrap_or("txt")
+        .ok_or_else(|| {
+            DaemonError::InvalidRequest(format!(
+                "page '{normalized_path}' has an unsupported file extension"
+            ))
+        })?
         .to_string();
     use sha2::{Digest, Sha256};
     let mut hasher = Sha256::new();

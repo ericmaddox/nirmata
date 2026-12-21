@@ -22,7 +22,7 @@ function formatBytes(bytes: number): string {
  *  sandboxed iframe (`sandbox="allow-scripts"` — no `allow-same-origin`, no parent DOM access). */
 function buildSandboxedHtmlSrcDoc(kind: string, content: string): string {
   const csp =
-    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:;";
+    "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:; form-action 'none'; base-uri 'none';";
   if (kind === "svg") {
     return `<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="${csp}"><style>body{margin:16px;background:#111318;display:flex;justify-content:center;}</style></head><body>${content}</body></html>`;
   }

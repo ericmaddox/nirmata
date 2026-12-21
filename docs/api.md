@@ -13,14 +13,15 @@ This document freezes the stability contract for Nirmata's local daemon HTTP/Web
 
 ## Authentication & CORS
 
-- **Embedded Tauri desktop daemon**: Generates a 256-bit CSPRNG per-launch bearer token and enforces it on all routes except `GET /api/health`. The desktop UI retrieves the token in memory via Tauri IPC (`get_embedded_daemon_token`) and never writes it to disk or `localStorage`.
-- **Standalone `nirmata-cli daemon`**: Set `NIRMATA_DAEMON_TOKEN` to enforce bearer auth on all routes except `GET /api/health`. Binding a non-loopback address without `NIRMATA_DAEMON_TOKEN` fails closed at startup.
+- **Embedded Tauri desktop daemon**: Generates a 256-bit CSPRNG per-launch bearer token and enforces it on all routes except `GET /api/health` and secret-authenticated `POST /api/webhooks/{id}`. The desktop UI retrieves the token in memory via Tauri IPC (`get_embedded_daemon_token`) and never writes it to disk or `localStorage`.
+- **Standalone `nirmata-cli daemon`**: Set `NIRMATA_DAEMON_TOKEN` to enforce bearer auth on all routes except `GET /api/health` and `POST /api/webhooks/{id}` (which authenticates via per-routine `x-webhook-secret`). Binding a non-loopback address without `NIRMATA_DAEMON_TOKEN` fails closed at startup; loopback binds without a token log a startup warning.
 - **Headers & WebSocket**:
   - HTTP: `Authorization: Bearer <token>`
   - WebSocket (`/api/ws`): `?token=<url-encoded-token>`
-  - Unauthenticated requests return `401 Unauthorized` with `{ "error": "..." }`.
+  - Webhooks (`POST /api/webhooks/{id}`): `x-webhook-secret: <secret>` (or `x-nirmata-webhook-secret`)
+  - Unauthenticated requests to bearer-protected routes (or webhooks with invalid/missing secrets) return `401 Unauthorized` with `{ "error": "..." }`.
 
-## HTTP Endpoints
+## HTTP Endpoints (51 Registered Routes)
 
 ### Health & System Control
 | Method | Path | Description |
@@ -39,7 +40,17 @@ This document freezes the stability contract for Nirmata's local daemon HTTP/Web
 | `GET` | `/api/bots/{id}/session` | Full session state (`messages`, `tool_cards`, `workbench`, `pending_approvals`, `taint_state`, `approval_mode`). |
 | `POST` | `/api/bots/{id}/chat` | Submit `{ "message": "..." }` and run an agent turn (`TurnResult`). |
 | `POST` | `/api/bots/{id}/overnight` | Execute bounded overnight task list and return a `MorningReport`. |
-| `POST` | `/api/bots/{id}/approval-mode` | Set `{ "approval_mode": "ask" \| "turbo" }` (persisted in `session.json`). |
+| `POST` | `/api/bots/{id}/approval-mode` | Set `{ "approval_mode": "ask" \| "auto" \| "turbo" }` (persisted in `session.json`). |
+| `GET` / `DELETE` | `/api/bots/{id}/rules` | List or revoke scoped per-bot `allow_rules` and `block_rules`. |
+| `GET` / `PUT` / `DELETE` | `/api/bots/{id}/avatar` | Fetch, save validated `256×256` PNG avatar + optional recipe, or delete custom avatar. |
+| `GET` | `/api/bots/{id}/pages` | List allowlisted workspace artifact files (symlinks and dotfiles excluded). |
+| `GET` | `/api/bots/{id}/pages/content` | Fetch allowlisted workspace artifact content (symlinks and dotfiles denied). |
+| `POST` | `/api/bots/{id}/browser/takeover` | Pause a bot (`BotStatus::Paused`) for human browser takeover (refuses new turns until resumed). |
+| `POST` | `/api/bots/{id}/browser/handback` | Resume a paused bot back to `BotStatus::Idle`. |
+| `GET` / `POST` | `/api/team/session` / `/api/team/chat` / `/api/team/reset` | Shared Team Room transcript, deterministic `@mention` chat (concurrency-capped), and reset. |
+| `GET` / `POST` / `DELETE` | `/api/team/memory` / `/api/team/memory/{id}` / `/api/bots/{id}/memory-scope` | Opt-in shared team memory pool (`MemoryScope::Isolated` default, `MemoryScope::Shared` opt-in). |
+| `POST` | `/api/webhooks/{id}` | Secret-authenticated routine trigger (exempt from daemon bearer auth; pinned to `Ask` mode; replay & rate guarded). |
+| `POST` | `/api/integrations/openapi/preview` | Preview policy allowlist proposals from an OpenAPI 3.x specification. |
 | `POST` | `/api/bots/{id}/taint/clear` | Clear external session taint after operator review. |
 | `POST` | `/api/bots/{id}/kill` | Terminate a single bot and its sandboxed child process tree. |
 | `POST` | `/api/bots/{id}/reset` | Clear kill flag for a single bot. |
