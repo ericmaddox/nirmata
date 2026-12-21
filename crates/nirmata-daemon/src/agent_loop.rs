@@ -1052,10 +1052,13 @@ async fn drive_agent_loop(
                 }
             }
 
-            // 3B Sandwich Guardrail: on non-handoff turns, if the model leaked raw or
-            // disallowed tool-call JSON in plain text, suppress it from history/UI and issue
-            // a one-shot deterministic correction nudge.
+            // 3B Sandwich Guardrail: on direct user-facing (non-delegated) turns without a
+            // synthesized handoff reply, if the model leaked raw or disallowed tool-call JSON
+            // in plain text, suppress it from history/UI and issue a one-shot deterministic
+            // correction nudge. (Delegated workers have their own fail-closed
+            // `detect_raw_tool_call_summary` gate in `execute_handoff_with_card`.)
             let should_nudge_raw_tool_leak = tool_calls.is_empty()
+                && !is_delegated
                 && !should_nudge_missing_tool
                 && !synthesized_lead_reply
                 && !overnight_mode
