@@ -118,12 +118,34 @@ pub fn extract_content_tool_call(
     let (val, _) = repair_tool_call_json(content).ok()?;
     let obj = val.as_object()?;
 
-    if let Some(name) = obj.get("name").and_then(|v| v.as_str()).map(str::trim) {
+    let (name_opt, used_canonical_name_key) =
+        if let Some(n) = obj.get("name").and_then(|v| v.as_str()).map(str::trim) {
+            (Some(n), true)
+        } else if let Some(n) = obj
+            .get("function")
+            .or_else(|| obj.get("tool"))
+            .and_then(|v| v.as_str())
+            .map(str::trim)
+        {
+            (Some(n), false)
+        } else {
+            (None, false)
+        };
+
+    if let Some(name) = name_opt {
         if validate_tool_exists(name, registered_tools).is_err() {
             return None;
         }
 
-        let (args_val, args_already_object) = match obj.get("arguments") {
+        let (raw_args_val, used_canonical_args_key) = if let Some(a) = obj.get("arguments") {
+            (Some(a), true)
+        } else if let Some(p) = obj.get("parameters") {
+            (Some(p), false)
+        } else {
+            (None, false)
+        };
+
+        let (args_val, args_already_object) = match raw_args_val {
             Some(Value::Object(map)) => (Value::Object(map.clone()), true),
             Some(Value::String(raw_args)) => {
                 let (parsed, _) = repair_tool_call_json(raw_args).ok()?;
@@ -137,6 +159,8 @@ pub fn extract_content_tool_call(
 
         let serialized_args = serde_json::to_string(&args_val).ok()?;
         let id_prefix = if json_structurally_valid
+            && used_canonical_name_key
+            && used_canonical_args_key
             && args_already_object
             && matches!(
                 name,
@@ -682,5 +706,26 @@ mod tests {
                 "chatter must not recover as handoff: {chatter}"
             );
         }
+    }
+
+    #[test]
+    fn extract_content_tool_call_accepts_function_and_tool_key_aliases() {
+        let tools = vec!["search_files".to_string(), "file_read".to_string()];
+
+        let fn_alias = r#"{"function": "search_files", "arguments": {"query": "error", "path": "src"}}"#;
+        let tc = extract_content_tool_call(fn_alias, &tools)
+            .expect("should extract function alias tool call");
+        assert!(tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+        assert_eq!(tc.function.name, "search_files");
+        let parsed: Value = serde_json::from_str(&tc.function.arguments).unwrap();
+        assert_eq!(parsed["query"], "error");
+
+        let tool_params_alias = r#"{"tool": "file_read", "parameters": {"path": "README.md"}}"#;
+        let tc2 = extract_content_tool_call(tool_params_alias, &tools)
+            .expect("should extract tool+parameters alias");
+        assert!(tc2.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+        assert_eq!(tc2.function.name, "file_read");
+        let parsed2: Value = serde_json::from_str(&tc2.function.arguments).unwrap();
+        assert_eq!(parsed2["path"], "README.md");
     }
 }
