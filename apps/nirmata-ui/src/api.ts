@@ -308,6 +308,32 @@ export class DaemonApiClient {
     );
   }
 
+  getTeamSession(): Promise<{ messages: import("./types").TeamRoomMessage[] }> {
+    return requestJson<{ messages: import("./types").TeamRoomMessage[] }>(
+      this.baseUrl,
+      "/api/team/session",
+    );
+  }
+
+  sendTeamChat(
+    message: string,
+  ): Promise<{ messages: import("./types").TeamRoomMessage[] }> {
+    return requestJson<{ messages: import("./types").TeamRoomMessage[] }>(
+      this.baseUrl,
+      "/api/team/chat",
+      {
+        method: "POST",
+        body: JSON.stringify({ message }),
+      },
+    );
+  }
+
+  resetTeamRoom(): Promise<{ reset: boolean }> {
+    return requestJson<{ reset: boolean }>(this.baseUrl, "/api/team/reset", {
+      method: "POST",
+    });
+  }
+
   approveToken(token: string): Promise<TurnResult> {
     return requestJson<TurnResult>(
       this.baseUrl,

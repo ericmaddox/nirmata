@@ -884,6 +884,9 @@ pub fn build_router(state: Arc<DaemonState>) -> Router {
         .route("/api/bots/{id}/chat", post(chat_handler))
         .route("/api/bots/{id}/overnight", post(overnight_handler))
         .route("/api/bots/{id}/session", get(session_handler))
+        .route("/api/team/session", get(team_session_handler))
+        .route("/api/team/chat", post(team_chat_handler))
+        .route("/api/team/reset", post(team_reset_handler))
         .route("/api/bots/{id}/taint/clear", post(clear_taint_handler))
         .route("/api/approvals/{token}/approve", post(approve_handler))
         .route("/api/approvals/{token}/deny", post(deny_handler))
@@ -2052,4 +2055,49 @@ fn parse_optional_json<T: Default + for<'de> Deserialize<'de>>(
     }
     serde_json::from_slice(body)
         .map_err(|e| DaemonError::InvalidRequest(format!("invalid JSON body: {e}")))
+}
+
+/// Response returned by `GET /api/team/session`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamSessionResponse {
+    /// Ordered Team Room messages.
+    pub messages: Vec<crate::team_room::TeamRoomMessage>,
+}
+
+/// Response returned by `POST /api/team/chat`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamChatResponse {
+    /// Newly emitted Team Room messages (user message + routed bot reply/replies).
+    pub messages: Vec<crate::team_room::TeamRoomMessage>,
+}
+
+/// Response returned by `POST /api/team/reset`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TeamResetResponse {
+    /// Whether the Team Room transcript was cleared.
+    pub reset: bool,
+}
+
+async fn team_session_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<TeamSessionResponse>, DaemonError> {
+    Ok(Json(TeamSessionResponse {
+        messages: state.team_room.messages(),
+    }))
+}
+
+async fn team_chat_handler(
+    State(state): State<Arc<DaemonState>>,
+    Json(req): Json<ChatTurnRequest>,
+) -> Result<Json<TeamChatResponse>, DaemonError> {
+    let messages = crate::team_room::run_team_chat(state, &req.message).await?;
+    Ok(Json(TeamChatResponse { messages }))
+}
+
+async fn team_reset_handler(
+    State(state): State<Arc<DaemonState>>,
+) -> Result<Json<TeamResetResponse>, DaemonError> {
+    state.team_room.reset()?;
+    state.emit(DaemonEvent::TeamRoomReset);
+    Ok(Json(TeamResetResponse { reset: true }))
 }

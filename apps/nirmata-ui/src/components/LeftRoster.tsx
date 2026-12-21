@@ -1,9 +1,11 @@
-import { Loader2, OctagonX, Plus, RotateCcw, ShieldAlert } from "lucide-react";
+import { Loader2, OctagonX, Plus, RotateCcw, ShieldAlert, Users } from "lucide-react";
 import type { BotSummary, WorkbenchState } from "../types";
 
 interface LeftRosterProps {
   bots: BotSummary[];
   selectedBotId: string | null;
+  teamRoomOpen: boolean;
+  onSelectTeamRoom: () => void;
   workbench: WorkbenchState | null;
   createDrawerOpen: boolean;
   onSelectBot: (botId: string) => void;
@@ -35,6 +37,8 @@ function formatStatusLabel(status: BotSummary["status"]): string {
 export function LeftRoster({
   bots,
   selectedBotId,
+  teamRoomOpen,
+  onSelectTeamRoom,
   workbench,
   createDrawerOpen,
   onSelectBot,
@@ -80,6 +84,29 @@ export function LeftRoster({
         </div>
 
         <div className="roster-list">
+          <div
+            className={`bot-item ${teamRoomOpen ? "bot-item-selected" : ""}`}
+          >
+            <button
+              type="button"
+              className="bot-select-btn"
+              onClick={onSelectTeamRoom}
+              aria-current={teamRoomOpen ? "true" : undefined}
+            >
+              <div className="bot-monogram" aria-hidden="true">
+                <Users size={13} strokeWidth={1.7} aria-hidden="true" />
+              </div>
+              <div className="bot-meta">
+                <div className="bot-name-row">
+                  <span className="bot-name">Team Room</span>
+                  <span className="bot-lead-tag mono">@</span>
+                </div>
+                <span className="bot-desc">
+                  Direct @mention routing across all bots.
+                </span>
+              </div>
+            </button>
+          </div>
           {bots.length === 0 ? (
             <div className="sidebar-empty">
               No agents loaded. Start{" "}
@@ -87,7 +114,7 @@ export function LeftRoster({
             </div>
           ) : (
             bots.map((bot) => {
-              const isSelected = bot.id === selectedBotId;
+              const isSelected = !teamRoomOpen && bot.id === selectedBotId;
               const isKilled = bot.status === "killed";
               const isBusy =
                 killingBotId === bot.id || resettingBotId === bot.id;

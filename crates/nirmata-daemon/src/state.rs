@@ -379,6 +379,13 @@ pub enum DaemonEvent {
         /// Updated session taint state.
         taint_state: TaintState,
     },
+    /// A new message was appended to the shared Team Room transcript.
+    TeamMessageAdded {
+        /// Persisted Team Room message.
+        message: crate::team_room::TeamRoomMessage,
+    },
+    /// The shared Team Room transcript was cleared.
+    TeamRoomReset,
 }
 
 /// Per-bot mutable runtime state managed by [`DaemonState`].
@@ -659,6 +666,8 @@ pub struct DaemonState {
     provider_key_store: Arc<dyn KeychainStore>,
     /// Optional bearer token required on daemon API routes (except health).
     auth_token: RwLock<Option<String>>,
+    /// Shared Team Room transcript store (`<bots_dir>/.nirmata/team_session.json`).
+    pub team_room: crate::team_room::TeamRoomStore,
 }
 
 impl std::fmt::Debug for DaemonState {
@@ -710,6 +719,7 @@ impl DaemonState {
             spend_tracker: SpendTracker::new(),
             provider_key_store,
             auth_token: RwLock::new(None),
+            team_room: crate::team_room::TeamRoomStore::new(),
         }
     }
 
@@ -965,11 +975,15 @@ impl DaemonState {
     /// and attaches persistent schedule storage at `<bots_dir>/schedules.json` (loading any existing schedules).
     pub fn set_bots_dir(&self, dir: PathBuf) {
         let schedules_path = dir.join("schedules.json");
+        let team_path = crate::team_room::team_session_path(&dir);
         if let Ok(mut guard) = self.bots_dir.write() {
             *guard = Some(dir);
         }
         if let Err(err) = self.scheduler.set_persist_path(schedules_path) {
             tracing::warn!(error = %err, "failed to initialize persistent schedule store");
+        }
+        if let Err(err) = self.team_room.set_persist_path(team_path) {
+            tracing::warn!(error = %err, "failed to initialize persistent team room store");
         }
     }
 

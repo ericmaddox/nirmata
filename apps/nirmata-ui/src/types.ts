@@ -460,7 +460,38 @@ export type DaemonEvent =
       type: "taint_state_changed";
       bot_id: string;
       taint_state: TaintState;
+    }
+  | {
+      type: "team_message_added";
+      message: TeamRoomMessage;
+    }
+  | {
+      type: "team_room_reset";
     };
+
+export interface TeamRoomMessage {
+  id: string;
+  sender: string;
+  sender_name: string;
+  role: "user" | "assistant" | "error" | string;
+  content: string;
+  targets?: string[];
+  timestamp_ms: number;
+  approval_token?: string | null;
+  evidence_bot_id?: string | null;
+}
+
+export interface TeamSessionResponse {
+  messages: TeamRoomMessage[];
+}
+
+export interface TeamChatResponse {
+  messages: TeamRoomMessage[];
+}
+
+export interface TeamResetResponse {
+  reset: boolean;
+}
 
 export type ConnectionState = "connected" | "connecting" | "disconnected";
 

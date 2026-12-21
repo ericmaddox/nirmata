@@ -11,6 +11,7 @@ pub mod scheduler;
 pub mod session_store;
 pub mod snapshots;
 pub mod state;
+pub mod team_room;
 
 pub use advisory_gate::{
     AdvisoryVerdict, DeterministicIntentGate, IntentScope, SecondaryIntentScorer,
@@ -30,7 +31,8 @@ pub use api::{
     McpDiscoveredTool, McpListQuery, McpServerStatus, MemorySearchResponse, OvernightRunRequest,
     PinMcpToolRequest, PinMcpToolResponse, PromoteMemoryResponse, ProviderKeyResponse,
     ProviderStatusEntry, ProvidersStatusResponse, ReplayRequest, RollbackSnapshotResponse,
-    SearchMemoryQuery, SetProviderKeyRequest, ToggleScheduleRequest, ToggleSkillRequest,
+    SearchMemoryQuery, SetProviderKeyRequest, TeamChatResponse, TeamResetResponse,
+    TeamSessionResponse, ToggleScheduleRequest, ToggleSkillRequest,
     ToggleSkillResponse, UpdateBotModelRequest, UpdateBotModelResponse,
 };
 pub use error::DaemonError;
@@ -53,4 +55,8 @@ pub use snapshots::{
 pub use state::{
     BotRuntime, BotStatus, DaemonEvent, DaemonState, FileDiff, PendingApproval, PromptLayerStats,
     ToolCard, WorkbenchState,
+};
+pub use team_room::{
+    parse_mentions, run_team_chat, team_session_path, PersistedTeamSession, TeamRoomMessage,
+    TeamRoomStore, TEAM_SESSION_REL_PATH, TEAM_SESSION_SCHEMA_VERSION,
 };
