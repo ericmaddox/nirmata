@@ -518,8 +518,10 @@ async fn grok_bot_chief_of_staff_strips_required_fields_formats_tool_prose_and_g
         .expect("expected Role::Tool message in Coordinator history");
     let tool_content = tool_msg.content.as_deref().unwrap_or("");
     assert!(
-        tool_content.contains("Forge replied (verified): Sure! What would you like to ask me?"),
-        "expected natural-language handoff feedback in Lead LLM history, got: {tool_content}"
+        tool_content.contains(
+            "Forge replied (unverified — no tool execution): Sure! What would you like to ask me?"
+        ),
+        "expected natural-language unverified handoff feedback in Lead LLM history, got: {tool_content}"
     );
     assert!(
         !tool_content.contains("handoff_id"),
@@ -533,7 +535,7 @@ async fn grok_bot_chief_of_staff_strips_required_fields_formats_tool_prose_and_g
         .expect("expected handoff ToolCard");
     let card_json: serde_json::Value =
         serde_json::from_str(handoff_card.output.as_deref().unwrap()).unwrap();
-    assert_eq!(card_json["status"], json!(HandoffStatus::Verified));
+    assert_eq!(card_json["status"], json!(HandoffStatus::Completed));
     assert!(card_json.get("handoff_id").is_some());
     assert!(card_json.get("evidence_tape_ref").is_some());
 

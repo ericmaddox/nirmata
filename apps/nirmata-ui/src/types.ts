@@ -407,6 +407,7 @@ export type TurnResult =
 export type HandoffStatus =
   | "pending"
   | "running"
+  | "completed"
   | "verified"
   | "failed"
   | "denied";

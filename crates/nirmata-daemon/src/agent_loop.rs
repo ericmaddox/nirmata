@@ -1065,9 +1065,10 @@ async fn drive_agent_loop(
                 && tool_calls.is_empty()
                 && !overnight_mode
                 && !nudged_missing_tool
+                && detect_raw_tool_call_summary(msg.content.as_deref().unwrap_or("")).is_none()
             {
                 tool_scope_override.as_deref().is_some_and(|scope| {
-                    tool_scope_requires_action_evidence(scope)
+                    !required_evidence_tools(scope).is_empty()
                         && !has_completed_scoped_tool_for_run(&bot.tool_cards, &run_id, scope)
                 })
             } else {
@@ -1355,13 +1356,20 @@ fn format_handoff_for_lead_llm(raw_json: &str) -> Option<String> {
                 format!("{bot_display} replied (verified): {summary}")
             }
         }
+        "completed" => {
+            if summary.is_empty() {
+                format!("{bot_display} completed the task (unverified; no tool execution).")
+            } else {
+                format!("{bot_display} replied (unverified — no tool execution): {summary}")
+            }
+        }
         "pending" => format!("{bot_display} is paused waiting for human approval: {summary}"),
         other => format!("{bot_display} could not complete the task ({other}): {summary}"),
     };
     if !changed_paths.is_empty() {
         msg.push_str(&format!("\nChanged files: {}", changed_paths.join(", ")));
     }
-    if status == "verified" {
+    if status == "verified" || status == "completed" {
         msg.push_str(
             "\n\n[Task complete — relay this answer directly to the user in plain prose. Do not call additional tools or write files unless the user asked for another step.]",
         );
@@ -1440,7 +1448,10 @@ fn synthesize_lead_reply_after_handoffs(
         let Ok(parsed) = serde_json::from_str::<serde_json::Value>(raw_out) else {
             continue;
         };
-        if parsed.get("status").and_then(|v| v.as_str()) != Some("verified") {
+        if !matches!(
+            parsed.get("status").and_then(|v| v.as_str()),
+            Some("verified" | "completed")
+        ) {
             continue;
         }
         let to_bot = parsed
@@ -3431,7 +3442,7 @@ async fn execute_handoff_tool_proposal(
         )
     })?;
 
-    let success = matches!(res.status, HandoffStatus::Verified);
+    let success = matches!(res.status, HandoffStatus::Verified | HandoffStatus::Completed);
     let output_payload = json!({
         "handoff_id": completed.handoff_id,
         "from_bot": completed.from_bot,
@@ -3490,21 +3501,59 @@ fn normalize_failure_for_loop_breaker(tool_name: &str, raw_output: &str) -> Stri
     trimmed.trim().to_string()
 }
 
-/// Action tools that require recorded execution evidence before a delegated handoff
-/// requesting them in `tool_scope` may be marked [`HandoffStatus::Verified`].
-const ACTION_TOOLS_REQUIRING_EVIDENCE: &[&str] = &[
+/// Primary action and external tools that require direct execution evidence
+/// when present in a handoff's `tool_scope` — a secondary read tool (e.g.
+/// `file_read`) in the same scope cannot satisfy evidence for one of these.
+const PRIMARY_ACTION_TOOLS: &[&str] = &[
     "python",
     "shell",
     "argv_exec",
     "file_write",
     "file_edit",
     "browser_control",
+    "computer_control",
+    "mcp_call",
+    "web_fetch",
+    "web_search",
 ];
 
-fn tool_scope_requires_action_evidence(tool_scope: &[String]) -> bool {
-    tool_scope
+fn normalize_tool_name(name: &str) -> String {
+    name.trim().to_ascii_lowercase()
+}
+
+fn is_completed_tool_evidence(card: &ToolCard) -> bool {
+    card.status == "completed"
+        && card.exit_code.is_none_or(|code| code == 0)
+        && !is_synthetic_loop_breaker_card(card)
+}
+
+/// Returns the normalized set of tools whose execution satisfies evidence for
+/// `tool_scope`:
+/// - When `tool_scope` contains any [`PRIMARY_ACTION_TOOLS`] (case-insensitive),
+///   only those primary action/external tools satisfy evidence (so
+///   `["python", "file_read"]` requires `python`, not merely `file_read`).
+/// - When `tool_scope` contains only non-primary tools (e.g. `["file_read"]`),
+///   any tool in `tool_scope` (case-insensitive) satisfies evidence.
+/// - When `tool_scope` is empty, returns an empty `Vec`.
+fn required_evidence_tools(tool_scope: &[String]) -> Vec<String> {
+    let normalized: Vec<String> = tool_scope
         .iter()
-        .any(|t| ACTION_TOOLS_REQUIRING_EVIDENCE.contains(&t.as_str()))
+        .map(|t| normalize_tool_name(t))
+        .filter(|t| !t.is_empty())
+        .collect();
+    if normalized.is_empty() {
+        return Vec::new();
+    }
+    let primary: Vec<String> = normalized
+        .iter()
+        .filter(|t| PRIMARY_ACTION_TOOLS.contains(&t.as_str()))
+        .cloned()
+        .collect();
+    if !primary.is_empty() {
+        primary
+    } else {
+        normalized
+    }
 }
 
 fn has_completed_scoped_tool_for_run(
@@ -3512,40 +3561,58 @@ fn has_completed_scoped_tool_for_run(
     run_id: &str,
     tool_scope: &[String],
 ) -> bool {
+    let required = required_evidence_tools(tool_scope);
     cards.iter().any(|c| {
         c.run_id.as_deref() == Some(run_id)
-            && c.status == "completed"
-            && c.exit_code.is_none_or(|code| code == 0)
-            && !is_synthetic_loop_breaker_card(c)
-            && tool_scope.iter().any(|t| t == &c.tool_name)
+            && is_completed_tool_evidence(c)
+            && (required.is_empty()
+                || required
+                    .iter()
+                    .any(|t| t == &normalize_tool_name(&c.tool_name)))
     })
 }
 
-/// Returns a plain-language failure reason when a delegated handoff requested an
-/// action tool in `tool_scope` (e.g. `python`, `file_write`) but the worker
-/// completed zero calls to any tool in `tool_scope` since `cards_before`.
-fn missing_required_tool_evidence(
+/// Evaluates whether recorded worker tool cards since `cards_before` establish
+/// [`HandoffStatus::Verified`], unverified [`HandoffStatus::Completed`] (only
+/// for empty `tool_scope` + empty `claims_to_verify` prose replies), or a
+/// fail-closed evidence failure reason.
+fn evaluate_handoff_evidence(
     to_arc: &Arc<std::sync::Mutex<crate::state::BotRuntime>>,
     cards_before: usize,
     tool_scope: &[String],
-) -> Option<String> {
-    if !tool_scope_requires_action_evidence(tool_scope) {
-        return None;
-    }
-    let bot = to_arc.lock().ok()?;
+    claims_to_verify: &[String],
+) -> Result<HandoffStatus, String> {
+    let bot = to_arc
+        .lock()
+        .map_err(|_| "worker state lock poisoned while verifying handoff evidence".to_string())?;
     let new_cards = bot.tool_cards.get(cards_before..).unwrap_or(&[]);
-    let has_completed = new_cards.iter().any(|c| {
-        c.status == "completed"
-            && c.exit_code.is_none_or(|code| code == 0)
-            && !is_synthetic_loop_breaker_card(c)
-            && tool_scope.iter().any(|t| t == &c.tool_name)
-    });
-    if has_completed {
-        None
+    let required = required_evidence_tools(tool_scope);
+
+    if !required.is_empty() {
+        let has_required = new_cards.iter().any(|c| {
+            is_completed_tool_evidence(c)
+                && required
+                    .iter()
+                    .any(|t| t == &normalize_tool_name(&c.tool_name))
+        });
+        if has_required {
+            Ok(HandoffStatus::Verified)
+        } else {
+            Err(format!(
+                "worker returned a reply without executing any requested tool ({required:?}) from tool_scope ({tool_scope:?}); no matching tool execution evidence was recorded"
+            ))
+        }
     } else {
-        Some(format!(
-            "worker returned a reply without executing any requested tool ({tool_scope:?}); no tool execution evidence was recorded"
-        ))
+        let has_any_tool = new_cards.iter().any(is_completed_tool_evidence);
+        if has_any_tool {
+            Ok(HandoffStatus::Verified)
+        } else if !claims_to_verify.is_empty() {
+            Err(format!(
+                "worker returned a reply without executing any tool to verify claims ({claims_to_verify:?}); no tool execution evidence was recorded"
+            ))
+        } else {
+            Ok(HandoffStatus::Completed)
+        }
     }
 }
 
@@ -3887,24 +3954,28 @@ async fn execute_handoff_with_card(
                     changed_paths: changed_files,
                     evidence_tape_ref: evidence_ref,
                 }
-            } else if let Some(missing) =
-                missing_required_tool_evidence(&to_arc, cards_before, &req.tool_scope)
-            {
-                HandoffResult {
-                    status: HandoffStatus::Failed,
-                    summary: format!(
-                        "Worker '{}' did not verify the assignment: {missing}. Reply: {reply}",
-                        req.to_bot
-                    ),
-                    changed_paths: changed_files,
-                    evidence_tape_ref: evidence_ref,
-                }
             } else {
-                HandoffResult {
-                    status: HandoffStatus::Verified,
-                    summary: reply,
-                    changed_paths: changed_files,
-                    evidence_tape_ref: evidence_ref,
+                match evaluate_handoff_evidence(
+                    &to_arc,
+                    cards_before,
+                    &req.tool_scope,
+                    &req.claims_to_verify,
+                ) {
+                    Ok(status) => HandoffResult {
+                        status,
+                        summary: reply,
+                        changed_paths: changed_files,
+                        evidence_tape_ref: evidence_ref,
+                    },
+                    Err(missing) => HandoffResult {
+                        status: HandoffStatus::Failed,
+                        summary: format!(
+                            "Worker '{}' did not verify the assignment: {missing}. Reply: {reply}",
+                            req.to_bot
+                        ),
+                        changed_paths: changed_files,
+                        evidence_tape_ref: evidence_ref,
+                    },
                 }
             }
         }
@@ -4114,28 +4185,36 @@ async fn complete_pending_handoff_after_approval(
                     changed_paths: changed_files.clone(),
                     evidence_tape_ref: evidence_ref,
                 }
-            } else if let Some(missing) = state
-                .get_bot(&rec.request.to_bot)
-                .ok()
-                .and_then(|arc| {
-                    missing_required_tool_evidence(&arc, rec.cards_before, &rec.request.tool_scope)
-                })
-            {
-                HandoffResult {
-                    status: HandoffStatus::Failed,
-                    summary: format!(
-                        "Worker '{}' did not verify the assignment: {missing}. Reply: {reply}",
-                        rec.request.to_bot
-                    ),
-                    changed_paths: changed_files.clone(),
-                    evidence_tape_ref: evidence_ref,
-                }
             } else {
-                HandoffResult {
-                    status: HandoffStatus::Verified,
-                    summary: reply.clone(),
-                    changed_paths: changed_files.clone(),
-                    evidence_tape_ref: evidence_ref,
+                let evidence = state
+                    .get_bot(&rec.request.to_bot)
+                    .map_err(|_| {
+                        "worker bot not found while verifying handoff evidence".to_string()
+                    })
+                    .and_then(|arc| {
+                        evaluate_handoff_evidence(
+                            &arc,
+                            rec.cards_before,
+                            &rec.request.tool_scope,
+                            &rec.request.claims_to_verify,
+                        )
+                    });
+                match evidence {
+                    Ok(status) => HandoffResult {
+                        status,
+                        summary: reply.clone(),
+                        changed_paths: changed_files.clone(),
+                        evidence_tape_ref: evidence_ref,
+                    },
+                    Err(missing) => HandoffResult {
+                        status: HandoffStatus::Failed,
+                        summary: format!(
+                            "Worker '{}' did not verify the assignment: {missing}. Reply: {reply}",
+                            rec.request.to_bot
+                        ),
+                        changed_paths: changed_files.clone(),
+                        evidence_tape_ref: evidence_ref,
+                    },
                 }
             }
         }
@@ -4169,6 +4248,7 @@ async fn complete_pending_handoff_after_approval(
 
     let status_label = match final_result.status {
         HandoffStatus::Verified => "verified",
+        HandoffStatus::Completed => "completed",
         HandoffStatus::Pending => "pending",
         HandoffStatus::Running => "running",
         HandoffStatus::Denied => "denied",
@@ -4176,7 +4256,10 @@ async fn complete_pending_handoff_after_approval(
     };
     let bot_display = format_bot_display_name(&rec.request.to_bot);
     let clean_summary = unwrap_single_key_json_prose(&final_result.summary);
-    let report_msg = if matches!(final_result.status, HandoffStatus::Verified) {
+    let report_msg = if matches!(
+        final_result.status,
+        HandoffStatus::Verified | HandoffStatus::Completed
+    ) {
         ChatMessage::assistant(format!("{bot_display}: {clean_summary}"))
     } else {
         ChatMessage::assistant(format!(
@@ -4208,7 +4291,10 @@ async fn complete_pending_handoff_after_approval(
             );
             if let Some(ref cid) = rec.from_card_id {
                 if let Some(existing) = from_bot.tool_cards.iter_mut().find(|c| &c.id == cid) {
-                    existing.status = if matches!(final_result.status, HandoffStatus::Verified) {
+                    existing.status = if matches!(
+                        final_result.status,
+                        HandoffStatus::Verified | HandoffStatus::Completed
+                    ) {
                         "completed".to_string()
                     } else {
                         "error".to_string()
@@ -4283,8 +4369,12 @@ fn format_raw_tool_call_handoff_failure(
     worker_enabled_tools: &[String],
 ) -> String {
     let excluded_by_scope = !tool_scope.is_empty()
-        && !tool_scope.iter().any(|t| t == invoked_tool)
-        && worker_enabled_tools.iter().any(|t| t == invoked_tool);
+        && !tool_scope
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(invoked_tool.trim()))
+        && worker_enabled_tools
+            .iter()
+            .any(|t| t.trim().eq_ignore_ascii_case(invoked_tool.trim()));
     if excluded_by_scope {
         let mut suggested = tool_scope.to_vec();
         suggested.push(invoked_tool.to_string());
