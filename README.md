@@ -8,29 +8,50 @@
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](https://opensource.org/licenses/MIT)
 [![Local-First](https://img.shields.io/badge/Runtime-Local--First%20%7C%20Offline-4B5563)](#architecture)
 
-Nirmata is a local-first, offline-capable AI agent harness written in Rust for macOS, Windows, and Linux. It pairs a headless Rust daemon and a Tauri v2 desktop client with fail-closed, argument-aware policy enforcement, OS-level command sandboxing, and tamper-evident audit tapes.
+Nirmata is a local-first, offline-capable AI agent harness written in Rust for macOS, Windows, and Linux. It pairs a headless Rust daemon and a Tauri v2 desktop client with fail-closed, argument-aware policy enforcement, OS-level command sandboxing, multi-agent Team Room collaboration, and tamper-evident audit tapes.
+
+![Nirmata Desktop Workbench — Multi-agent roster, custom bot avatars, Ask/Auto/Turbo composer, and right-hand Diffs/Pages/Terminal/Browser/Memory/Tape workbench](docs/assets/nirmata-bots.png)
+
+## Desktop Experience
+
+<table>
+  <tr>
+    <td>
+      <strong>RAM-Aware Local Model Picker (Ollama)</strong><br />
+      Inspects host RAM and recommends local models that fit comfortably, with one-click download and per-bot assignment.<br /><br />
+      <img src="docs/assets/local-models.png" alt="Nirmata Local Model Picker with RAM-aware recommendations" />
+    </td>
+    <td>
+      <strong>Hybrid Cloud Providers, Keychain Vault &amp; Spend Caps</strong><br />
+      Route any bot to Ollama, OpenAI, Anthropic, or Gemini with OS Keychain API key storage and fail-closed daily token/USD caps.<br /><br />
+      <img src="docs/assets/cloud-model-providers.png" alt="Nirmata Cloud Model Providers, OS Keychain Vault, and Daily Spend Caps" />
+    </td>
+  </tr>
+</table>
 
 ## Key Capabilities
 
-- **Bot-as-a-Folder Distribution**: Each bot is a self-contained directory (`bot.toml`, `SOUL.md`, `skills/`, `memory/`). Bot directories are read-only to the bot itself: a bot cannot modify its own persona, skills, or permission profile.
-- **Fail-Closed, Argument-Aware Policy Engine & Approval Modes**: Risk is evaluated on exact `argv` and canonicalized, symlink-resolved paths rather than tool names alone. Approvals bind via SHA-256 to exact arguments and resolved paths; any mutation or JSON repair invalidates prior approval. Each bot defaults to `Ask` mode and can be toggled in the composer to `Turbo` mode, which auto-approves `PolicyDecision::Ask` actions inside the active OS sandbox (with scoped single-handoff Lead → Worker propagation and audit-tape attribution) while keeping all hard `PolicyDecision::Deny` boundaries enforced.
+- **Bot-as-a-Folder Distribution**: Each bot is a self-contained directory (`bot.toml`, `SOUL.md`, `skills/`, `memory/`, `avatar.png`). Bot directories are read-only to the bot itself: a bot cannot modify its own persona, skills, avatar, or permission profile.
+- **Team Room & Deterministic `@mention` Routing**: Collaborate across all agents in one shared thread — mention `@forge`, `@scout`, or `@loom` to route directly to a specialist, or send normally to Coordinate with the Lead agent.
+- **Bot Avatar Studio (Design + Cropped PNG Upload)**: Customize any bot's visual identity directly in the desktop client using the built-in layered SVG mascot designer or by uploading and cropping a `256×256` PNG (stored outside the bot's sandboxed workspace; raw SVG uploads are blocked).
+- **Fail-Closed, Argument-Aware Policy Engine & 3-Mode Approvals (`Ask · Auto · Turbo`)**: Risk is evaluated on exact `argv` and canonicalized, symlink-resolved paths rather than tool names alone. Approvals bind via SHA-256 to exact arguments and resolved paths; any mutation or JSON repair invalidates prior approval. Each bot defaults to `Ask` mode and can be switched in the composer to `Auto` (`DeterministicIntentGate`, falling back to `Ask` when unsure) or `Turbo` (auto-approving `PolicyDecision::Ask` inside the active OS sandbox), with exact per-bot `allow_rules` and `block_rules` (`Block > Allow > Turbo > Auto > Ask`) and hard `PolicyDecision::Deny` boundaries enforced in all modes.
 - **First-Class Cross-Platform OS Sandboxing**:
   - **Windows**: Per-run AppContainer isolation (zero network capabilities, scoped DACLs revoked on drop), `PROC_THREAD_ATTRIBUTE_HANDLE_LIST` handle hygiene, and Job Objects (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) for deterministic process-tree termination.
   - **macOS**: Per-invocation deny-by-default Seatbelt (`.sb`) profiles, inherited file descriptor scrubbing, loopback-only proxy networking, and process-group termination (`killpg`).
   - **Linux**: Unprivileged Landlock LSM filesystem containment (with ABI v4 TCP port pinning when available), `seccomp-bpf` IPv4/IPv6 network blocking, `PR_SET_PDEATHSIG(SIGKILL)`, inherited FD scrubbing, and process-group termination (`killpg`).
   - **Zero Fallback**: If sandbox setup or wrapper launch fails, command execution is refused.
 - **Single Egress Proxy, Secret Vault & DLP**: Outbound HTTP and `CONNECT` traffic is gated through a local loopback proxy enforcing exact named-host allowlists (wildcards rejected), `Host` header parity, zero-TOCTOU DNS IP pinning, link-local/metadata IP blocking, sliding-window rate limiting, outbound DLP secret scanning, and OS Keychain host-scoped credential injection.
-- **Session Taint Tracking ("Lethal Trifecta" Defense)**: Ingesting untrusted external data (`web_search`, `web_fetch`, `browser_control`) automatically marks the active session tainted and escalates subsequent external, write, and sensitive-read tool calls to mandatory human approval until explicitly cleared by the operator.
+- **Session Taint Tracking ("Lethal Trifecta" Defense)**: Ingesting untrusted external data (`web_search`, `web_fetch`, `browser_control`, or authenticated webhook payloads) automatically marks the active session tainted and escalates subsequent external, write, and sensitive-read tool calls to mandatory human approval until explicitly cleared by the operator.
 - **Progressive Skill Disclosure & Prefix-Cached Context Layering**: Prompts are structured into 4 deterministic layers (static policy + `SOUL.md`, tool/skill index, top-K promoted memory, dynamic turns) with on-demand `load_skill` loading to maximize local Ollama KV-cache reuse and minimize prompt bloat.
-- **Local Hybrid Memory (SQLite FTS5 + Optional Embeddings)**: Per-bot SQLite (`memory.db`) storage with BM25 full-text search, optional local embedding similarity, and Semantic/Episodic tiers, strictly quarantining `untrusted` entries from automatic prompt injection until promoted.
-- **Workspace Snapshots, Rollback & Trace-to-Eval Harvesting**: Content-addressed SHA-256 workspace snapshots are captured automatically before write/destructive turns and overnight runs with two-step UI rollback, and any tool event in the hash-chained Audit Tape can be exported in one click to a `nirmata-cli replay` JSONL eval case.
-- **Hybrid Local + Cloud Model Routing**: Run locally on Ollama by default with optional OpenAI, Anthropic, and Gemini routing backed by the OS Keychain vault and fail-closed daily token and USD spend caps.
-- **Governed MCP Client Gateway**: Pure-Rust JSON-RPC 2.0 MCP client (`stdio` with scrubbed environment and `KillHandle` teardown; `http` routed through `nirmata-egress`) gated by Tier-2 human approval, session taint tracking, and canonical SHA-256 tool schema-hash pinning to block silent tool-description mutations.
+- **Local Hybrid Memory & Opt-In Shared Team Memory**: Per-bot SQLite (`memory.db`) FTS5 storage with BM25 full-text search, optional local embedding similarity, and Semantic/Episodic tiers, strictly quarantining `untrusted` entries until promoted. Bots are memory-isolated by default, with explicit opt-in shared team memory (`MemoryScope::Shared`) when cross-bot knowledge is desired.
+- **Pages Viewer, Workspace Snapshots, Rollback & Trace-to-Eval Harvesting**: Inspect bot-generated HTML, SVG, Markdown, JSON, and Python artifacts in the sandboxed **Pages** tab, capture content-addressed SHA-256 workspace snapshots automatically before write/destructive turns with two-step UI rollback, and export any tool event in the hash-chained Audit Tape to a `nirmata-cli replay` JSONL eval case in one click.
+- **Hybrid Local + Cloud Model Routing**: Run locally on Ollama by default with RAM-aware model recommendations and optional OpenAI, Anthropic, and Gemini routing backed by the OS Keychain vault and fail-closed daily token and USD spend caps.
+- **Governed MCP Client Gateway & OpenAPI 3.x Policy Previewer**: Pure-Rust JSON-RPC 2.0 MCP client (`stdio` with scrubbed environment and `KillHandle` teardown; `http` routed through `nirmata-egress`) gated by Tier-2 human approval, session taint tracking, and canonical SHA-256 tool schema-hash pinning, plus an OpenAPI 3.x importer preview that maps endpoints to least-privilege host allowlists.
 - **Local-Model Robustness**: Native Ollama `/api/chat` and OpenAI-compatible localhost client with `/api/show` `num_ctx` clamping, model manifest digest pinning, two-stage streaming idle watchdogs, streaming repetition-loop detection, malformed tool-call JSON repair, invented-tool rejection, 16 KiB head+tail tool-output truncation with `tape#seq` pointers, protected-head context compaction, and an automatic loop-breaker ("attack the premise" after two identical failures).
-- **Overnight Mode, Scheduler & Golden Replay**: Reversible workspace work proceeds within configured budgets while destructive or external actions pause cleanly for human review with a structured morning report. Curated golden tape suites replay held actions and policy overrides to prevent regressions.
-- **Governed Browser & VM-Isolated Computer Control**: Pure-Rust Chrome DevTools Protocol (`browser_control`) routes through the egress policy and streams live screenshots to the workbench, while OS-level screen/mouse/keyboard control is fail-closed on bare metal and requires a verified disposable VM boundary.
+- **Routines, Authenticated Webhooks, Overnight Mode & Golden Replay**: Schedule recurring tasks or trigger routines via constant-time SHA-256 authenticated webhooks (`POST /api/webhooks/{id}`) with bounded run history. Overnight mode runs reversible workspace work within budgets while pausing destructive/external actions for human review with a structured morning report, and golden tape suites replay policy decisions to prevent regressions.
+- **Governed Browser with Live Takeover & VM-Isolated Computer Control**: Pure-Rust Chrome DevTools Protocol (`browser_control`) routes through the egress policy, streams live screenshots to the workbench, supports pause/resume interactive human takeover for logins/CAPTCHAs, and cleans up Chrome process trees on shutdown. OS-level screen/mouse/keyboard control is fail-closed on bare metal and requires a verified disposable VM boundary.
 
-Security claims, their test evidence, and known limitations: [SECURITY.md](SECURITY.md).
+Security claims, their test evidence, and known limitations: [SECURITY.md](SECURITY.md). Remote access over Tailscale Serve: [docs/remote-access.md](docs/remote-access.md).
 
 ## Architecture
 
@@ -43,7 +64,7 @@ Security claims, their test evidence, and known limitations: [SECURITY.md](SECUR
                                     v
                 +---------------------------------------+
                 |       nirmata-daemon (Headless)       |
-                |  Agent Loop | Memory | Tape | Cron    |
+                | Team Room | Memory | Tape | Routines  |
                 +---+---------------+---------------+---+
                     |               |               |
                     v               v               v
@@ -69,9 +90,9 @@ Security claims, their test evidence, and known limitations: [SECURITY.md](SECUR
 | `crates/nirmata-egress` | Loopback HTTP/`CONNECT` proxy, named-host allowlist, zero-TOCTOU DNS pinning, rate limiter, outbound DLP scanner, metadata IP blocking, OS Keychain `SecretVault`. |
 | `crates/nirmata-model` | Hybrid local (Ollama) + cloud (OpenAI/Anthropic/Gemini) model client, daily token/USD `SpendTracker`, digest pinning, JSON tool-call repair, context budgeting/compaction, loop-breaker, offline mock server. |
 | `crates/nirmata-tools` | Lazy `tool_search`, `load_skill`, governed `mcp_call` with SHA-256 schema-hash pinning, structured file tools with SHA-256 verification, restricted `argv_exec`, opt-in sandboxed `shell`/`python`, `web_search`/`web_fetch`, Chrome CDP `browser_control`, VM-isolated `computer_control`. |
-| `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, persistent chat sessions (`session.json`), kill switches, workspace snapshots/rollback, overnight mode, scheduler with auto-pause, advisory intent gate, golden tape replay and trace-to-eval harvesting. |
-| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 32-fixture Phase-0 evaluation harness. |
-| `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Terminal, Browser, Memory, Audit Tape), composer `Ask \| Turbo` mode toggle, RAM-aware Onboarding/Models/MCP/Schedules/Create Agent drawers, taint badges, and global kill switch. |
+| `crates/nirmata-daemon` | Headless daemon, Axum HTTP/WebSocket API, Team Room `@mention` router, opt-in shared team memory, validated bot avatar PNG/recipe storage, persistent chat sessions (`session.json`), kill switches, workspace snapshots/rollback, Pages viewer API, overnight mode, routines + authenticated webhooks, `DeterministicIntentGate` (`Auto` mode), OpenAPI 3.x previewer, golden tape replay, and trace-to-eval harvesting. |
+| `crates/nirmata-cli` | CLI client (`daemon`, `chat`, `eval`, `bench-context`, `replay`, `init-bot`, `export-bot`) and the 32-fixture evaluation harness. |
+| `apps/nirmata-ui` | Tauri v2 + React + TypeScript desktop client with embedded daemon auto-start, Graphite Precision 3-column workbench (Diffs/Snapshots, Pages, Terminal, Browser, Memory, Audit Tape), Team Room, Bot Avatar Studio, composer `Ask \| Auto \| Turbo` toggle, RAM-aware Onboarding/Models/MCP/Schedules/Create Agent drawers, taint badges, and global kill switch. |
 | `bots/` | Starter bot folders (all with governed outbound public web): `bots/coordinator` (lead Chief of Staff), `bots/forge` (workspace writer engineer), `bots/scout` (research specialist), and `bots/loom` (agent and skill blueprint architect). |
 
 ## Prerequisites
@@ -146,8 +167,10 @@ Each bot lives in its own directory:
 
 ```text
 bots/forge/
-  bot.toml           # Model routing, tools, permissions, network allowlist, budgets, MCP servers
+  bot.toml           # Model routing, tools, permissions, allow/block rules, budgets, MCP servers
   SOUL.md            # Persona and operating instructions
+  avatar.png         # Optional custom 256x256 PNG avatar (stored outside workspace/)
+  avatar.json        # Optional editable layered Bot Avatar Studio recipe
   skills/            # Markdown skill files (progressively disclosed via load_skill)
   memory/            # SQLite FTS5 memory (memory.db), hash-chained tape (tape.jsonl), persistent chat (session.json)
   snapshots/         # Content-addressed SHA-256 workspace snapshots (auto-captured before writes)
@@ -211,7 +234,7 @@ Because release installers are currently unsigned:
 - **Windows**: On SmartScreen, click **More info → Run anyway**.
 - **Linux**: Run `chmod +x Nirmata_*.AppImage && ./Nirmata_*.AppImage` (or `sudo apt install ./Nirmata_*.deb`).
 
-See [docs/api.md](docs/api.md) for the frozen `v1.0` daemon HTTP/WebSocket/CLI contract and [docs/releasing.md](docs/releasing.md) for release & signing instructions.
+See [docs/api.md](docs/api.md) for the daemon HTTP/WebSocket/CLI contract, [docs/remote-access.md](docs/remote-access.md) for Tailscale Serve setup, and [docs/releasing.md](docs/releasing.md) for release & signing instructions.
 
 ## Cross-Platform OS Sandboxing
 
