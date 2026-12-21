@@ -386,18 +386,80 @@ impl CdpSession {
     async fn shutdown(&mut self) {
         let _ = self.ws.close(None).await;
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+            kill_chrome_process_tree(&mut child);
             let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
         }
+        cleanup_profile_dir(self._profile_dir.take());
     }
 }
 
 impl Drop for CdpSession {
     fn drop(&mut self) {
         if let Some(mut child) = self.child.take() {
-            let _ = child.start_kill();
+            kill_chrome_process_tree(&mut child);
+            for _ in 0..10 {
+                if matches!(child.try_wait(), Ok(Some(_)) | Err(_)) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+        cleanup_profile_dir(self._profile_dir.take());
+    }
+}
+
+/// Terminates the spawned Chrome leader and, on Unix, its entire process group
+/// (Renderer/GPU/Network helper subprocesses) so no orphaned helpers survive.
+fn kill_chrome_process_tree(child: &mut Child) {
+    #[cfg(unix)]
+    if let Some(pid) = child.id() {
+        if let Ok(pgid) = i32::try_from(pid) {
+            if pgid > 0 {
+                // SAFETY: `launch_isolated_chrome_once` spawns Chrome with `process_group(0)`,
+                // placing Chrome and all helper subprocesses into process group `pgid`.
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
+            }
         }
     }
+    let _ = child.start_kill();
+}
+
+/// Removes an ephemeral Chrome profile directory, retrying briefly in case a helper
+/// subprocess is still releasing file handles immediately after SIGKILL.
+fn cleanup_profile_dir(profile_dir: Option<TempDir>) {
+    let Some(dir) = profile_dir else {
+        return;
+    };
+    let path = dir.path().to_path_buf();
+    if dir.close().is_ok() {
+        return;
+    }
+    for attempt in 0..5 {
+        std::thread::sleep(Duration::from_millis(50));
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => return,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) if attempt == 4 => {
+                warn!(
+                    path = %path.display(),
+                    error = %e,
+                    "failed to remove ephemeral Chrome profile directory after retries"
+                );
+                return;
+            }
+            Err(_) => {}
+        }
+    }
+}
+
+async fn cleanup_spawned_chrome(child: Option<Child>, profile_dir: Option<TempDir>) {
+    if let Some(mut child) = child {
+        kill_chrome_process_tree(&mut child);
+        let _ = tokio::time::timeout(Duration::from_secs(3), child.wait()).await;
+    }
+    cleanup_profile_dir(profile_dir);
 }
 
 /// Pure-Rust Chrome DevTools Protocol (CDP) browser driver.
@@ -711,6 +773,8 @@ async fn launch_isolated_chrome_once(
 
     let mut cmd = Command::new(chrome_path);
     cmd.kill_on_drop(true);
+    #[cfg(unix)]
+    cmd.process_group(0);
     if !headful {
         cmd.arg("--headless=new");
     }
@@ -754,14 +818,15 @@ async fn launch_isolated_chrome_once(
         )
     })?;
 
-    let stderr = child.stderr.take().ok_or_else(|| {
-        (
+    let Some(stderr) = child.stderr.take() else {
+        cleanup_spawned_chrome(Some(child), Some(profile_dir)).await;
+        return Err((
             false,
             ToolError::ExecutionFailed(
                 "failed to capture Chrome stderr for CDP discovery".into(),
             ),
-        )
-    })?;
+        ));
+    };
 
     let mut reader = BufReader::new(stderr);
     let mut recent_stderr: Vec<String> = Vec::new();
@@ -793,13 +858,11 @@ async fn launch_isolated_chrome_once(
     let ws_browser_url = match wait_res {
         Ok(Ok(url)) => url,
         Ok(Err(err)) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            cleanup_spawned_chrome(Some(child), Some(profile_dir)).await;
             return Err((false, err));
         }
         Err(_) => {
-            let _ = child.kill().await;
-            let _ = child.wait().await;
+            cleanup_spawned_chrome(Some(child), Some(profile_dir)).await;
             return Err((
                 true,
                 ToolError::ExecutionFailed(format_cdp_startup_error(
@@ -821,10 +884,20 @@ async fn launch_isolated_chrome_once(
         }
     });
 
-    let browser_parsed = validate_loopback_cdp_url(&ws_browser_url).map_err(|e| (false, e))?;
-    let page_ws_url = resolve_page_ws_url(&browser_parsed, timeout)
-        .await
-        .map_err(|e| (false, e))?;
+    let browser_parsed = match validate_loopback_cdp_url(&ws_browser_url) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            cleanup_spawned_chrome(Some(child), Some(profile_dir)).await;
+            return Err((false, e));
+        }
+    };
+    let page_ws_url = match resolve_page_ws_url(&browser_parsed, timeout).await {
+        Ok(url) => url,
+        Err(e) => {
+            cleanup_spawned_chrome(Some(child), Some(profile_dir)).await;
+            return Err((false, e));
+        }
+    };
     open_cdp_ws(&page_ws_url, Some(child), Some(profile_dir), timeout)
         .await
         .map_err(|e| (false, e))
@@ -836,10 +909,21 @@ async fn open_cdp_ws(
     profile_dir: Option<TempDir>,
     timeout: Duration,
 ) -> Result<CdpSession, ToolError> {
-    let (ws, _) = tokio::time::timeout(timeout, connect_async(page_ws_url))
-        .await
-        .map_err(|_| ToolError::ExecutionFailed("timed out connecting to CDP WebSocket".into()))?
-        .map_err(|e| ToolError::ExecutionFailed(format!("CDP WebSocket connect failed: {e}")))?;
+    let ws = match tokio::time::timeout(timeout, connect_async(page_ws_url)).await {
+        Ok(Ok((ws, _))) => ws,
+        Ok(Err(e)) => {
+            cleanup_spawned_chrome(child, profile_dir).await;
+            return Err(ToolError::ExecutionFailed(format!(
+                "CDP WebSocket connect failed: {e}"
+            )));
+        }
+        Err(_) => {
+            cleanup_spawned_chrome(child, profile_dir).await;
+            return Err(ToolError::ExecutionFailed(
+                "timed out connecting to CDP WebSocket".into(),
+            ));
+        }
+    };
 
     let mut session = CdpSession {
         ws,
@@ -849,10 +933,14 @@ async fn open_cdp_ws(
         current_url: "about:blank".to_string(),
     };
 
-    session.send_cdp("Page.enable", json!({}), timeout).await?;
-    session
-        .send_cdp("Runtime.enable", json!({}), timeout)
-        .await?;
+    if let Err(e) = session.send_cdp("Page.enable", json!({}), timeout).await {
+        session.shutdown().await;
+        return Err(e);
+    }
+    if let Err(e) = session.send_cdp("Runtime.enable", json!({}), timeout).await {
+        session.shutdown().await;
+        return Err(e);
+    }
 
     Ok(session)
 }
@@ -2103,5 +2191,20 @@ mod tests {
             format_cdp_startup_error("timed out", &["err one".into(), "err two".into()]),
             "timed out (stderr: err one | err two)"
         );
+    }
+
+    #[test]
+    fn cleanup_profile_dir_removes_nested_files() {
+        let dir = tempfile::Builder::new()
+            .prefix("nirmata-chrome-test-")
+            .tempdir()
+            .unwrap();
+        let path = dir.path().to_path_buf();
+        let nested = path.join("Default").join("Cache");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("index"), b"cached").unwrap();
+
+        cleanup_profile_dir(Some(dir));
+        assert!(!path.exists(), "ephemeral Chrome profile dir should be removed");
     }
 }

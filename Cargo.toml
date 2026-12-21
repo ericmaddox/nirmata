@@ -61,3 +61,10 @@ nirmata-model = { path = "crates/nirmata-model" }
 nirmata-tools = { path = "crates/nirmata-tools" }
 nirmata-daemon = { path = "crates/nirmata-daemon" }
 proptest = "1.6"
+
+# Keep local dev builds lean on disk while preserving file:line backtraces for workspace crates.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false

@@ -387,13 +387,39 @@ async fn run_daemon(bots_dir: &Path, bind: &str, endpoint: &str) -> Result<()> {
     }
     println!("Press Ctrl+C to shut down.");
 
-    tokio::signal::ctrl_c()
-        .await
-        .context("failed to listen for Ctrl+C signal")?;
+    wait_for_shutdown_signal().await?;
 
     println!("\nShutting down Nirmata daemon...");
     server_handle.abort();
+    let _ = server_handle.await;
+    drop(state);
     Ok(())
+}
+
+/// Waits for `SIGINT` (Ctrl+C) or, on Unix, `SIGTERM` so the daemon can drop
+/// `DaemonState` cleanly (terminating any spawned headless Chrome process groups
+/// and removing ephemeral temp profiles) instead of exiting abruptly.
+async fn wait_for_shutdown_signal() -> Result<()> {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{signal, SignalKind};
+        let mut sigterm =
+            signal(SignalKind::terminate()).context("failed to listen for SIGTERM signal")?;
+        tokio::select! {
+            res = tokio::signal::ctrl_c() => {
+                res.context("failed to listen for Ctrl+C signal")?;
+            }
+            _ = sigterm.recv() => {}
+        }
+        Ok(())
+    }
+    #[cfg(not(unix))]
+    {
+        tokio::signal::ctrl_c()
+            .await
+            .context("failed to listen for Ctrl+C signal")?;
+        Ok(())
+    }
 }
 
 /// Runs a single chat message or an interactive stdin chat loop against a running daemon.
