@@ -411,3 +411,128 @@ async fn two_identical_failed_handoffs_hard_stop_at_two_with_retry_context_and_p
     handle.abort();
     let _ = handle.await;
 }
+
+#[tokio::test]
+async fn grok_bot_chief_of_staff_strips_required_fields_formats_tool_prose_and_guards_echo_replies()
+{
+    let tmp = TempDir::new().unwrap();
+    let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
+
+    // Simulate the exact live failure mode:
+    // 1. Coordinator hallucinates `required_fields: ["question_reply"]` from old history.
+    // 2. Forge replies cleanly in plain prose (no JSON wrapper).
+    // 3. Coordinator echoes the prompt ("Ask forge a question.") instead of relaying Forge's reply.
+    let mock = Arc::new(MockModelClient::new(vec![
+        ScriptedResponse::tool_call(
+            "tc-ho-grok-1",
+            "handoff",
+            r#"{"to_bot":"forge","assignment":"Ask forge a question.","required_fields":["question_reply"]}"#,
+        ),
+        ScriptedResponse::text("Sure! What would you like to ask me?"),
+        // Coordinator echoes the assignment instead of relaying Forge's answer.
+        ScriptedResponse::text("Ask forge a question."),
+    ]));
+
+    let state = Arc::new(DaemonState::new(
+        Arc::new(PolicyEngine::new()),
+        Arc::new(ToolRegistry::with_default_tools()),
+        Arc::new(MockEnforcedSandbox),
+        mock,
+    ));
+    state
+        .load_bot_folder(&coord_dir, coord_dir.join("workspace"))
+        .unwrap();
+    state.load_bot_folder(&forge_dir, forge_ws).unwrap();
+
+    let (addr, handle) = serve(Arc::clone(&state), "127.0.0.1:0").await.unwrap();
+    let base = format!("http://{addr}");
+    let http = reqwest::Client::new();
+
+    let turn: TurnResult = http
+        .post(format!("{base}/api/bots/coordinator/chat"))
+        .json(&json!({ "message": "ask forge a question" }))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    match turn {
+        TurnResult::Completed { reply, .. } => {
+            assert_eq!(
+                reply, "Forge: Sure! What would you like to ask me?",
+                "echo guard must surface Forge's actual answer instead of the echoed prompt"
+            );
+        }
+        other => panic!("expected TurnResult::Completed, got {other:?}"),
+    }
+
+    // 1. Forge must NEVER receive an injected `Output requirement: ... valid JSON object` prompt.
+    let forge_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/forge/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        !forge_session.messages.iter().any(|m| {
+            m.content
+                .as_deref()
+                .is_some_and(|c| c.contains("Output requirement:"))
+        }),
+        "hallucinated required_fields must not inject JSON Output requirement into worker prompt"
+    );
+
+    // 2. Coordinator's Role::Tool message must receive natural-language feedback while
+    //    ToolCard.output preserves the full structured JSON audit envelope.
+    let coord_session: BotSessionResponse = http
+        .get(format!("{base}/api/bots/coordinator/session"))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let tool_msg = coord_session
+        .messages
+        .iter()
+        .find(|m| matches!(m.role, nirmata_model::Role::Tool))
+        .expect("expected Role::Tool message in Coordinator history");
+    let tool_content = tool_msg.content.as_deref().unwrap_or("");
+    assert!(
+        tool_content.contains("Forge replied (verified): Sure! What would you like to ask me?"),
+        "expected natural-language handoff feedback in Lead LLM history, got: {tool_content}"
+    );
+    assert!(
+        !tool_content.contains("handoff_id"),
+        "Lead LLM tool message should not dump raw JSON envelope keys: {tool_content}"
+    );
+
+    let handoff_card = coord_session
+        .tool_cards
+        .iter()
+        .find(|c| c.tool_name == "handoff")
+        .expect("expected handoff ToolCard");
+    let card_json: serde_json::Value =
+        serde_json::from_str(handoff_card.output.as_deref().unwrap()).unwrap();
+    assert_eq!(card_json["status"], json!(HandoffStatus::Verified));
+    assert!(card_json.get("handoff_id").is_some());
+    assert!(card_json.get("evidence_tape_ref").is_some());
+
+    // 3. Final assistant message stored in Coordinator's transcript must also be the guarded reply.
+    let last_asst = coord_session
+        .messages
+        .iter()
+        .rev()
+        .find(|m| matches!(m.role, nirmata_model::Role::Assistant))
+        .and_then(|m| m.content.as_deref())
+        .unwrap_or("");
+    assert_eq!(last_asst, "Forge: Sure! What would you like to ask me?");
+
+    handle.abort();
+    let _ = handle.await;
+}
