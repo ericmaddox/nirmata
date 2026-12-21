@@ -46,6 +46,14 @@ pub enum DaemonError {
     #[error("execution refused because kill switch is active: {0}")]
     BotKilled(String),
 
+    /// Missing or invalid authentication credentials.
+    #[error("unauthorized: {0}")]
+    Unauthorized(String),
+
+    /// Rate limit or concurrency cap exceeded.
+    #[error("too many requests: {0}")]
+    TooManyRequests(String),
+
     /// Daily action cap or execution budget was exceeded.
     #[error("budget exceeded: {0}")]
     BudgetExceeded(String),
@@ -93,8 +101,9 @@ impl IntoResponse for DaemonError {
             | Self::SnapshotNotFound(_)
             | Self::TapeEventNotFound(_) => StatusCode::NOT_FOUND,
             Self::InvalidRequest(_) => StatusCode::BAD_REQUEST,
+            Self::Unauthorized(_) => StatusCode::UNAUTHORIZED,
             Self::BotKilled(_) | Self::Conflict(_) => StatusCode::CONFLICT,
-            Self::BudgetExceeded(_) => StatusCode::TOO_MANY_REQUESTS,
+            Self::BudgetExceeded(_) | Self::TooManyRequests(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Core(
                 nirmata_core::CoreError::Validation(_) | nirmata_core::CoreError::InvalidConfig(_),
             ) => StatusCode::BAD_REQUEST,
