@@ -43,7 +43,8 @@ pub use replay::{
     HarvestedEvalResponse, ReplayRegression, ReplayReport,
 };
 pub use scheduler::{
-    BotSchedule, ScheduleRunOutcome, ScheduleRunReport, Scheduler, DEFAULT_MAX_CONSECUTIVE_FAILURES,
+    generate_webhook_secret, BotSchedule, ScheduleRunEntry, ScheduleRunOutcome, ScheduleRunReport,
+    ScheduleTrigger, Scheduler, DEFAULT_MAX_CONSECUTIVE_FAILURES, MAX_SCHEDULE_RUN_HISTORY,
 };
 pub use session_store::{
     delete_session, load_session, save_session_atomic, session_file_path, PersistedBotSession,
