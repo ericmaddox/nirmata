@@ -2,6 +2,11 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.5] - 2026-12-22
+
+### Fixed
+- **Native tool-call prompt reinforcement & one-shot `content-repaired-` nudge (`#71`):** Add a concise positive rule in `# Chief-of-Staff Delegation Rules` instructing models to invoke tools through native structured tool calls (`tool_calls` / tool-use blocks) rather than writing tool JSON inside plain-text replies. In `drive_agent_loop`, suppress and nudge once (per run, skipped in `overnight_mode`) on `content-repaired-` calls only—logging `ToolRepaired` (`suppressed: true`, redacted `raw_content`) on the audit tape before retrying and discarding the prose message and synthetic call so duplicate `handoff` calls never fire. Clean `content-extracted-` calls proceed without nudging, and if the retry also emits a `content-repaired-` call it falls through unchanged to `repair.rs` `Ask`/Turbo gating.
+
 ## [1.2.4] - 2026-12-22
 
 ### Fixed
