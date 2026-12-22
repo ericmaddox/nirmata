@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { ArrowLeft, FileText, Maximize2, MessageSquarePlus, Minimize2, RefreshCw } from "lucide-react";
 import type { BotPageContentResponse, BotPageEntry } from "../types";
 
@@ -40,41 +40,63 @@ export function PagesTab({
   const [error, setError] = useState<string | null>(null);
   const [selected, setSelected] = useState<BotPageContentResponse | null>(null);
   const [fullscreen, setFullscreen] = useState(false);
+  const activeBotIdRef = useRef<string | null>(botId);
+  const requestGenRef = useRef(0);
+
+  activeBotIdRef.current = botId;
+
+  const isCurrentRequest = (reqGen: number, reqBotId: string) =>
+    requestGenRef.current === reqGen && activeBotIdRef.current === reqBotId;
 
   const refresh = async (targetBotId: string) => {
+    const reqGen = ++requestGenRef.current;
     setLoading(true);
     setError(null);
     try {
       const res = await onListPages(targetBotId);
+      if (!isCurrentRequest(reqGen, targetBotId)) return;
       setPages(res.pages);
     } catch (err) {
+      if (!isCurrentRequest(reqGen, targetBotId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (isCurrentRequest(reqGen, targetBotId)) {
+        setLoading(false);
+      }
     }
   };
 
   useEffect(() => {
+    activeBotIdRef.current = botId;
+    requestGenRef.current += 1;
     setSelected(null);
     setFullscreen(false);
+    setError(null);
     if (botId) {
       void refresh(botId);
     } else {
       setPages([]);
+      setLoading(false);
     }
   }, [botId]);
 
   const openPage = async (path: string) => {
     if (!botId) return;
+    const reqBotId = botId;
+    const reqGen = ++requestGenRef.current;
     setLoading(true);
     setError(null);
     try {
-      const doc = await onGetPageContent(botId, path);
+      const doc = await onGetPageContent(reqBotId, path);
+      if (!isCurrentRequest(reqGen, reqBotId)) return;
       setSelected(doc);
     } catch (err) {
+      if (!isCurrentRequest(reqGen, reqBotId)) return;
       setError(err instanceof Error ? err.message : String(err));
     } finally {
-      setLoading(false);
+      if (isCurrentRequest(reqGen, reqBotId)) {
+        setLoading(false);
+      }
     }
   };
 
