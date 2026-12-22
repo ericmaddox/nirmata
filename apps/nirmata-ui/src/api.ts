@@ -727,6 +727,7 @@ export class DaemonWsClient {
   private closed = false;
   private reconnectAttempt = 0;
   private reconnectTimer: number | null = null;
+  private connectionGeneration = 0;
 
   constructor(baseUrl: string, callbacks: DaemonWsCallbacks) {
     this.baseUrl = baseUrl;
@@ -735,55 +736,76 @@ export class DaemonWsClient {
 
   connect(): void {
     this.closed = false;
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.openSocket();
   }
 
   close(): void {
     this.closed = true;
+    this.connectionGeneration += 1;
     if (this.reconnectTimer !== null) {
       window.clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    if (this.socket) {
-      const ws = this.socket;
-      this.socket = null;
-      ws.onmessage = null;
-      ws.onerror = null;
-      ws.onclose = null;
-      if (ws.readyState === WebSocket.CONNECTING) {
-        // Defer close until handshake opens to avoid browser StrictMode warning:
-        // "WebSocket is closed before the connection is established."
-        ws.onopen = () => {
-          ws.onopen = null;
-          ws.close();
-        };
-      } else {
+    this.detachAndCloseSocket();
+    this.callbacks.onStateChange("disconnected");
+  }
+
+  private detachAndCloseSocket(): void {
+    if (!this.socket) {
+      return;
+    }
+    const ws = this.socket;
+    this.socket = null;
+    ws.onmessage = null;
+    ws.onerror = null;
+    ws.onclose = null;
+    if (ws.readyState === WebSocket.CONNECTING) {
+      // Defer close until handshake opens to avoid browser StrictMode warning:
+      // "WebSocket is closed before the connection is established."
+      ws.onopen = () => {
         ws.onopen = null;
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.close();
-        }
+        ws.close();
+      };
+    } else {
+      ws.onopen = null;
+      if (ws.readyState === WebSocket.OPEN) {
+        ws.close();
       }
     }
-    this.callbacks.onStateChange("disconnected");
   }
 
   private openSocket(): void {
     if (this.closed) {
       return;
     }
+    const gen = ++this.connectionGeneration;
+    this.detachAndCloseSocket();
     this.callbacks.onStateChange("connecting");
-    void initEmbeddedDaemonToken().then(() => {
-      if (this.closed) {
-        return;
-      }
-      this.openSocketNow();
-    });
+    void initEmbeddedDaemonToken()
+      .then(() => {
+        if (this.closed || gen !== this.connectionGeneration) {
+          return;
+        }
+        this.openSocketNow(gen);
+      })
+      .catch(() => {
+        if (this.closed || gen !== this.connectionGeneration) {
+          return;
+        }
+        this.callbacks.onStateChange("disconnected");
+        this.scheduleReconnect();
+      });
   }
 
-  private openSocketNow(): void {
-    if (this.closed) {
+  private openSocketNow(gen: number): void {
+    if (this.closed || gen !== this.connectionGeneration) {
       return;
     }
+    this.detachAndCloseSocket();
 
     let ws: WebSocket;
     try {
@@ -796,7 +818,7 @@ export class DaemonWsClient {
     this.socket = ws;
 
     ws.onopen = () => {
-      if (this.closed) {
+      if (this.closed || gen !== this.connectionGeneration) {
         ws.close();
         return;
       }
@@ -805,6 +827,9 @@ export class DaemonWsClient {
     };
 
     ws.onmessage = (msg) => {
+      if (this.closed || gen !== this.connectionGeneration) {
+        return;
+      }
       if (typeof msg.data !== "string") {
         return;
       }
@@ -819,10 +844,16 @@ export class DaemonWsClient {
     };
 
     ws.onerror = () => {
+      if (this.closed || gen !== this.connectionGeneration) {
+        return;
+      }
       // Browser fires onclose immediately after onerror; reconnect happens there.
     };
 
     ws.onclose = () => {
+      if (gen !== this.connectionGeneration) {
+        return;
+      }
       this.socket = null;
       if (this.closed) {
         return;

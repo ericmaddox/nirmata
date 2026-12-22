@@ -41,7 +41,6 @@ export function SchedulesDrawer({
 
   const [prompt, setPrompt] = useState("");
   const [intervalSecs, setIntervalSecs] = useState("3600");
-  const [cronExpr, setCronExpr] = useState("");
   const [maxFailures, setMaxFailures] = useState("3");
 
   const loadSchedules = useCallback(async () => {
@@ -121,7 +120,6 @@ export function SchedulesDrawer({
         bot_id: botId,
         prompt: trimmedPrompt,
         interval_secs: Number.isFinite(parsedInterval) ? parsedInterval : 0,
-        cron_expr: cronExpr.trim() ? cronExpr.trim() : null,
         enabled: true,
         max_consecutive_failures: Number.isFinite(parsedMaxFailures)
           ? parsedMaxFailures
@@ -129,7 +127,6 @@ export function SchedulesDrawer({
       });
       setSchedules((prev) => [...prev, created]);
       setPrompt("");
-      setCronExpr("");
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -305,20 +302,6 @@ export function SchedulesDrawer({
               />
             </label>
 
-            <label className="drawer-field" htmlFor="sched-cron">
-              <span className="drawer-label">Cron (optional)</span>
-              <input
-                id="sched-cron"
-                name="cron_expr"
-                type="text"
-                className="drawer-input mono"
-                value={cronExpr}
-                onChange={(e) => setCronExpr(e.target.value)}
-                placeholder="0 2 * * *"
-                disabled={adding}
-                spellCheck={false}
-              />
-            </label>
 
             <label className="drawer-field" htmlFor="sched-max-failures">
               <span className="drawer-label">Max failures</span>
