@@ -27,6 +27,10 @@ use crate::error::DaemonError;
 /// Maximum number of retained workspace snapshot manifests per bot.
 pub const MAX_SNAPSHOTS_PER_BOT: usize = 25;
 
+/// Maximum size of a single regular file captured in a workspace snapshot (16 MiB).
+/// Larger files are skipped with a note in [`WorkspaceSnapshotManifest::skipped_files`].
+pub const MAX_SNAPSHOT_FILE_BYTES: u64 = 16 * 1024 * 1024;
+
 /// Metadata for a single file captured in a [`WorkspaceSnapshotManifest`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SnapshotFileEntry {
@@ -51,6 +55,9 @@ pub struct WorkspaceSnapshotManifest {
     pub total_bytes: u64,
     /// Relative forward-slash workspace paths mapped to their content-addressed blob metadata.
     pub files: BTreeMap<String, SnapshotFileEntry>,
+    /// Notes describing files skipped during capture (e.g., oversized files).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_files: Vec<String>,
 }
 
 /// Lightweight summary of a workspace snapshot returned by listing and creation APIs.
@@ -133,8 +140,15 @@ impl WorkspaceSnapshotStore {
         let canonical_ws = fs::canonicalize(workspace_dir)?;
         let mut files = BTreeMap::new();
         let mut total_bytes = 0u64;
+        let mut skipped_files = Vec::new();
 
-        self.walk_and_capture(&canonical_ws, "", &mut files, &mut total_bytes)?;
+        self.walk_and_capture(
+            &canonical_ws,
+            "",
+            &mut files,
+            &mut total_bytes,
+            &mut skipped_files,
+        )?;
 
         let id = Uuid::new_v4().to_string();
         let created_at = Utc::now();
@@ -146,11 +160,12 @@ impl WorkspaceSnapshotStore {
             file_count: files.len(),
             total_bytes,
             files,
+            skipped_files,
         };
 
         let manifest_path = self.manifests_dir.join(format!("{id}.json"));
         let serialized = serde_json::to_string_pretty(&manifest)?;
-        fs::write(&manifest_path, serialized)?;
+        write_file_atomic(&manifest_path, serialized.as_bytes())?;
 
         self.prune_old_snapshots()?;
 
@@ -250,7 +265,7 @@ impl WorkspaceSnapshotStore {
                     fs::create_dir_all(parent)?;
                 }
             }
-            fs::write(&target_path, &bytes)?;
+            write_file_atomic(&target_path, &bytes)?;
             restored_files += 1;
         }
 
@@ -270,6 +285,7 @@ impl WorkspaceSnapshotStore {
         rel_prefix: &str,
         files: &mut BTreeMap<String, SnapshotFileEntry>,
         total_bytes: &mut u64,
+        skipped_files: &mut Vec<String>,
     ) -> Result<(), DaemonError> {
         let mut entries: Vec<fs::DirEntry> = Vec::new();
         for entry_res in fs::read_dir(dir)? {
@@ -295,16 +311,21 @@ impl WorkspaceSnapshotStore {
             };
 
             if meta.is_dir() {
-                self.walk_and_capture(&entry_path, &rel_path, files, total_bytes)?;
+                self.walk_and_capture(&entry_path, &rel_path, files, total_bytes, skipped_files)?;
             } else if meta.is_file() {
+                if meta.len() > MAX_SNAPSHOT_FILE_BYTES {
+                    skipped_files.push(format!(
+                        "{rel_path} (skipped: {} bytes exceeds {MAX_SNAPSHOT_FILE_BYTES} byte snapshot limit)",
+                        meta.len()
+                    ));
+                    continue;
+                }
                 let bytes = fs::read(&entry_path)?;
                 let byte_len = bytes.len() as u64;
                 let sha256 = compute_sha256_hex(&bytes);
 
                 let blob_path = self.blobs_dir.join(&sha256);
-                if !blob_path.exists() {
-                    fs::write(&blob_path, &bytes)?;
-                }
+                write_blob_verified(&blob_path, &sha256, &bytes)?;
 
                 *total_bytes = total_bytes.saturating_add(byte_len);
                 files.insert(
@@ -386,6 +407,82 @@ impl WorkspaceSnapshotStore {
         }
 
         Ok(())
+    }
+}
+
+/// Writes `bytes` to `target` atomically via a same-directory temp file + `sync_all()` +
+/// `rename()`, syncing the parent directory on Unix for power-loss durability.
+fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), DaemonError> {
+    use std::io::Write;
+    let parent = target.parent().unwrap_or_else(|| Path::new("."));
+    let file_name = target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("snapshot");
+    let tmp_path = parent.join(format!(".{file_name}.tmp-{}", Uuid::new_v4()));
+
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = fs::File::create(&tmp_path)?;
+        f.write_all(bytes)?;
+        f.sync_all()?;
+        drop(f);
+        fs::rename(&tmp_path, target)?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(DaemonError::Io(err));
+    }
+
+    #[cfg(unix)]
+    if let Ok(dir) = fs::File::open(parent) {
+        let _ = dir.sync_all();
+    }
+
+    Ok(())
+}
+
+/// Checks whether an existing content-addressed blob has the expected length and SHA-256 digest.
+fn blob_matches(blob_path: &Path, expected_sha256: &str, expected_len: u64) -> bool {
+    let Ok(meta) = fs::symlink_metadata(blob_path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_len {
+        return false;
+    }
+    let Ok(existing) = fs::read(blob_path) else {
+        return false;
+    };
+    compute_sha256_hex(&existing) == expected_sha256
+}
+
+/// Stores a content-addressed blob atomically. If a blob already exists at `blob_path`, verifies
+/// its size and SHA-256 digest before trusting it, repairing corrupt/truncated blobs and handling
+/// Windows rename-over-existing-destination errors safely.
+fn write_blob_verified(
+    blob_path: &Path,
+    expected_sha256: &str,
+    bytes: &[u8],
+) -> Result<(), DaemonError> {
+    let expected_len = bytes.len() as u64;
+    if blob_path.exists() {
+        if blob_matches(blob_path, expected_sha256, expected_len) {
+            return Ok(());
+        }
+        // Corrupt or truncated blob on disk: remove so rename succeeds on Windows too.
+        let _ = fs::remove_file(blob_path);
+    }
+
+    match write_file_atomic(blob_path, bytes) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            if blob_path.exists() && blob_matches(blob_path, expected_sha256, expected_len) {
+                Ok(())
+            } else {
+                Err(err)
+            }
+        }
     }
 }
 
@@ -623,6 +720,7 @@ mod tests {
                 file_count: 1,
                 total_bytes: payload.len() as u64,
                 files,
+                skipped_files: Vec::new(),
             };
             fs::write(
                 store.manifests_dir.join("malicious-snap.json"),
@@ -748,5 +846,78 @@ mod tests {
         // Verify the newest snapshot is retained and contains version-29.
         let newest = &listed[0];
         assert_eq!(newest.trigger, "step-29");
+    }
+
+    #[test]
+    fn truncated_existing_blob_is_repaired_on_snapshot() {
+        let tmp = TempDir::new().unwrap();
+        let bot_dir = tmp.path().join("bot");
+        let ws = bot_dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        let payload = b"important content that must survive";
+        fs::write(ws.join("data.txt"), payload).unwrap();
+
+        let store = WorkspaceSnapshotStore::new(&bot_dir);
+        fs::create_dir_all(&store.blobs_dir).unwrap();
+        let sha = compute_sha256_hex(payload);
+        // Simulate a crashed mid-write leaving a truncated blob under the final SHA-256 name.
+        let blob_path = store.blobs_dir.join(&sha);
+        fs::write(&blob_path, b"trunc").unwrap();
+
+        let snap = store.create_snapshot(&ws, "repair-test").unwrap();
+        assert_eq!(snap.file_count, 1);
+        assert_eq!(fs::read(&blob_path).unwrap(), payload);
+        // Rollback must now succeed cleanly.
+        fs::write(ws.join("data.txt"), b"changed").unwrap();
+        store.rollback(&ws, &snap.id).unwrap();
+        assert_eq!(fs::read(ws.join("data.txt")).unwrap(), payload);
+    }
+
+    #[test]
+    fn atomic_manifest_write_leaves_no_temp_files() {
+        let tmp = TempDir::new().unwrap();
+        let bot_dir = tmp.path().join("bot");
+        let ws = bot_dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "hello").unwrap();
+
+        let store = WorkspaceSnapshotStore::new(&bot_dir);
+        let snap = store.create_snapshot(&ws, "atomic-test").unwrap();
+        let entries: Vec<String> = fs::read_dir(&store.manifests_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert_eq!(entries, vec![format!("{}.json", snap.id)]);
+    }
+
+    #[test]
+    fn oversized_file_is_skipped_with_manifest_note() {
+        let tmp = TempDir::new().unwrap();
+        let bot_dir = tmp.path().join("bot");
+        let ws = bot_dir.join("workspace");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("small.txt"), "ok").unwrap();
+        // Sparse/oversized file > MAX_SNAPSHOT_FILE_BYTES.
+        let big = fs::File::create(ws.join("huge.bin")).unwrap();
+        big.set_len(MAX_SNAPSHOT_FILE_BYTES + 1024).unwrap();
+        drop(big);
+
+        let store = WorkspaceSnapshotStore::new(&bot_dir);
+        let snap = store.create_snapshot(&ws, "oversized-test").unwrap();
+        assert_eq!(snap.file_count, 1);
+
+        let manifest: WorkspaceSnapshotManifest = serde_json::from_str(
+            &fs::read_to_string(store.manifests_dir.join(format!("{}.json", snap.id))).unwrap(),
+        )
+        .unwrap();
+        assert!(manifest.files.contains_key("small.txt"));
+        assert!(!manifest.files.contains_key("huge.bin"));
+        assert_eq!(manifest.skipped_files.len(), 1);
+        assert!(
+            manifest.skipped_files[0].contains("huge.bin"),
+            "unexpected skip note: {:?}",
+            manifest.skipped_files
+        );
     }
 }
