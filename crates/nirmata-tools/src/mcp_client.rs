@@ -244,7 +244,7 @@ struct JsonRpcError {
 }
 
 struct StdioTransport {
-    child: Child,
+    child: Option<Child>,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
     stderr_tail: Arc<std::sync::Mutex<VecDeque<u8>>>,
@@ -358,8 +358,17 @@ async fn kill_and_reap_stdio(child: &mut tokio::process::Child) {
 
 impl Drop for StdioTransport {
     fn drop(&mut self) {
-        let _ = self.child.start_kill();
-        let _ = self.child.try_wait();
+        let Some(mut child) = self.child.take() else {
+            return;
+        };
+        let _ = child.start_kill();
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+            });
+        } else {
+            let _ = child.try_wait();
+        }
     }
 }
 
@@ -479,7 +488,7 @@ impl McpClient {
                     .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(VecDeque::new())));
 
                 ClientTransport::Stdio(Box::new(StdioTransport {
-                    child,
+                    child: Some(child),
                     stdin,
                     stdout: BufReader::new(stdout),
                     stderr_tail,
@@ -672,7 +681,9 @@ impl McpClient {
                 tokio::select! {
                     biased;
                     _ = wait_for_kill(&mut kill_rx) => {
-                        kill_and_reap_stdio(&mut stdio.child).await;
+                        if let Some(ref mut child) = stdio.child {
+                            kill_and_reap_stdio(child).await;
+                        }
                         Err(ToolError::ExecutionFailed(
                             "MCP stdio request aborted: kill switch active".to_string(),
                         ))
@@ -681,7 +692,9 @@ impl McpClient {
                         match timed {
                             Ok(res) => res,
                             Err(_) => {
-                                kill_and_reap_stdio(&mut stdio.child).await;
+                                if let Some(ref mut child) = stdio.child {
+                            kill_and_reap_stdio(child).await;
+                        }
                                 Err(ToolError::ExecutionFailed(format!(
                                     "MCP stdio request '{method}' timed out after {}ms{}",
                                     timeout.as_millis(),
@@ -697,7 +710,9 @@ impl McpClient {
 
     async fn terminate_stdio_child(&mut self) {
         if let ClientTransport::Stdio(stdio) = &mut self.transport {
-            kill_and_reap_stdio(&mut stdio.child).await;
+            if let Some(ref mut child) = stdio.child {
+                            kill_and_reap_stdio(child).await;
+                        }
         }
     }
 }
@@ -1328,9 +1343,63 @@ mod tests {
             let err = client.initialize().await.unwrap_err().to_string();
             assert!(err.contains("timed out"), "unexpected err: {err}");
             if let ClientTransport::Stdio(ref mut stdio) = client.transport {
-                let waited = stdio.child.try_wait().unwrap();
+                let waited = stdio.child.as_mut().unwrap().try_wait().unwrap();
                 assert!(waited.is_some(), "expected child to be killed and reaped");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn stdio_drop_kills_and_reaps_child_process_while_runtime_alive() {
+        #[cfg(unix)]
+        {
+            let (_tx, rx) = watch::channel(false);
+            let cfg = McpServerConfig {
+                name: "drop-reap-test".to_string(),
+                transport: McpTransport::Stdio,
+                command: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 30".to_string()],
+                url: None,
+                allowed_tools: Vec::new(),
+                pinned_tool_hashes: BTreeMap::new(),
+            };
+            let client =
+                McpClient::connect_with_timeout(&cfg, None, rx, Duration::from_millis(100))
+                    .unwrap();
+            let pid = match &client.transport {
+                ClientTransport::Stdio(stdio) => {
+                    stdio.child.as_ref().and_then(|c| c.id()).expect("child pid")
+                }
+                _ => panic!("expected stdio transport"),
+            };
+
+            // Drop abruptly without calling terminate_stdio_child.
+            drop(client);
+
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+            let mut reaped = false;
+            while tokio::time::Instant::now() < deadline {
+                // On Linux/Unix, a reaped process either disappears from /proc or returns non-zero from `kill -0`.
+                let alive = std::process::Command::new("/bin/sh")
+                    .args(["-c", &format!("kill -0 {pid} 2>/dev/null")])
+                    .status()
+                    .map(|s| s.success())
+                    .unwrap_or(false);
+                if !alive {
+                    reaped = true;
+                    break;
+                }
+                let zombie = std::fs::read_to_string(format!("/proc/{pid}/stat"))
+                    .ok()
+                    .and_then(|s| s.rsplit_once(") ").map(|(_, rest)| rest.starts_with('Z')))
+                    .unwrap_or(false);
+                if !zombie && !std::path::Path::new(&format!("/proc/{pid}")).exists() {
+                    reaped = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            assert!(reaped, "expected dropped MCP child pid {pid} to be killed and reaped");
         }
     }
 }
