@@ -1,7 +1,7 @@
 //! Governed Model Context Protocol (MCP) JSON-RPC 2.0 client with fail-closed
 //! schema-hash pinning over `Http` (via `nirmata-egress`) and `Stdio` transports.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
 use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
@@ -26,6 +26,9 @@ pub const DEFAULT_MCP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Maximum response line size accepted from a stdio MCP server (4 MiB).
 const MAX_STDIO_LINE_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum bytes retained from a stdio MCP server's stderr stream (8 KiB).
+const MAX_STDIO_STDERR_BYTES: usize = 8 * 1024;
 
 /// Protocol version advertised during MCP `initialize`.
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -224,8 +227,6 @@ struct WireMcpTool {
 /// Wire representation of a JSON-RPC 2.0 response envelope.
 #[derive(Debug, Deserialize)]
 struct JsonRpcResponse {
-    #[allow(dead_code)]
-    jsonrpc: Option<String>,
     #[serde(default)]
     id: Option<Value>,
     #[serde(default)]
@@ -246,6 +247,108 @@ struct StdioTransport {
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
+    stderr_tail: Arc<std::sync::Mutex<VecDeque<u8>>>,
+}
+
+impl StdioTransport {
+    fn format_stderr_suffix(&self) -> String {
+        let bytes: Vec<u8> = match self.stderr_tail.lock() {
+            Ok(guard) => guard.iter().copied().collect(),
+            Err(_) => return String::new(),
+        };
+        if bytes.is_empty() {
+            return String::new();
+        }
+        let raw = String::from_utf8_lossy(&bytes);
+        let redacted = redact_stderr_tail(raw.trim());
+        if redacted.is_empty() {
+            String::new()
+        } else {
+            format!("; stderr tail: {redacted}")
+        }
+    }
+}
+
+/// Scrubs common bearer/API-key token patterns from MCP stderr before surfacing in errors,
+/// audit tapes, or diagnostics.
+pub(crate) fn redact_stderr_tail(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for word in raw.split_inclusive(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\'')) {
+        let split_at = word
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
+            .unwrap_or(word.len());
+        let (tok, sep) = word.split_at(split_at);
+        let lower = tok.to_ascii_lowercase();
+        let is_secret = tok.starts_with("sk-")
+            || tok.starts_with("ghp_")
+            || tok.starts_with("gho_")
+            || tok.starts_with("xoxb-")
+            || tok.starts_with("xoxp-")
+            || tok.starts_with("AKIA")
+            || lower.starts_with("api_key=")
+            || lower.starts_with("apikey=")
+            || lower.starts_with("token=")
+            || lower.starts_with("secret=")
+            || lower.starts_with("authorization=")
+            || lower.starts_with("password=");
+        if is_secret {
+            out.push_str("[REDACTED]");
+        } else {
+            out.push_str(tok);
+        }
+        out.push_str(sep);
+    }
+    // Redact the token immediately following `Bearer ` (case-insensitive).
+    let mut result = String::with_capacity(out.len());
+    let mut rest = out.as_str();
+    while let Some(pos) = rest.to_ascii_lowercase().find("bearer ") {
+        result.push_str(&rest[..pos + 7]);
+        let after = &rest[pos + 7..];
+        let tok_end = after
+            .find(|c: char| c.is_whitespace() || matches!(c, ',' | ';' | '"' | '\''))
+            .unwrap_or(after.len());
+        if tok_end > 0 {
+            result.push_str("[REDACTED]");
+            rest = &after[tok_end..];
+        } else {
+            rest = after;
+        }
+    }
+    result.push_str(rest);
+    // Run the shared core JSON redactor for any structured key=value / JSON secrets embedded in logs.
+    let (val, _) = nirmata_core::redact_secrets(json!({ "stderr": result }), &[]);
+    val.get("stderr")
+        .and_then(Value::as_str)
+        .unwrap_or(&result)
+        .to_string()
+}
+
+fn spawn_stderr_drainer(
+    stderr: tokio::process::ChildStderr,
+) -> Arc<std::sync::Mutex<VecDeque<u8>>> {
+    let tail = Arc::new(std::sync::Mutex::new(VecDeque::with_capacity(
+        MAX_STDIO_STDERR_BYTES,
+    )));
+    let tail_task = Arc::clone(&tail);
+    tokio::spawn(async move {
+        use tokio::io::AsyncReadExt;
+        let mut reader = stderr;
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = reader.read(&mut chunk).await {
+            if n == 0 {
+                break;
+            }
+            if let Ok(mut guard) = tail_task.lock() {
+                for &b in &chunk[..n] {
+                    if guard.len() == MAX_STDIO_STDERR_BYTES {
+                        guard.pop_front();
+                    }
+                    guard.push_back(b);
+                }
+            }
+        }
+    });
+    tail
 }
 
 impl Drop for StdioTransport {
@@ -337,7 +440,7 @@ impl McpClient {
                     .env_clear()
                     .stdin(Stdio::piped())
                     .stdout(Stdio::piped())
-                    .stderr(Stdio::null())
+                    .stderr(Stdio::piped())
                     .kill_on_drop(true);
                 for (k, v) in minimal_stdio_env() {
                     cmd.env(k, v);
@@ -363,10 +466,17 @@ impl McpClient {
                     ))
                 })?;
 
+                let stderr_tail = child
+                    .stderr
+                    .take()
+                    .map(spawn_stderr_drainer)
+                    .unwrap_or_else(|| Arc::new(std::sync::Mutex::new(VecDeque::new())));
+
                 ClientTransport::Stdio(Box::new(StdioTransport {
                     child,
                     stdin,
                     stdout: BufReader::new(stdout),
+                    stderr_tail,
                 }))
             }
         };
@@ -526,7 +636,8 @@ impl McpClient {
                         })?;
                         if n == 0 {
                             return Err(ToolError::ExecutionFailed(format!(
-                                "MCP stdio server closed stdout before responding to '{method}'"
+                                "MCP stdio server closed stdout before responding to '{method}'{}",
+                                stdio.format_stderr_suffix()
                             )));
                         }
                         if buf.len() > MAX_STDIO_LINE_BYTES {
@@ -566,8 +677,9 @@ impl McpClient {
                             Err(_) => {
                                 let _ = stdio.child.kill().await;
                                 Err(ToolError::ExecutionFailed(format!(
-                                    "MCP stdio request '{method}' timed out after {}ms",
-                                    timeout.as_millis()
+                                    "MCP stdio request '{method}' timed out after {}ms{}",
+                                    timeout.as_millis(),
+                                    stdio.format_stderr_suffix()
                                 )))
                             }
                         }
@@ -1146,5 +1258,47 @@ mod tests {
         assert!(!env_map.contains_key("ANTHROPIC_API_KEY"));
         assert!(!env_map.contains_key("GITHUB_TOKEN"));
         assert!(!env_map.contains_key("AWS_SECRET_ACCESS_KEY"));
+    }
+
+    #[test]
+    fn redact_stderr_tail_scrubs_bearer_and_api_keys() {
+        let raw = "auth failed: Authorization: Bearer super-secret-tok sk-1234567890abcdef ghp_abcdef api_key=hunter2 ok";
+        let redacted = redact_stderr_tail(raw);
+        assert!(!redacted.contains("super-secret-tok"), "leaked bearer: {redacted}");
+        assert!(!redacted.contains("sk-1234567890abcdef"), "leaked sk: {redacted}");
+        assert!(!redacted.contains("ghp_abcdef"), "leaked ghp: {redacted}");
+        assert!(!redacted.contains("hunter2"), "leaked api_key: {redacted}");
+        assert!(redacted.contains("[REDACTED]"));
+        assert!(redacted.contains("auth failed:"));
+        assert!(redacted.contains("ok"));
+    }
+
+    #[tokio::test]
+    async fn stdio_stderr_tail_is_bounded_to_8kib() {
+        let guard_expected = MAX_STDIO_STDERR_BYTES;
+        let big = format!("{} Bearer tok12345 tail-marker", "x".repeat(MAX_STDIO_STDERR_BYTES + 2048));
+        #[cfg(unix)]
+        {
+            let (_tx, rx) = watch::channel(false);
+            let cfg = McpServerConfig {
+                name: "stderr-test".to_string(),
+                transport: McpTransport::Stdio,
+                command: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), format!("printf '%s' '{big}' >&2; exit 1")],
+                url: None,
+                allowed_tools: Vec::new(),
+                pinned_tool_hashes: BTreeMap::new(),
+            };
+            let mut client = McpClient::connect(&cfg, None, rx).unwrap();
+            // Give stderr drainer a moment after process exit.
+            let err = client.initialize().await.unwrap_err().to_string();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            if let ClientTransport::Stdio(ref stdio) = client.transport {
+                let len = stdio.stderr_tail.lock().unwrap().len();
+                assert!(len <= guard_expected, "stderr buffer exceeded cap: {len}");
+            }
+            assert!(!err.contains("tok12345"), "bearer leaked in error: {err}");
+        }
+        let _ = (big, guard_expected);
     }
 }

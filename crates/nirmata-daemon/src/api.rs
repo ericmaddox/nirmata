@@ -1098,12 +1098,20 @@ pub fn serve_with_listener(
     let router = build_router(state);
     let handle = tokio::spawn(async move {
         let scheduler_loop = async move {
-            let mut ticker = tokio::time::interval(std::time::Duration::from_secs(1));
-            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            // Skip the immediate t=0 tick so startup stays clean before ticking every 1s.
-            ticker.tick().await;
+            const MAX_SCHEDULER_SLEEP: std::time::Duration = std::time::Duration::from_secs(30);
+            const MIN_SCHEDULER_SLEEP: std::time::Duration = std::time::Duration::from_secs(1);
             loop {
-                ticker.tick().await;
+                let wait = scheduler_state
+                    .scheduler
+                    .duration_until_next_due(chrono::Utc::now(), MAX_SCHEDULER_SLEEP)
+                    .max(MIN_SCHEDULER_SLEEP);
+                tokio::select! {
+                    () = tokio::time::sleep(wait) => {}
+                    () = scheduler_state.scheduler.notified() => {
+                        // Preserve the prior 1s floor before ticking newly created schedules.
+                        tokio::time::sleep(MIN_SCHEDULER_SLEEP).await;
+                    }
+                }
                 if scheduler_state.is_global_killed() {
                     continue;
                 }

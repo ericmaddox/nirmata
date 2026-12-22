@@ -3017,6 +3017,24 @@ fn record_executed_output(
     let mut taint_snapshot: Option<nirmata_core::TaintState> = None;
     let tool_msg: ChatMessage;
 
+    // Snapshot workspace_root and read changed-file previews outside `bot_arc` so disk I/O
+    // never stalls concurrent readers/writers holding the bot mutex.
+    let preview_snapshot: Vec<(String, String)> = if output.changed_files.is_empty() {
+        Vec::new()
+    } else {
+        let workspace_root = {
+            let bot = bot_arc
+                .lock()
+                .map_err(|_| DaemonError::Internal("bot lock poisoned".to_string()))?;
+            bot.workspace_root.clone()
+        };
+        output
+            .changed_files
+            .iter()
+            .map(|c| (c.path.clone(), read_file_preview(&workspace_root, &c.path)))
+            .collect()
+    };
+
     let (workbench_snapshot, merged_card) = {
         let mut bot = bot_arc
             .lock()
@@ -3079,8 +3097,8 @@ fn record_executed_output(
         }
 
         // 3. Update WorkbenchState diffs and terminal lines.
-        for changed in &output.changed_files {
-            let preview = read_file_preview(&bot.workspace_root, &changed.path);
+        for (changed, (_, preview)) in output.changed_files.iter().zip(preview_snapshot)
+        {
             bot.workbench.upsert_diff(FileDiff {
                 path: changed.path.clone(),
                 sha256: changed.sha256.clone(),

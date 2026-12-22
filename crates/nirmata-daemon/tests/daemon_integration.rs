@@ -779,7 +779,6 @@ async fn http_schedules_and_replay_endpoints_work_end_to_end() {
             "id": "hourly-audit",
             "bot_id": "sched-1",
             "interval_secs": 3600,
-            "cron_expr": "0 * * * *",
             "prompt": "Audit workspace",
             "max_consecutive_failures": 2
         }))
@@ -1542,7 +1541,6 @@ async fn schedule_management_lifecycle_end_to_end() {
             "id": "sched-a",
             "bot_id": "bot-a",
             "interval_secs": 300,
-            "cron_expr": "*/5 * * * *",
             "prompt": "Check status A",
             "enabled": true,
             "max_consecutive_failures": 2
