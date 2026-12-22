@@ -1493,15 +1493,15 @@ export function CenterChat({
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={(bot?.approval_mode ?? "ask") === "ask"}
+                      aria-checked={approvalMode === "ask"}
                       disabled={!bot || isKilled}
                       className={`approval-mode-btn ${
-                        (bot?.approval_mode ?? "ask") === "ask" ? "active" : ""
+                        approvalMode === "ask" ? "active" : ""
                       }`}
                       title="Ask for human approval on destructive or escalated tool calls"
                       onClick={() => {
                         setTurboConfirmOpen(false);
-                        if (bot && bot.approval_mode !== "ask") {
+                        if (bot && approvalMode !== "ask") {
                           void onSetApprovalMode(bot.id, "ask");
                         }
                       }}
@@ -1512,15 +1512,15 @@ export function CenterChat({
                     <button
                       type="button"
                       role="radio"
-                      aria-checked={bot?.approval_mode === "auto"}
+                      aria-checked={approvalMode === "auto"}
                       disabled={!bot || isKilled}
                       className={`approval-mode-btn ${
-                        bot?.approval_mode === "auto" ? "active" : ""
+                        approvalMode === "auto" ? "active" : ""
                       }`}
                       title="Auto-approve intent-aligned actions via DeterministicIntentGate; falls back to Ask when unsure"
                       onClick={() => {
                         setTurboConfirmOpen(false);
-                        if (bot && bot.approval_mode !== "auto") {
+                        if (bot && approvalMode !== "auto") {
                           void onSetApprovalMode(bot.id, "auto");
                         }
                       }}
