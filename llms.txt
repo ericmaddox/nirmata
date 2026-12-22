@@ -1,12 +1,12 @@
 # Nirmata
 
-> Local-first, offline-capable AI agent harness in Rust (Tauri v2 + React desktop client, Axum daemon, 8-crate workspace) with fail-closed argument-aware policy enforcement, cross-platform OS sandboxing (Windows AppContainer, macOS Seatbelt, Linux Landlock + seccomp-bpf), single egress proxy with DLP/vault injection, session taint tracking, and tamper-evident audit tapes. Latest release: v1.2.2 (MIT license).
+> Local-first, offline-capable AI agent harness in Rust (Tauri v2 + React desktop client, Axum daemon, 8-crate workspace) with fail-closed argument-aware policy enforcement, cross-platform OS sandboxing (Windows AppContainer, macOS Seatbelt, Linux Landlock + seccomp-bpf), single egress proxy with DLP/vault injection, session taint tracking, and tamper-evident audit tapes. Latest release: v1.2.3 (MIT license).
 
 ## Documentation & Entry Points
 - [README.md](README.md): Architecture diagram, capabilities, prerequisites, and quick-start commands.
 - [SECURITY.md](SECURITY.md): Threat model, claims mapped to exact tests/eval fixtures, and known limitations.
-- [CHANGELOG.md](CHANGELOG.md): Release history through `v1.2.2`.
-- [Cargo.toml](Cargo.toml): Workspace member list (8 crates), shared dependency versions, and package version (`1.2.2`).
+- [CHANGELOG.md](CHANGELOG.md): Release history through `v1.2.3`.
+- [Cargo.toml](Cargo.toml): Workspace member list (8 crates), shared dependency versions, and package version (`1.2.3`).
 - [docs/api.md](docs/api.md): Frozen `v1.0` daemon HTTP, WebSocket, schema versioning, and CLI JSON contracts.
 - [docs/releasing.md](docs/releasing.md): Release workflow, `SHA256SUMS.txt`, build provenance attestations, and optional signing guide.
 - [LICENSE](LICENSE): MIT license.

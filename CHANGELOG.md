@@ -2,6 +2,13 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.3] - 2026-12-21
+
+### Fixed
+- **Egress proxy (`#62`):** Bound upstream HTTP response body reads to `MAX_BODY_BYTES` (16 MiB) before emitting status/headers so oversized responses and mid-body read failures return an explicit `502 Bad Gateway` JSON error (`upstream_response_too_large` / `upstream_response_read_failed`) instead of buffering unboundedly or silently returning an empty `200 OK`. Preserve `Content-Encoding` headers for raw forwarded bytes while recomputing `Content-Length`. Wrap the entire `read_http_head` read in a single 15s total timeout (logged at `debug`) to prevent slowloris hangs.
+- **File reading & MCP stdio lifecycle (`#63`):** Replace `BufReader::lines()` in `read_file_line_range_bounded` with 16 KiB chunked byte scanning for `b'\n'`, enforcing both `max_output_bytes` and a 64 MiB `MAX_FILE_SCAN_BYTES` cap with CRLF stripping and end-of-read UTF-8 validation. Store `child: Option<Child>` in `StdioTransport` and spawn a detached 2s bounded reaper task in `Drop` when a Tokio runtime handle is available (with `try_wait()` fallback).
+- **Desktop UI (`#64`):** Add monotonic generation and active `botId` guards across `PagesTab` `refresh()`, `openPage()`, and their `catch`/`finally` paths so stale responses or errors from a previous bot never overwrite the current bot's state. Bound `BotAvatar`'s `avatarBlobCache` to a 32-entry LRU that revokes object URLs only on eviction.
+
 ## [1.2.2] - 2026-12-21
 
 ### Fixed
