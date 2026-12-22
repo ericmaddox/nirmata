@@ -193,23 +193,10 @@ async fn p3_2_webhook_route_exempt_from_daemon_auth_and_uniform_401() {
     let base = format!("http://{addr}");
     let http = reqwest::Client::new();
 
-    // Create one webhook routine and one cron routine.
+    // Create webhook routine first so an immediately-due cron routine cannot wake the scheduler
+    // and consume the single scripted model response before step 1 fires.
     let (_created, secret) = create_webhook_routine(&http, &base, daemon_token, "hook-auth").await;
     assert!(!secret.is_empty(), "need plaintext webhook_secret");
-
-    http.post(format!("{base}/api/schedules"))
-        .bearer_auth(daemon_token)
-        .json(&json!({
-            "id": "cron-only",
-            "bot_id": "forge",
-            "interval_secs": 3600,
-            "prompt": "Cron job",
-            "enabled": true,
-            "trigger": "cron"
-        }))
-        .send()
-        .await
-        .unwrap();
 
     // 1. Valid webhook call with ONLY X-Webhook-Secret (NO daemon bearer token) -> 200 OK.
     let ok_res = http
@@ -244,6 +231,23 @@ async fn p3_2_webhook_route_exempt_from_daemon_auth_and_uniform_401() {
         .await
         .unwrap();
     assert_eq!(unknown_id.status(), 401);
+
+    // Create an enabled cron routine now that step 1 has consumed the scripted response.
+    let cron_create = http
+        .post(format!("{base}/api/schedules"))
+        .bearer_auth(daemon_token)
+        .json(&json!({
+            "id": "cron-only",
+            "bot_id": "forge",
+            "interval_secs": 3600,
+            "prompt": "Cron job",
+            "enabled": true,
+            "trigger": "cron"
+        }))
+        .send()
+        .await
+        .unwrap();
+    assert!(cron_create.status().is_success());
 
     // 4. Non-webhook (cron) routine ID -> identical 401 Unauthorized (no enumeration oracle).
     let cron_id = http
