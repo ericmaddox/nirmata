@@ -849,15 +849,26 @@ pub struct PullModelResponse {
     pub model: String,
 }
 
+/// Shared HTTP client for local Ollama onboarding requests (`.no_proxy()` so localhost Ollama
+/// never routes through `HTTP_PROXY`; timeouts are set per request so pull never leaks to tags).
+fn onboarding_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: std::sync::OnceLock<Option<reqwest::Client>> = std::sync::OnceLock::new();
+    CLIENT
+        .get_or_init(|| reqwest::Client::builder().no_proxy().build().ok())
+        .as_ref()
+}
+
 async fn onboarding_models_handler() -> Json<crate::onboarding::OnboardingModelsResponse> {
     let ollama_url = crate::onboarding::resolve_ollama_base_url();
     let mut installed: Vec<String> = Vec::new();
     let mut reachable = false;
-    if let Ok(client) = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(2))
-        .build()
-    {
-        if let Ok(resp) = client.get(format!("{ollama_url}/api/tags")).send().await {
+    if let Some(client) = onboarding_http_client() {
+        if let Ok(resp) = client
+            .get(format!("{ollama_url}/api/tags"))
+            .timeout(std::time::Duration::from_secs(2))
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(body) = resp.json::<serde_json::Value>().await {
                     reachable = true;
@@ -889,17 +900,15 @@ async fn onboarding_pull_handler(
         ));
     }
     let ollama_url = crate::onboarding::resolve_ollama_base_url();
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(3600))
-        .build()
-        .map_err(|e| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                Json(json!({"error": e.to_string()})),
-            )
-        })?;
+    let client = onboarding_http_client().ok_or_else(|| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(json!({"error": "failed to initialize HTTP client"})),
+        )
+    })?;
     let resp = client
         .post(format!("{ollama_url}/api/pull"))
+        .timeout(std::time::Duration::from_secs(3600))
         .json(&json!({"model": model, "stream": false}))
         .send()
         .await
