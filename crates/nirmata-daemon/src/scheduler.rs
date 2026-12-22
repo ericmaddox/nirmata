@@ -34,7 +34,7 @@ pub const MAX_SCHEDULE_RUN_HISTORY: usize = 50;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ScheduleTrigger {
-    /// Fires periodically on `interval_secs` / `cron_expr`.
+    /// Fires periodically on `interval_secs` (`cron_expr` is not yet supported by `is_due`).
     #[default]
     Cron,
     /// Fires only when `POST /api/webhooks/{id}` is called with the routine's bearer secret.
@@ -90,7 +90,8 @@ pub struct BotSchedule {
     pub bot_id: String,
     /// Execution interval in seconds (must be `>= 1`).
     pub interval_secs: u64,
-    /// Optional cron expression metadata (e.g. `"0 2 * * *"`).
+    /// Legacy cron expression field. Not yet evaluated by [`Self::is_due`] (only `interval_secs` is
+    /// used); non-empty values are rejected at creation/update and warned on legacy disk loads.
     #[serde(default)]
     pub cron_expr: Option<String>,
     /// Prompt dispatched to the bot on each scheduled run.
@@ -141,8 +142,25 @@ impl BotSchedule {
         copy.webhook_secret_sha256 = None;
         copy
     }
-    /// Validates required schedule invariants (fail-closed).
+    /// Validates required schedule invariants (fail-closed), including rejecting unsupported `cron_expr`.
     pub fn validate(&self) -> Result<(), DaemonError> {
+        self.validate_core()?;
+        if self
+            .cron_expr
+            .as_deref()
+            .is_some_and(|expr| !expr.trim().is_empty())
+        {
+            return Err(DaemonError::InvalidRequest(
+                "cron_expr is not yet supported; omit cron_expr and configure interval_secs instead"
+                    .to_string(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Core validation shared between creation (`validate`) and legacy disk loads (which warn on
+    /// pre-existing `cron_expr` values instead of refusing startup).
+    fn validate_core(&self) -> Result<(), DaemonError> {
         if self.id.trim().is_empty() {
             return Err(DaemonError::InvalidRequest(
                 "schedule id must not be empty".to_string(),
@@ -238,6 +256,7 @@ pub struct ScheduleRunReport {
 pub struct Scheduler {
     schedules: RwLock<HashMap<String, BotSchedule>>,
     persist_path: RwLock<Option<PathBuf>>,
+    wake: tokio::sync::Notify,
 }
 
 impl Scheduler {
@@ -247,7 +266,13 @@ impl Scheduler {
         Self {
             schedules: RwLock::new(HashMap::new()),
             persist_path: RwLock::new(None),
+            wake: tokio::sync::Notify::new(),
         }
+    }
+
+    /// Resolves when a schedule is added, enabled, or reset so the background loop wakes promptly.
+    pub async fn notified(&self) {
+        self.wake.notified().await;
     }
 
     /// Configures atomic on-disk persistence at `path` and loads any existing valid schedules
@@ -298,7 +323,7 @@ impl Scheduler {
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
         let mut loaded = 0usize;
         for sched in persisted.schedules {
-            if let Err(err) = sched.validate() {
+            if let Err(err) = sched.validate_core() {
                 tracing::warn!(
                     schedule_id = %sched.id,
                     error = %err,
@@ -306,8 +331,23 @@ impl Scheduler {
                 );
                 continue;
             }
+            if sched
+                .cron_expr
+                .as_deref()
+                .is_some_and(|expr| !expr.trim().is_empty())
+            {
+                tracing::warn!(
+                    schedule_id = %sched.id,
+                    cron_expr = ?sched.cron_expr,
+                    interval_secs = sched.interval_secs,
+                    "legacy persisted schedule contains unsupported cron_expr; ignoring it and using interval_secs"
+                );
+            }
             guard.insert(sched.id.clone(), sched);
             loaded += 1;
+        }
+        if loaded > 0 {
+            self.wake.notify_one();
         }
         Ok(loaded)
     }
@@ -334,6 +374,7 @@ impl Scheduler {
             .map_err(|_| DaemonError::Internal("scheduler lock poisoned".to_string()))?;
         guard.insert(schedule.id.clone(), schedule.clone());
         self.persist_snapshot(&guard)?;
+        self.wake.notify_one();
         Ok(schedule)
     }
 
@@ -388,6 +429,7 @@ impl Scheduler {
             sched.clone()
         };
         self.persist_snapshot(&guard)?;
+        self.wake.notify_one();
         Ok(updated)
     }
 
@@ -419,6 +461,7 @@ impl Scheduler {
             sched.clone()
         };
         self.persist_snapshot(&guard)?;
+        self.wake.notify_one();
         Ok(updated)
     }
 
@@ -538,6 +581,41 @@ impl Scheduler {
             ran_at_utc: now,
             outcome,
         })
+    }
+
+    /// Returns the shortest duration until the next eligible schedule is due at `now`,
+    /// clamped to `max_sleep` (so newly added schedules are picked up promptly without polling
+    /// every second while idle).
+    #[must_use]
+    pub fn duration_until_next_due(
+        &self,
+        now: DateTime<Utc>,
+        max_sleep: std::time::Duration,
+    ) -> std::time::Duration {
+        let Ok(guard) = self.schedules.read() else {
+            return max_sleep;
+        };
+        let mut min_wait = max_sleep;
+        for sched in guard.values() {
+            if !sched.enabled || sched.auto_paused || sched.trigger == ScheduleTrigger::Webhook {
+                continue;
+            }
+            let wait = match sched.last_run_utc {
+                None => std::time::Duration::ZERO,
+                Some(last) => {
+                    let elapsed = now.signed_duration_since(last).num_seconds().max(0) as u64;
+                    let remaining = sched.interval_secs.saturating_sub(elapsed);
+                    std::time::Duration::from_secs(remaining)
+                }
+            };
+            if wait < min_wait {
+                min_wait = wait;
+            }
+            if min_wait.is_zero() {
+                break;
+            }
+        }
+        min_wait
     }
 
     /// Finds all schedules due at `now` and executes each via [`Self::run_schedule`].
@@ -705,7 +783,7 @@ allowed_paths = ["{ws_escaped}"]
                 id: "nightly-check".to_string(),
                 bot_id: "sched-bot".to_string(),
                 interval_secs: 60,
-                cron_expr: Some("*/1 * * * *".to_string()),
+                cron_expr: None,
                 prompt: "Run nightly health check".to_string(),
                 enabled: true,
                 consecutive_failures: 0,
@@ -809,5 +887,93 @@ allowed_paths = ["{ws_escaped}"]
         let saved = scheduler.get_schedule("hook-1").unwrap().unwrap();
         assert_eq!(saved.run_history.len(), MAX_SCHEDULE_RUN_HISTORY);
         assert_eq!(saved.run_history.first().unwrap().summary, "run 5");
+    }
+
+    #[test]
+    fn add_schedule_rejects_non_empty_cron_expr() {
+        let scheduler = Scheduler::new();
+        let sched = BotSchedule {
+            id: "bad-cron".to_string(),
+            bot_id: "bot-1".to_string(),
+            interval_secs: 60,
+            cron_expr: Some("0 * * * *".to_string()),
+            prompt: "ping".to_string(),
+            enabled: true,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+            auto_paused: false,
+            last_run_utc: None,
+            trigger: ScheduleTrigger::Cron,
+            webhook_secret_sha256: None,
+            run_history: Vec::new(),
+        };
+        let err = scheduler.add_schedule(sched).unwrap_err();
+        assert!(
+            err.to_string().contains("cron_expr is not yet supported"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn legacy_persisted_cron_expr_loads_without_failing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("schedules.json");
+        let legacy = PersistedSchedules {
+            schema_version: SCHEDULES_SCHEMA_VERSION,
+            saved_at: Utc::now(),
+            schedules: vec![BotSchedule {
+                id: "legacy-cron".to_string(),
+                bot_id: "bot-1".to_string(),
+                interval_secs: 120,
+                cron_expr: Some("*/2 * * * *".to_string()),
+                prompt: "legacy".to_string(),
+                enabled: true,
+                consecutive_failures: 0,
+                max_consecutive_failures: 3,
+                auto_paused: false,
+                last_run_utc: None,
+                trigger: ScheduleTrigger::Cron,
+                webhook_secret_sha256: None,
+                run_history: Vec::new(),
+            }],
+        };
+        fs::write(&path, serde_json::to_vec_pretty(&legacy).unwrap()).unwrap();
+
+        let scheduler = Scheduler::new();
+        let loaded = scheduler.set_persist_path(path).unwrap();
+        assert_eq!(loaded, 1);
+        assert!(scheduler.get_schedule("legacy-cron").unwrap().is_some());
+    }
+
+    #[test]
+    fn duration_until_next_due_respects_cap_and_remaining_time() {
+        let scheduler = Scheduler::new();
+        let now = Utc::now();
+        let cap = std::time::Duration::from_secs(30);
+
+        // No schedules -> returns cap.
+        assert_eq!(scheduler.duration_until_next_due(now, cap), cap);
+
+        // Schedule due in 12s -> returns 12s (< cap).
+        let sched = BotSchedule {
+            id: "soon".to_string(),
+            bot_id: "bot-1".to_string(),
+            interval_secs: 60,
+            cron_expr: None,
+            prompt: "ping".to_string(),
+            enabled: true,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+            auto_paused: false,
+            last_run_utc: Some(now - chrono::Duration::seconds(48)),
+            trigger: ScheduleTrigger::Cron,
+            webhook_secret_sha256: None,
+            run_history: Vec::new(),
+        };
+        scheduler.add_schedule(sched).unwrap();
+        assert_eq!(
+            scheduler.duration_until_next_due(now, cap),
+            std::time::Duration::from_secs(12)
+        );
     }
 }
