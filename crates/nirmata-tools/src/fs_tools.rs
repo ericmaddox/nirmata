@@ -181,19 +181,16 @@ impl Tool for FileReadTool {
             });
         }
 
-        let content = tokio::fs::read_to_string(&canonical).await?;
-
         let output = if start_line.is_some() || end_line.is_some() {
-            let lines: Vec<&str> = content.lines().collect();
-            let start_idx = start_line.unwrap_or(1).saturating_sub(1);
-            let end_idx = end_line.unwrap_or(lines.len()).min(lines.len());
-            if start_idx >= lines.len() {
-                String::new()
-            } else {
-                lines[start_idx..end_idx].join("\n")
-            }
+            read_file_line_range_bounded(
+                &canonical,
+                start_line.unwrap_or(1).max(1),
+                end_line,
+                MAX_TOOL_FILE_BYTES,
+            )
+            .await?
         } else {
-            content
+            read_file_bounded_utf8(&canonical, MAX_TOOL_FILE_BYTES, true).await?
         };
 
         Ok(ToolOutput {
@@ -419,7 +416,7 @@ impl Tool for FileEditTool {
             true,
         )?;
 
-        let original = tokio::fs::read_to_string(&canonical).await?;
+        let original = read_file_bounded_utf8(&canonical, MAX_TOOL_FILE_BYTES, false).await?;
         let match_count = original.matches(old_text).count();
 
         if match_count == 0 {
@@ -762,6 +759,79 @@ fn parse_optional_line(args: &serde_json::Value, key: &str) -> Result<Option<usi
     Ok(Some(line))
 }
 
+
+/// Maximum bytes loaded by `file_read` / `file_edit` in a single read (10 MiB).
+const MAX_TOOL_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// TOCTOU-safe bounded UTF-8 file read using `File::open` + `.take(max_bytes + 1)`.
+async fn read_file_bounded_utf8(
+    path: &Path,
+    max_bytes: u64,
+    suggest_line_range: bool,
+) -> Result<String, ToolError> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await?;
+    let mut buf = Vec::new();
+    let mut limited = file.take(max_bytes.saturating_add(1));
+    limited.read_to_end(&mut buf).await?;
+    if buf.len() as u64 > max_bytes {
+        let hint = if suggest_line_range {
+            " Request a narrower start_line/end_line range instead of retrying the full read."
+        } else {
+            ""
+        };
+        return Err(ToolError::ExecutionFailed(format!(
+            "file '{}' exceeds the {} byte read limit (read >{} bytes).{hint}",
+            path.display(),
+            max_bytes,
+            max_bytes
+        )));
+    }
+    String::from_utf8(buf).map_err(|_| {
+        ToolError::ExecutionFailed(format!("file '{}' is not valid UTF-8", path.display()))
+    })
+}
+
+/// Streams a line range (`1`-indexed inclusive) without loading the whole file into memory,
+/// enforcing `max_output_bytes` on the returned slice.
+async fn read_file_line_range_bounded(
+    path: &Path,
+    start_line: usize,
+    end_line: Option<usize>,
+    max_output_bytes: u64,
+) -> Result<String, ToolError> {
+    use tokio::io::{AsyncBufReadExt, BufReader};
+    let file = tokio::fs::File::open(path).await?;
+    let mut lines = BufReader::new(file).lines();
+    let mut collected: Vec<String> = Vec::new();
+    let mut collected_bytes: u64 = 0;
+    let mut line_no: usize = 0;
+
+    while let Some(line) = lines.next_line().await? {
+        line_no += 1;
+        if line_no < start_line {
+            continue;
+        }
+        if let Some(end) = end_line {
+            if line_no > end {
+                break;
+            }
+        }
+        let added = line.len() as u64 + u64::from(!collected.is_empty());
+        if collected_bytes.saturating_add(added) > max_output_bytes {
+            return Err(ToolError::ExecutionFailed(format!(
+                "requested line range of '{}' exceeds the {} byte read limit; request a smaller line range",
+                path.display(),
+                max_output_bytes
+            )));
+        }
+        collected_bytes += added;
+        collected.push(line);
+    }
+
+    Ok(collected.join("\n"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -851,5 +921,71 @@ allowed_paths = [{ws_escaped}]
             "subdirectories should be listed before files: {}",
             out.output
         );
+    }
+
+    #[tokio::test]
+    async fn file_read_rejects_over_cap_and_streams_line_range() {
+        use std::sync::Arc;
+        use nirmata_core::BotConfig;
+        use nirmata_policy::PolicyEngine;
+        use nirmata_sandbox::FailingTestBackend;
+        use tokio::sync::watch;
+        let tmp = tempfile::tempdir().unwrap();
+        let ws = tmp.path().join("workspace");
+        std::fs::create_dir_all(&ws).unwrap();
+        let big_file = ws.join("big.txt");
+        let mut content = String::from("line-one\nline-two\nline-three\n");
+        content.push_str(&"x".repeat((MAX_TOOL_FILE_BYTES as usize) + 1024));
+        std::fs::write(&big_file, content).unwrap();
+
+        let ws_escaped = serde_json::to_string(&ws.to_string_lossy().to_string()).unwrap();
+        let toml_str = format!(
+            r#"[bot]
+id = "w1"
+name = "Worker"
+role = "worker"
+[model]
+provider = "ollama"
+endpoint = "http://127.0.0.1:11434/v1"
+model = "qwen2.5-coder:3b"
+[tools]
+enabled = ["file_read"]
+[permissions]
+profile = "workspace_writer"
+allowed_paths = [{ws_escaped}]
+"#
+        );
+        let bot_config = BotConfig::from_toml_str(&toml_str).unwrap();
+        let (_tx, rx) = watch::channel(false);
+        let ctx = ToolContext::new(
+            bot_config,
+            tmp.path().to_path_buf(),
+            ws.clone(),
+            Arc::new(PolicyEngine::new()),
+            Arc::new(FailingTestBackend::default()),
+            rx,
+        );
+
+        let full_prop = ToolProposal {
+            tool_name: "file_read".to_string(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: json!({ "path": "big.txt" }),
+            is_repaired: false,
+        };
+        let err = FileReadTool.execute(&ctx, &full_prop).await.unwrap_err().to_string();
+        assert!(err.contains("read limit"), "unexpected error: {err}");
+        assert!(err.contains("start_line/end_line"), "missing line-range hint: {err}");
+
+        let range_prop = ToolProposal {
+            tool_name: "file_read".to_string(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: json!({ "path": "big.txt", "start_line": 1, "end_line": 2 }),
+            is_repaired: false,
+        };
+        let out = FileReadTool.execute(&ctx, &range_prop).await.unwrap();
+        assert!(out.success);
+        assert_eq!(out.output, "line-one\nline-two");
     }
 }

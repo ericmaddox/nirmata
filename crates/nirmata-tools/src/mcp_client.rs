@@ -351,9 +351,15 @@ fn spawn_stderr_drainer(
     tail
 }
 
+async fn kill_and_reap_stdio(child: &mut tokio::process::Child) {
+    let _ = child.kill().await;
+    let _ = tokio::time::timeout(Duration::from_secs(2), child.wait()).await;
+}
+
 impl Drop for StdioTransport {
     fn drop(&mut self) {
         let _ = self.child.start_kill();
+        let _ = self.child.try_wait();
     }
 }
 
@@ -666,7 +672,7 @@ impl McpClient {
                 tokio::select! {
                     biased;
                     _ = wait_for_kill(&mut kill_rx) => {
-                        let _ = stdio.child.kill().await;
+                        kill_and_reap_stdio(&mut stdio.child).await;
                         Err(ToolError::ExecutionFailed(
                             "MCP stdio request aborted: kill switch active".to_string(),
                         ))
@@ -675,7 +681,7 @@ impl McpClient {
                         match timed {
                             Ok(res) => res,
                             Err(_) => {
-                                let _ = stdio.child.kill().await;
+                                kill_and_reap_stdio(&mut stdio.child).await;
                                 Err(ToolError::ExecutionFailed(format!(
                                     "MCP stdio request '{method}' timed out after {}ms{}",
                                     timeout.as_millis(),
@@ -691,7 +697,7 @@ impl McpClient {
 
     async fn terminate_stdio_child(&mut self) {
         if let ClientTransport::Stdio(stdio) = &mut self.transport {
-            let _ = stdio.child.kill().await;
+            kill_and_reap_stdio(&mut stdio.child).await;
         }
     }
 }
@@ -1300,5 +1306,31 @@ mod tests {
             assert!(!err.contains("tok12345"), "bearer leaked in error: {err}");
         }
         let _ = (big, guard_expected);
+    }
+
+    #[tokio::test]
+    async fn stdio_timeout_kills_and_reaps_child_process() {
+        #[cfg(unix)]
+        {
+            let (_tx, rx) = watch::channel(false);
+            let cfg = McpServerConfig {
+                name: "reap-test".to_string(),
+                transport: McpTransport::Stdio,
+                command: Some("/bin/sh".to_string()),
+                args: vec!["-c".to_string(), "sleep 30".to_string()],
+                url: None,
+                allowed_tools: Vec::new(),
+                pinned_tool_hashes: BTreeMap::new(),
+            };
+            let mut client =
+                McpClient::connect_with_timeout(&cfg, None, rx, Duration::from_millis(100))
+                    .unwrap();
+            let err = client.initialize().await.unwrap_err().to_string();
+            assert!(err.contains("timed out"), "unexpected err: {err}");
+            if let ClientTransport::Stdio(ref mut stdio) = client.transport {
+                let waited = stdio.child.try_wait().unwrap();
+                assert!(waited.is_some(), "expected child to be killed and reaped");
+            }
+        }
     }
 }

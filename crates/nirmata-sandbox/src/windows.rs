@@ -126,7 +126,6 @@ mod win_impl {
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
     use std::fs::File;
-    use std::io::Read;
     use std::mem::{size_of, zeroed};
     use std::os::windows::ffi::OsStrExt;
     use std::os::windows::io::{FromRawHandle, RawHandle};
@@ -819,20 +818,24 @@ mod win_impl {
             };
 
             // 8. Drain stdout & stderr concurrently on blocking threads to avoid pipe deadlock.
-            let mut stdout_file =
+            let stdout_file =
                 unsafe { File::from_raw_handle(stdout_read.into_raw() as RawHandle) };
-            let mut stderr_file =
+            let stderr_file =
                 unsafe { File::from_raw_handle(stderr_read.into_raw() as RawHandle) };
 
             let stdout_task = tokio::task::spawn_blocking(move || {
-                let mut buf = Vec::new();
-                let _ = stdout_file.read_to_end(&mut buf);
-                buf
+                crate::types::read_std_bounded(
+                    stdout_file,
+                    "stdout",
+                    crate::types::MAX_SANDBOX_OUTPUT_BYTES,
+                )
             });
             let stderr_task = tokio::task::spawn_blocking(move || {
-                let mut buf = Vec::new();
-                let _ = stderr_file.read_to_end(&mut buf);
-                buf
+                crate::types::read_std_bounded(
+                    stderr_file,
+                    "stderr",
+                    crate::types::MAX_SANDBOX_OUTPUT_BYTES,
+                )
             });
 
             // 9. Wait for process exit, kill_rx, or timeout.
@@ -867,15 +870,15 @@ mod win_impl {
                 _ = wait_for_kill(kill_rx) => {
                     job.terminate();
                     let _ = wait_task.await;
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    crate::types::reap_output_task(stdout_task).await;
+                    crate::types::reap_output_task(stderr_task).await;
                     return Err(SandboxError::Killed);
                 }
                 _ = timeout_fut => {
                     job.terminate();
                     let _ = wait_task.await;
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    crate::types::reap_output_task(stdout_task).await;
+                    crate::types::reap_output_task(stderr_task).await;
                     return Err(SandboxError::Timeout);
                 }
             };

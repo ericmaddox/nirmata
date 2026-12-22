@@ -110,7 +110,21 @@ impl Tool for LoadSkillTool {
             )));
         }
 
-        let raw_content = fs::read_to_string(&canonical_skill)?;
+        const MAX_SKILL_FILE_BYTES: u64 = 1024 * 1024;
+        let raw_content = {
+            use std::io::Read;
+            let file = fs::File::open(&canonical_skill)?;
+            let mut buf = Vec::new();
+            file.take(MAX_SKILL_FILE_BYTES + 1).read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_SKILL_FILE_BYTES {
+                return Err(ToolError::ExecutionFailed(format!(
+                    "skill '{name}' exceeds the {MAX_SKILL_FILE_BYTES} byte read limit"
+                )));
+            }
+            String::from_utf8(buf).map_err(|_| {
+                ToolError::ExecutionFailed(format!("skill '{name}' is not valid UTF-8"))
+            })?
+        };
         let (description, body) = parse_skill_frontmatter(name, &raw_content);
 
         let payload = json!({
@@ -294,5 +308,28 @@ allowed_paths = []
                 "expected InvalidArguments for '{bad_name}', got {err:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn load_skill_rejects_oversized_skill_file() {
+        let (_dir, ctx) = make_bot_dir_and_ctx("worker", "workspace_writer", None);
+        let skills_dir = ctx.bot_folder_root.join("skills");
+        std::fs::create_dir_all(&skills_dir).unwrap();
+        let big = "a".repeat(1024 * 1024 + 64);
+        std::fs::write(skills_dir.join("rust-audit.md"), big).unwrap();
+
+        let registry = ToolRegistry::with_default_tools();
+        let proposal = ToolProposal {
+            tool_name: "load_skill".to_string(),
+            argv: None,
+            resolved_paths: Vec::new(),
+            raw_args: json!({ "name": "rust-audit" }),
+            is_repaired: false,
+        };
+        let err = registry.execute(&ctx, &proposal, None).await.unwrap_err();
+        assert!(
+            matches!(err, ToolError::ExecutionFailed(ref msg) if msg.contains("read limit")),
+            "expected read limit error, got {err:?}"
+        );
     }
 }
