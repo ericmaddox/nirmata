@@ -16,9 +16,34 @@ interface BotAvatarProps {
   onEdit?: () => void;
 }
 
-// In-memory cache of authenticated blob: URLs keyed by `${baseUrl}|${botId}|${version}`.
+// Bounded 32-entry LRU cache of authenticated blob: URLs keyed by `${baseUrl}|${botId}|${version}`.
+const AVATAR_BLOB_CACHE_MAX = 32;
 const avatarBlobCache = new Map<string, string>();
 const avatarInflight = new Map<string, Promise<string | null>>();
+
+function getCachedAvatarBlobUrl(key: string): string | undefined {
+  const cached = avatarBlobCache.get(key);
+  if (cached !== undefined) {
+    // Refresh recency in Map iteration order (oldest entry stays first).
+    avatarBlobCache.delete(key);
+    avatarBlobCache.set(key, cached);
+  }
+  return cached;
+}
+
+function setCachedAvatarBlobUrl(key: string, objectUrl: string): void {
+  if (avatarBlobCache.has(key)) {
+    avatarBlobCache.delete(key);
+  }
+  avatarBlobCache.set(key, objectUrl);
+  while (avatarBlobCache.size > AVATAR_BLOB_CACHE_MAX) {
+    const oldest = avatarBlobCache.entries().next();
+    if (oldest.done) break;
+    const [oldestKey, oldestUrl] = oldest.value;
+    avatarBlobCache.delete(oldestKey);
+    URL.revokeObjectURL(oldestUrl);
+  }
+}
 
 async function fetchAuthenticatedAvatarBlobUrl(
   baseUrl: string,
@@ -27,7 +52,7 @@ async function fetchAuthenticatedAvatarBlobUrl(
 ): Promise<string | null> {
   const norm = normalizeBaseUrl(baseUrl);
   const key = `${norm}|${botId}|${version}`;
-  const cached = avatarBlobCache.get(key);
+  const cached = getCachedAvatarBlobUrl(key);
   if (cached) return cached;
 
   const existing = avatarInflight.get(key);
@@ -43,7 +68,7 @@ async function fetchAuthenticatedAvatarBlobUrl(
       if (!res.ok) return null;
       const blob = await res.blob();
       const objectUrl = URL.createObjectURL(blob);
-      avatarBlobCache.set(key, objectUrl);
+      setCachedAvatarBlobUrl(key, objectUrl);
       return objectUrl;
     } catch {
       return null;
@@ -69,7 +94,7 @@ export function BotAvatar({
   const [blobUrl, setBlobUrl] = useState<string | null>(() => {
     if (!avatarVersion || !daemonUrl) return null;
     const key = `${normalizeBaseUrl(daemonUrl)}|${botId}|${avatarVersion}`;
-    return avatarBlobCache.get(key) ?? null;
+    return getCachedAvatarBlobUrl(key) ?? null;
   });
 
   useEffect(() => {
