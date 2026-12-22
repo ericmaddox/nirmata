@@ -254,7 +254,6 @@ mod linux_impl {
     use std::time::Duration;
 
     use async_trait::async_trait;
-    use tokio::io::AsyncReadExt;
     use tokio::process::Command;
     use tokio::sync::watch;
 
@@ -692,22 +691,32 @@ mod linux_impl {
                 )
             })?;
 
-            let mut stdout_pipe = child.stdout.take();
-            let mut stderr_pipe = child.stderr.take();
+            let stdout_pipe = child.stdout.take();
+            let stderr_pipe = child.stderr.take();
 
             let stdout_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stdout_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
+                if let Some(pipe) = stdout_pipe {
+                    crate::types::read_pipe_bounded(
+                        pipe,
+                        "stdout",
+                        crate::types::MAX_SANDBOX_OUTPUT_BYTES,
+                    )
+                    .await
+                } else {
+                    Vec::new()
                 }
-                buf
             });
             let stderr_task = tokio::spawn(async move {
-                let mut buf = Vec::new();
-                if let Some(ref mut pipe) = stderr_pipe {
-                    let _ = pipe.read_to_end(&mut buf).await;
+                if let Some(pipe) = stderr_pipe {
+                    crate::types::read_pipe_bounded(
+                        pipe,
+                        "stderr",
+                        crate::types::MAX_SANDBOX_OUTPUT_BYTES,
+                    )
+                    .await
+                } else {
+                    Vec::new()
                 }
-                buf
             });
 
             let timeout_fut = async {
@@ -741,13 +750,13 @@ mod linux_impl {
 
             match outcome {
                 Outcome::Killed => {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    crate::types::reap_output_task(stdout_task).await;
+                    crate::types::reap_output_task(stderr_task).await;
                     Err(SandboxError::Killed)
                 }
                 Outcome::TimedOut => {
-                    let _ = stdout_task.await;
-                    let _ = stderr_task.await;
+                    crate::types::reap_output_task(stdout_task).await;
+                    crate::types::reap_output_task(stderr_task).await;
                     Err(SandboxError::Timeout)
                 }
                 Outcome::Exited(status_res) => {

@@ -377,6 +377,106 @@ pub(crate) async fn wait_for_kill(mut rx: watch::Receiver<bool>) {
     }
 }
 
+
+/// Maximum stdout or stderr bytes captured per sandboxed command execution (4 MiB).
+/// Excess bytes are drained to sink concurrently so the child never blocks on a full pipe.
+pub const MAX_SANDBOX_OUTPUT_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum time to wait for stdout/stderr drain tasks after killing a sandboxed process tree.
+/// Prevents hanging forever when a detached grandchild inherits an open pipe FD.
+pub const POST_KILL_DRAIN_TIMEOUT: std::time::Duration = std::time::Duration::from_millis(500);
+
+fn append_truncation_notice(
+    buf: &mut Vec<u8>,
+    stream_name: &str,
+    max_bytes: usize,
+    discarded_bytes: u64,
+) {
+    let notice = format!(
+        "\n[nirmata-sandbox: {stream_name} truncated at {max_bytes} bytes; {discarded_bytes} additional bytes discarded]\n"
+    );
+    buf.extend_from_slice(notice.as_bytes());
+}
+
+/// Reads up to `max_bytes` from an async pipe and concurrently drains any remaining bytes
+/// to avoid pipe-buffer deadlock. If truncated, appends a visible notice to the returned buffer.
+pub async fn read_pipe_bounded<R>(mut pipe: R, stream_name: &str, max_bytes: usize) -> Vec<u8>
+where
+    R: tokio::io::AsyncRead + Unpin,
+{
+    use tokio::io::AsyncReadExt;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut discarded: u64 = 0;
+
+    loop {
+        match pipe.read(&mut chunk).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if n > take {
+                        discarded = discarded.saturating_add((n - take) as u64);
+                    }
+                } else {
+                    discarded = discarded.saturating_add(n as u64);
+                }
+            }
+        }
+    }
+
+    if discarded > 0 {
+        append_truncation_notice(&mut buf, stream_name, max_bytes, discarded);
+    }
+    buf
+}
+
+/// Synchronous equivalent of [`read_pipe_bounded`] for blocking pipe readers (e.g. Windows).
+pub fn read_std_bounded<R>(mut reader: R, stream_name: &str, max_bytes: usize) -> Vec<u8>
+where
+    R: std::io::Read,
+{
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let mut discarded: u64 = 0;
+
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(buf.len());
+                if remaining > 0 {
+                    let take = n.min(remaining);
+                    buf.extend_from_slice(&chunk[..take]);
+                    if n > take {
+                        discarded = discarded.saturating_add((n - take) as u64);
+                    }
+                } else {
+                    discarded = discarded.saturating_add(n as u64);
+                }
+            }
+        }
+    }
+
+    if discarded > 0 {
+        append_truncation_notice(&mut buf, stream_name, max_bytes, discarded);
+    }
+    buf
+}
+
+/// Awaits an output-draining task for up to [`POST_KILL_DRAIN_TIMEOUT`], aborting it if a
+/// detached grandchild still holds the pipe open.
+pub async fn reap_output_task(mut handle: tokio::task::JoinHandle<Vec<u8>>) {
+    if tokio::time::timeout(POST_KILL_DRAIN_TIMEOUT, &mut handle)
+        .await
+        .is_err()
+    {
+        handle.abort();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -442,5 +542,38 @@ mod tests {
         };
         let err = backend.run(&spec, kill.subscribe()).await.unwrap_err();
         assert!(matches!(err, SandboxError::UnsupportedPlatform));
+    }
+
+    #[tokio::test]
+    async fn read_pipe_bounded_drains_remainder_and_marks_truncation() {
+        let cap = 1024;
+        let payload = vec![b'A'; cap + 5000];
+        let out = read_pipe_bounded(std::io::Cursor::new(payload), "stdout", cap).await;
+        let text = String::from_utf8_lossy(&out);
+        assert!(text.contains("truncated at 1024 bytes"), "got: {text}");
+        assert!(text.contains("5000 additional bytes discarded"), "got: {text}");
+    }
+
+    #[tokio::test]
+    async fn reap_output_task_times_out_when_grandchild_holds_pipe_open() {
+        #[cfg(unix)]
+        {
+            use std::process::Stdio;
+            let mut cmd = tokio::process::Command::new("/bin/sh");
+            cmd.args(["-c", "sleep 10 &"])
+                .stdout(Stdio::piped())
+                .kill_on_drop(true);
+            let mut child = cmd.spawn().unwrap();
+            let stdout = child.stdout.take().unwrap();
+            let task = tokio::spawn(read_pipe_bounded(stdout, "stdout", MAX_SANDBOX_OUTPUT_BYTES));
+            let _ = child.wait().await;
+            let start = std::time::Instant::now();
+            reap_output_task(task).await;
+            let elapsed = start.elapsed();
+            assert!(
+                elapsed < std::time::Duration::from_secs(3),
+                "reap_output_task hung waiting for detached grandchild: {elapsed:?}"
+            );
+        }
     }
 }
