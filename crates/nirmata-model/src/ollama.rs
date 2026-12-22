@@ -439,6 +439,25 @@ struct CachedContextEntry {
     expires_at: Option<Instant>,
 }
 
+
+/// Shared HTTP client for Ollama `/api/show` probes with `.no_proxy()` so local Ollama traffic
+/// never routes through ambient `HTTP_PROXY`/`HTTPS_PROXY` settings.
+fn show_http_client() -> Option<&'static reqwest::Client> {
+    static CLIENT: OnceLock<Option<reqwest::Client>> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .no_proxy()
+                .timeout(SHOW_PROBE_TIMEOUT)
+                .build()
+                .map_err(|err| {
+                    tracing::debug!(error = %err, "failed to build shared HTTP client for Ollama /api/show probe");
+                })
+                .ok()
+        })
+        .as_ref()
+}
+
 fn context_length_cache() -> &'static Mutex<HashMap<(String, String), CachedContextEntry>> {
     static CACHE: OnceLock<Mutex<HashMap<(String, String), CachedContextEntry>>> = OnceLock::new();
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
@@ -474,18 +493,8 @@ async fn cached_model_context_length_with_ttl(
         }
     }
 
-    let http = match reqwest::Client::builder()
-        .timeout(SHOW_PROBE_TIMEOUT)
-        .build()
-    {
-        Ok(client) => client,
-        Err(err) => {
-            tracing::debug!(error = %err, "failed to build HTTP client for Ollama /api/show probe");
-            return None;
-        }
-    };
-
-    let ctx = fetch_model_context_length(&http, &normalized_base, api_key, model).await;
+    let http = show_http_client()?;
+    let ctx = fetch_model_context_length(http, &normalized_base, api_key, model).await;
     let entry = match ctx {
         Some(value) => CachedContextEntry {
             value: Some(value),

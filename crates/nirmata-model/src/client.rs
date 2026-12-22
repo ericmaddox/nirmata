@@ -201,6 +201,17 @@ impl OpenAiLocalClient {
         })
     }
 
+    /// Constructs an [`OpenAiLocalClient`] reusing an existing `reqwest::Client` pool
+    /// (with no auth headers baked into the client; Bearer auth is applied per request).
+    pub(crate) fn from_shared_http(
+        endpoint: impl AsRef<str>,
+        http: reqwest::Client,
+    ) -> Result<Self, ModelError> {
+        let mut client = Self::new(endpoint)?;
+        client.http = http;
+        Ok(client)
+    }
+
     /// Attaches an optional Bearer API key for local servers that require auth headers.
     #[must_use]
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {

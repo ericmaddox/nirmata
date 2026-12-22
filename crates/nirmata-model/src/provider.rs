@@ -341,7 +341,10 @@ pub struct MultiProviderClient {
     config: ProviderEndpointConfig,
     base_url: String,
     request_url: String,
+    /// Shared HTTP pool with zero baked-in auth headers; Bearer/API keys are attached per request.
     http: reqwest::Client,
+    /// Cached Ollama local client bound to `base_url` and sharing `http`.
+    ollama_client: Option<OpenAiLocalClient>,
     spend_tracker: SpendTracker,
 }
 
@@ -398,11 +401,22 @@ impl MultiProviderClient {
             .timeout(DEFAULT_REQUEST_TIMEOUT)
             .build()?;
 
+        let ollama_client = if config.provider == ProviderKind::Ollama {
+            let mut local = OpenAiLocalClient::from_shared_http(&base_url, http.clone())?;
+            if let Some(ref key) = config.api_key {
+                local = local.with_api_key(key.clone());
+            }
+            Some(local)
+        } else {
+            None
+        };
+
         Ok(Self {
             config,
             base_url,
             request_url,
             http,
+            ollama_client,
             spend_tracker,
         })
     }
@@ -554,10 +568,10 @@ impl ModelClient for MultiProviderClient {
         let response = match self.config.provider {
             // An explicit context window requires Ollama's native API (see `ChatRequest::num_ctx`).
             ProviderKind::Ollama if req.num_ctx.is_some() => {
-                let mut local = OpenAiLocalClient::new(&self.base_url)?;
-                if let Some(ref key) = self.config.api_key {
-                    local = local.with_api_key(key.clone());
-                }
+                let local = self
+                    .ollama_client
+                    .as_ref()
+                    .ok_or_else(|| ModelError::InvalidEndpoint("Ollama client unavailable".into()))?;
                 local.chat(req).await?
             }
             ProviderKind::Ollama => self.chat_openai_compat(req, false).await?,
@@ -579,10 +593,10 @@ impl ModelClient for MultiProviderClient {
 
     async fn resolve_digest(&self, model: &str) -> Result<Option<String>, ModelError> {
         if self.config.provider == ProviderKind::Ollama {
-            let mut local = OpenAiLocalClient::new(&self.base_url)?;
-            if let Some(ref key) = self.config.api_key {
-                local = local.with_api_key(key.clone());
-            }
+            let local = self
+                .ollama_client
+                .as_ref()
+                .ok_or_else(|| ModelError::InvalidEndpoint("Ollama client unavailable".into()))?;
             return local.resolve_digest(model).await;
         }
         Ok(None)
@@ -1206,5 +1220,45 @@ mod tests {
                 }
             ));
         }
+    }
+
+    #[test]
+    fn multi_provider_client_isolates_base_url_and_cached_ollama_client() {
+        let tracker = SpendTracker::new();
+        let cfg_a = ProviderEndpointConfig {
+            provider: ProviderKind::Ollama,
+            endpoint: "http://127.0.0.1:11434".to_string(),
+            api_key: None,
+            daily_token_cap: None,
+            daily_usd_cap: None,
+        };
+        let cfg_b = ProviderEndpointConfig {
+            provider: ProviderKind::Ollama,
+            endpoint: "http://127.0.0.1:11435".to_string(),
+            api_key: None,
+            daily_token_cap: None,
+            daily_usd_cap: None,
+        };
+        let cfg_cloud = ProviderEndpointConfig {
+            provider: ProviderKind::OpenAi,
+            endpoint: "https://api.openai.com/v1".to_string(),
+            api_key: Some("sk-test-key".to_string()),
+            daily_token_cap: None,
+            daily_usd_cap: None,
+        };
+
+        let client_a = MultiProviderClient::new(cfg_a, tracker.clone()).unwrap();
+        let client_b = MultiProviderClient::new(cfg_b, tracker.clone()).unwrap();
+        let client_cloud = MultiProviderClient::new(cfg_cloud, tracker).unwrap();
+
+        assert_eq!(
+            client_a.ollama_client.as_ref().unwrap().base_url(),
+            "http://127.0.0.1:11434"
+        );
+        assert_eq!(
+            client_b.ollama_client.as_ref().unwrap().base_url(),
+            "http://127.0.0.1:11435"
+        );
+        assert!(client_cloud.ollama_client.is_none());
     }
 }
