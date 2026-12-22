@@ -2,6 +2,21 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.2] - 2026-12-21
+
+### Fixed
+- **MCP, Scheduler & Skills Hardening (PR #55)**: Rejected non-empty `cron_expr` fail-closed at schedule creation/update (while warning on legacy persisted disk loads without crashing startup), relaxed the scheduler loop to `duration_until_next_due` (30s cap) with `Notify` wakeup debounce, added an 8 KiB bounded and secret-redacted stderr tail for MCP stdio servers, moved `read_file_preview` disk I/O outside the `bot_arc` mutex, and removed unused `jsonrpc` field / `#[allow(dead_code)]`.
+- **Scheduler Notify Recompute & Interval Bounds (PR #57)**: Changed the `scheduler.notified()` branch in `api.rs` to `continue;` so the loop recomputes `duration_until_next_due` (clamped to `>= MIN_SCHEDULER_SLEEP`) instead of ticking unconditionally, and rejected `interval_secs > i64::MAX as u64` in `validate_core()`.
+- **Sandbox & Tool Resource Bounds + MCP Child Reaping (PR #58)**:
+  - Capped sandbox stdout/stderr at 4 MiB across Linux, macOS Seatbelt, and Windows with concurrent remainder draining (preventing pipe-buffer deadlocks), visible truncation notices, and a 500ms post-kill drain timeout with `abort()` fallback.
+  - Replaced unbounded reads in `fs_tools.rs` (10 MiB) and `skill_tool.rs` (1 MiB) with TOCTOU-safe `File::open` + `.take(cap + 1)` reads, streamed line-ranged `file_read` via `BufReader::lines()`, and included cap + line-range guidance in errors.
+  - Added `kill_and_reap_stdio(child)` (2s bounded `wait().await`) across all MCP stdio kill paths plus best-effort `try_wait()` in `Drop`.
+- **Atomic Snapshot Writes & Oversized File Skip (PR #59)**: Wrote snapshot blobs, manifests, and rollback restores via same-directory temp file + `sync_all()` + `fs::rename()` (with Unix parent-dir sync), verified existing blob size and SHA-256 before trusting (repairing corrupt/truncated blobs and handling Windows rename-over-existing errors), and skipped files exceeding 16 MiB with a `skipped_files` manifest note.
+- **UI Cron Input & WebSocket Lifecycle (PR #60)**: Removed the editable `Cron (optional)` creation input and omitted `cron_expr` from the `POST /api/schedules` payload (keeping read-only display for legacy schedules), and guarded `DaemonWebSocketClient` with monotonic generation IDs, `detachAndCloseSocket()`, and `.catch()` routing token-init failures to capped exponential reconnect backoff.
+
+### Performance
+- **HTTP Client Reuse & CI Cache (PR #56)**: Reused `base_url`-scoped `OpenAiLocalClient` HTTP pools on `MultiProviderClient`, switched local Ollama `/api/show` and onboarding clients to `.no_proxy()` `OnceLock` pools with per-request timeouts, added SHA-pinned `Swatinem/rust-cache` to the `tauri-ui` CI job, and enabled PR-only `concurrency:` cancellation in `.github/workflows/ci.yml`.
+
 ## [1.2.1] - 2026-12-21
 
 ### Security & Hardening
