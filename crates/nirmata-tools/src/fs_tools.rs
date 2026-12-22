@@ -792,44 +792,150 @@ async fn read_file_bounded_utf8(
     })
 }
 
-/// Streams a line range (`1`-indexed inclusive) without loading the whole file into memory,
-/// enforcing `max_output_bytes` on the returned slice.
+/// Maximum total bytes scanned when streaming a line range (`64 MiB`).
+const MAX_FILE_SCAN_BYTES: u64 = 64 * 1024 * 1024;
+
+/// Streams a line range (`1`-indexed inclusive) using bounded chunked byte scanning for `b'\n'`
+/// (which never appears inside a multibyte UTF-8 sequence), enforcing both `max_output_bytes`
+/// on the returned slice and `MAX_FILE_SCAN_BYTES` on total scanned bytes.
 async fn read_file_line_range_bounded(
     path: &Path,
     start_line: usize,
     end_line: Option<usize>,
     max_output_bytes: u64,
 ) -> Result<String, ToolError> {
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    let file = tokio::fs::File::open(path).await?;
-    let mut lines = BufReader::new(file).lines();
-    let mut collected: Vec<String> = Vec::new();
-    let mut collected_bytes: u64 = 0;
-    let mut line_no: usize = 0;
+    read_file_line_range_bounded_with_scan_limit(
+        path,
+        start_line,
+        end_line,
+        max_output_bytes,
+        MAX_FILE_SCAN_BYTES,
+    )
+    .await
+}
 
-    while let Some(line) = lines.next_line().await? {
-        line_no += 1;
-        if line_no < start_line {
-            continue;
+async fn read_file_line_range_bounded_with_scan_limit(
+    path: &Path,
+    start_line: usize,
+    end_line: Option<usize>,
+    max_output_bytes: u64,
+    max_scan_bytes: u64,
+) -> Result<String, ToolError> {
+    use tokio::io::AsyncReadExt;
+    let mut file = tokio::fs::File::open(path).await?;
+    let mut chunk = [0u8; 16 * 1024];
+    let mut collected: Vec<u8> = Vec::new();
+    let mut scanned_bytes: u64 = 0;
+    let mut line_no: usize = 1;
+    let mut need_separator = false;
+    let mut pending_cr = false;
+
+    loop {
+        let n = file.read(&mut chunk).await?;
+        if n == 0 {
+            if pending_cr && line_no >= start_line && end_line.is_none_or(|e| line_no <= e) {
+                let sep = u64::from(need_separator);
+                if (collected.len() as u64).saturating_add(sep + 1) > max_output_bytes {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "requested line range of '{}' exceeds the {} byte read limit; request a smaller line range",
+                        path.display(),
+                        max_output_bytes
+                    )));
+                }
+                if need_separator {
+                    collected.push(b'\n');
+                }
+                collected.push(b'\r');
+            }
+            break;
         }
-        if let Some(end) = end_line {
-            if line_no > end {
+
+        scanned_bytes = scanned_bytes.saturating_add(n as u64);
+        if scanned_bytes > max_scan_bytes {
+            return Err(ToolError::ExecutionFailed(format!(
+                "scanning '{}' exceeded the {} byte scan limit ({} bytes scanned); request a smaller file or line range",
+                path.display(),
+                max_scan_bytes,
+                scanned_bytes
+            )));
+        }
+
+        let mut slice = &chunk[..n];
+        while !slice.is_empty() {
+            if let Some(end) = end_line {
+                if line_no > end {
+                    return String::from_utf8(collected).map_err(|_| {
+                        ToolError::ExecutionFailed(format!(
+                            "file '{}' is not valid UTF-8",
+                            path.display()
+                        ))
+                    });
+                }
+            }
+
+            let in_range = line_no >= start_line && end_line.is_none_or(|e| line_no <= e);
+            let (segment, found_nl) = match slice.iter().position(|&b| b == b'\n') {
+                Some(pos) => (&slice[..pos], true),
+                None => (slice, false),
+            };
+
+            if in_range {
+                // Match `BufReader::lines()` CRLF stripping without ever buffering a full line.
+                let mut emit = segment;
+                let mut emit_prev_cr = false;
+                if pending_cr {
+                    if found_nl && emit.is_empty() {
+                        // Previous '\r' immediately precedes this '\n'; strip it.
+                    } else {
+                        emit_prev_cr = true;
+                    }
+                    pending_cr = false;
+                }
+                if found_nl {
+                    if emit.ends_with(b"\r") {
+                        emit = &emit[..emit.len() - 1];
+                    }
+                } else if emit.ends_with(b"\r") {
+                    emit = &emit[..emit.len() - 1];
+                    pending_cr = true;
+                }
+
+                let sep = u64::from(need_separator);
+                let added = sep + u64::from(emit_prev_cr) + emit.len() as u64;
+                if added > 0 && (collected.len() as u64).saturating_add(added) > max_output_bytes {
+                    return Err(ToolError::ExecutionFailed(format!(
+                        "requested line range of '{}' exceeds the {} byte read limit; request a smaller line range",
+                        path.display(),
+                        max_output_bytes
+                    )));
+                }
+                if need_separator && (emit_prev_cr || !emit.is_empty() || found_nl) {
+                    collected.push(b'\n');
+                    need_separator = false;
+                }
+                if emit_prev_cr {
+                    collected.push(b'\r');
+                }
+                collected.extend_from_slice(emit);
+                if found_nl {
+                    need_separator = true;
+                }
+            } else if found_nl {
+                pending_cr = false;
+            }
+
+            if found_nl {
+                line_no += 1;
+                slice = &slice[segment.len() + 1..];
+            } else {
                 break;
             }
         }
-        let added = line.len() as u64 + u64::from(!collected.is_empty());
-        if collected_bytes.saturating_add(added) > max_output_bytes {
-            return Err(ToolError::ExecutionFailed(format!(
-                "requested line range of '{}' exceeds the {} byte read limit; request a smaller line range",
-                path.display(),
-                max_output_bytes
-            )));
-        }
-        collected_bytes += added;
-        collected.push(line);
     }
 
-    Ok(collected.join("\n"))
+    String::from_utf8(collected).map_err(|_| {
+        ToolError::ExecutionFailed(format!("file '{}' is not valid UTF-8", path.display()))
+    })
 }
 
 #[cfg(test)]
@@ -987,5 +1093,34 @@ allowed_paths = [{ws_escaped}]
         let out = FileReadTool.execute(&ctx, &range_prop).await.unwrap();
         assert!(out.success);
         assert_eq!(out.output, "line-one\nline-two");
+    }
+
+    #[tokio::test]
+    async fn line_range_rejects_oversized_single_line_and_total_scan_cap() {
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("minified.json");
+        // Single line with no newline larger than max_output_bytes.
+        let single_line = vec![b'a'; 64 * 1024];
+        std::fs::write(&path, &single_line).unwrap();
+
+        let err = read_file_line_range_bounded_with_scan_limit(&path, 1, Some(1), 1024, 1024 * 1024)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exceeds the 1024 byte read limit"),
+            "unexpected single-line error: {err}"
+        );
+
+        // Total scan cap rejects even when start_line is beyond the scanned prefix.
+        let scan_err =
+            read_file_line_range_bounded_with_scan_limit(&path, 5, Some(6), 1024, 32 * 1024)
+                .await
+                .unwrap_err()
+                .to_string();
+        assert!(
+            scan_err.contains("exceeded the 32768 byte scan limit"),
+            "unexpected scan-cap error: {scan_err}"
+        );
     }
 }
