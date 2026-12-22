@@ -246,6 +246,7 @@ pub fn build_layered_system_prompt(
             "# Available Workers\n\n{}\n\n\
             # Chief-of-Staff Delegation Rules\n\
             - Use the `handoff` tool with `to_bot` and `assignment` to delegate a concrete task once to the single best-suited worker in plain language. Never ask workers to wrap replies in JSON.\n\
+            - Invoke tools through native structured tool calls (`tool_calls` / tool-use blocks) rather than writing tool JSON inside plain-text replies.\n\
             - Do not engage in conversational back-and-forth with workers; once a worker returns a verified result, stop delegating and answer the user directly.\n\
             - Always relay the worker's actual answer, observed tool output, or clarifying question clearly in plain prose.\n\
             - Default to idle once the user's request is answered; never invent unrequested file writes or extra tool calls.\n\
@@ -782,6 +783,7 @@ async fn drive_agent_loop(
     let bot_arc = state.get_bot(bot_id)?;
     let mut nudged_missing_tool = false;
     let mut nudged_raw_tool_leak = false;
+    let mut nudged_content_tool_call = false;
     let turn_user_message: String = {
         let bot = bot_arc
             .lock()
@@ -1041,10 +1043,13 @@ async fn drive_agent_loop(
         });
         let resp = resp?;
 
+        let secrets = state.redaction_secrets_snapshot();
+        let secret_refs: Vec<&str> = secrets.iter().map(String::as_str).collect();
         let (
             assistant_msg,
             workbench_snapshot,
             tool_calls,
+            should_nudge_content_tool_call,
             should_nudge_missing_tool,
             should_nudge_raw_tool_leak,
         ) = {
@@ -1063,16 +1068,38 @@ async fn drive_agent_loop(
 
             let mut msg = resp.message;
             let mut tool_calls = msg.tool_calls.clone().unwrap_or_default();
+            let mut suppressed_repaired_call: Option<ToolCall> = None;
             if tool_calls.is_empty() {
                 if let Some(ref content) = msg.content {
                     let allowed_names =
                         effective_enabled_tools(&bot, tool_scope_override.as_deref());
                     if let Some(extracted) = extract_content_tool_call(content, &allowed_names) {
-                        tool_calls.push(extracted);
-                        // Raw JSON arguments are now preserved in `msg.tool_calls`, the
-                        // collapsible `ToolCard`, and the audit tape; clear `msg.content`
-                        // so duplicate raw JSON is not rendered as a chat bubble.
-                        msg.content = None;
+                        if extracted.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX)
+                            && !overnight_mode
+                            && !nudged_content_tool_call
+                        {
+                            // Log the suppressed repaired attempt on the tape before retrying so
+                            // both the suppressed attempt and any retry call remain auditable.
+                            bot.log_tape(
+                                TapeEventType::ToolRepaired,
+                                json!({
+                                    "suppressed": true,
+                                    "reason": "content_repaired_native_nudge",
+                                    "tool_call_id": extracted.id,
+                                    "tool_name": extracted.function.name,
+                                    "original_arguments": extracted.function.arguments,
+                                    "raw_content": content,
+                                }),
+                                &secret_refs,
+                            )?;
+                            suppressed_repaired_call = Some(extracted);
+                        } else {
+                            tool_calls.push(extracted);
+                            // Raw JSON arguments are now preserved in `msg.tool_calls`, the
+                            // collapsible `ToolCard`, and the audit tape; clear `msg.content`
+                            // so duplicate raw JSON is not rendered as a chat bubble.
+                            msg.content = None;
+                        }
                     } else if let Some(unwrapped) = unwrap_chatter_handoff_json(content) {
                         msg.content = Some(unwrapped);
                     } else {
@@ -1083,6 +1110,7 @@ async fn drive_agent_loop(
                     }
                 }
             }
+            let should_nudge_content_tool_call = suppressed_repaired_call.is_some();
             if !tool_calls.is_empty() {
                 tool_calls = deduplicate_tool_call_batch(tool_calls);
                 repair_turn_tool_call_ids(&mut tool_calls, &run_id);
@@ -1090,6 +1118,7 @@ async fn drive_agent_loop(
             }
 
             let should_nudge_missing_tool = if is_delegated
+                && !should_nudge_content_tool_call
                 && tool_calls.is_empty()
                 && !overnight_mode
                 && !nudged_missing_tool
@@ -1109,6 +1138,7 @@ async fn drive_agent_loop(
             // cleanly in plain prose (zero extra LLM calls).
             let mut synthesized_lead_reply = false;
             if tool_calls.is_empty()
+                && !should_nudge_content_tool_call
                 && !should_nudge_missing_tool
                 && bot.folder.config.bot.role == BotRole::Lead
             {
@@ -1133,6 +1163,7 @@ async fn drive_agent_loop(
             // correction nudge. (Delegated workers have their own fail-closed
             // `detect_raw_tool_call_summary` gate in `execute_handoff_with_card`.)
             let should_nudge_raw_tool_leak = tool_calls.is_empty()
+                && !should_nudge_content_tool_call
                 && !is_delegated
                 && !should_nudge_missing_tool
                 && !synthesized_lead_reply
@@ -1143,12 +1174,17 @@ async fn drive_agent_loop(
                     .as_deref()
                     .is_some_and(looks_like_raw_json_or_tool_leak);
 
-            if !should_nudge_raw_tool_leak {
+            if !should_nudge_raw_tool_leak && !should_nudge_content_tool_call {
                 bot.messages.push(msg.clone());
             }
             bot.workbench.prompt_layers = compute_prompt_layer_stats(&bot, &available_workers);
 
-            if should_nudge_missing_tool {
+            if let Some(suppressed) = suppressed_repaired_call {
+                let tool_name = suppressed.function.name;
+                bot.messages.push(ChatMessage::user(format!(
+                    "Please invoke `{tool_name}` using a native structured tool call through the tool-calling channel with the required JSON arguments, then continue normally."
+                )));
+            } else if should_nudge_missing_tool {
                 let scope_display = tool_scope_override
                     .as_deref()
                     .unwrap_or(&[])
@@ -1168,6 +1204,7 @@ async fn drive_agent_loop(
                 msg,
                 bot.workbench.clone(),
                 tool_calls,
+                should_nudge_content_tool_call,
                 should_nudge_missing_tool,
                 should_nudge_raw_tool_leak,
             )
@@ -1177,13 +1214,17 @@ async fn drive_agent_loop(
             bot_id: bot_id.to_string(),
             workbench: workbench_snapshot,
         });
-        if !should_nudge_raw_tool_leak {
+        if !should_nudge_raw_tool_leak && !should_nudge_content_tool_call {
             state.emit(DaemonEvent::ChatMessageAdded {
                 bot_id: bot_id.to_string(),
                 message: assistant_msg.clone(),
             });
         }
 
+        if should_nudge_content_tool_call {
+            nudged_content_tool_call = true;
+            continue;
+        }
         if should_nudge_missing_tool {
             nudged_missing_tool = true;
             continue;
@@ -5140,6 +5181,7 @@ allowed_paths = ["{ws_escaped}"]
         assert!(lead_prompt.contains("# Available Workers"));
         assert!(lead_prompt.contains("- forge: Rust and systems engineering worker bot"));
         assert!(lead_prompt.contains("Use the `handoff` tool with `to_bot` and `assignment`"));
+        assert!(lead_prompt.contains("native structured tool calls"));
 
         let worker_prompt = build_system_prompt_with_workers(&worker_rt, &workers);
         assert!(!worker_prompt.contains("# Available Workers"));
@@ -5582,4 +5624,282 @@ allowed_paths = ["{ws_escaped}"]
             );
         }
     }
+
+    #[tokio::test]
+    async fn content_extracted_clean_read_does_not_nudge() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("info.txt"), "hello world").unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            // Clean structurally valid JSON for read-only `file_read` -> CONTENT_EXTRACTED_CALL_PREFIX
+            ScriptedResponse::text(r#"{"name":"file_read","arguments":{"path":"info.txt"}}"#),
+            ScriptedResponse::text("Read info.txt: hello world"),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+        let res = run_bot_turn(Arc::clone(&state), "w1", "Read info.txt")
+            .await
+            .unwrap();
+        assert!(matches!(res, TurnResult::Completed { .. }));
+
+        let bot_arc = state.get_bot("w1").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert!(
+            !bot.tape.events().iter().any(|e| {
+                e.event_type == TapeEventType::ToolRepaired
+                    && e.payload.get("suppressed") == Some(&json!(true))
+            }),
+            "clean content-extracted call must not trigger native-tool-call nudge"
+        );
+        assert!(
+            !bot.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("native structured tool call"))
+            }),
+            "no nudge message should be pushed for content-extracted call"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_repaired_handoff_nudges_once_suppresses_and_dedups() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let lead_dir = make_lead_folder(tmp.path(), "coordinator", &ws, &["file_read", "handoff"]);
+        let worker_dir = make_worker_folder(tmp.path(), "forge", &ws, &["file_read"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            // 1. Prose-wrapped handoff -> content-repaired- -> suppressed + nudged
+            ScriptedResponse::text(
+                r#"Sure! Let me delegate that. {"to_bot": "forge", "assignment": "Say hi"}"#,
+            ),
+            // 2. Retry emits native tool call
+            ScriptedResponse::tool_call(
+                "native-handoff-1",
+                "handoff",
+                r#"{"to_bot":"forge","assignment":"Say hi"}"#,
+            ),
+            // 3. Forge replies
+            ScriptedResponse::text("Hi from forge!"),
+            // 4. Coordinator final reply
+            ScriptedResponse::text("Forge says hi!"),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+        state.load_bot_folder(&worker_dir, ws.clone()).unwrap();
+
+        let res = run_bot_turn(Arc::clone(&state), "coordinator", "Ask forge to say hi")
+            .await
+            .unwrap();
+        assert!(matches!(res, TurnResult::Completed { .. }));
+
+        let bot_arc = state.get_bot("coordinator").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        // Original prose message was discarded from history.
+        assert!(
+            !bot.messages.iter().any(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("Sure! Let me delegate that."))
+            }),
+            "suppressed prose message must not remain in bot.messages"
+        );
+        // Exactly one suppressed ToolRepaired event on the tape.
+        let suppressed_events: Vec<_> = bot
+            .tape
+            .events()
+            .iter()
+            .filter(|e| {
+                e.event_type == TapeEventType::ToolRepaired
+                    && e.payload.get("suppressed") == Some(&json!(true))
+            })
+            .collect();
+        assert_eq!(suppressed_events.len(), 1);
+        assert_eq!(
+            suppressed_events[0].payload.get("tool_name"),
+            Some(&json!("handoff"))
+        );
+        // Exactly one handoff ToolCard was dispatched (no duplicate from suppressed call).
+        let handoff_cards: Vec<_> = bot
+            .tool_cards
+            .iter()
+            .filter(|c| c.tool_name == "handoff")
+            .collect();
+        assert_eq!(handoff_cards.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn content_repaired_retry_fails_under_turbo_asks_once() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let lead_dir = make_lead_folder(tmp.path(), "coordinator", &ws, &["file_read", "handoff"]);
+        let worker_dir = make_worker_folder(tmp.path(), "forge", &ws, &["file_read"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            // 1. Prose-wrapped handoff -> suppressed + nudged
+            ScriptedResponse::text(
+                r#"I will ask forge. {"to_bot": "forge", "assignment": "Check status"}"#,
+            ),
+            // 2. Retry ALSO emits prose-wrapped handoff -> falls through to Ask once (no loop)
+            ScriptedResponse::text(
+                r#"Delegating again: {"to_bot": "forge", "assignment": "Check status"}"#,
+            ),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&lead_dir, ws.clone()).unwrap();
+        state.load_bot_folder(&worker_dir, ws.clone()).unwrap();
+        {
+            let bot_arc = state.get_bot("coordinator").unwrap();
+            let mut bot = bot_arc.lock().unwrap();
+            bot.approval_mode = crate::state::ApprovalMode::Turbo;
+        }
+
+        let res = run_bot_turn(Arc::clone(&state), "coordinator", "Ask forge for status")
+            .await
+            .unwrap();
+        match res {
+            TurnResult::WaitingApproval { tool_name, .. } => {
+                assert_eq!(tool_name, "handoff");
+            }
+            other => panic!("expected single WaitingApproval after failed retry, got {other:?}"),
+        }
+
+        let bot_arc = state.get_bot("coordinator").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert_eq!(state.list_pending_approvals(Some("coordinator")).len(), 1);
+        let suppressed_events: Vec<_> = bot
+            .tape
+            .events()
+            .iter()
+            .filter(|e| {
+                e.event_type == TapeEventType::ToolRepaired
+                    && e.payload.get("suppressed") == Some(&json!(true))
+            })
+            .collect();
+        assert_eq!(suppressed_events.len(), 1);
+        let nudge_msgs = bot
+            .messages
+            .iter()
+            .filter(|m| {
+                m.content
+                    .as_deref()
+                    .is_some_and(|c| c.contains("native structured tool call"))
+            })
+            .count();
+        assert_eq!(nudge_msgs, 1);
+    }
+
+    #[tokio::test]
+    async fn content_repaired_nudge_skipped_in_overnight_mode() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("info.txt"), "data").unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            // Prose-wrapped file_read -> content-repaired-
+            ScriptedResponse::text(r#"Let me read that: {"name":"file_read","arguments":{"path":"info.txt"}}"#),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+        let res = run_overnight_turn(Arc::clone(&state), "w1", "Read info.txt")
+            .await
+            .unwrap();
+        assert!(matches!(res, TurnResult::WaitingApproval { .. }));
+
+        let bot_arc = state.get_bot("w1").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        assert!(
+            !bot.tape.events().iter().any(|e| {
+                e.event_type == TapeEventType::ToolRepaired
+                    && e.payload.get("suppressed") == Some(&json!(true))
+            }),
+            "overnight_mode must skip the native-tool-call nudge"
+        );
+    }
+
+    #[tokio::test]
+    async fn content_repaired_nudge_guard_resets_per_run() {
+        let tmp = TempDir::new().unwrap();
+        let ws = tmp.path().join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("a.txt"), "alpha").unwrap();
+        let bot_dir = make_worker_folder(tmp.path(), "w1", &ws, &["file_read"]);
+
+        let mock = Arc::new(MockModelClient::new([
+            // Run 1: prose-wrapped -> nudged -> native call -> reply
+            ScriptedResponse::text(r#"Checking: {"name":"file_read","arguments":{"path":"a.txt"}}"#),
+            ScriptedResponse::tool_call("c1", "file_read", r#"{"path":"a.txt"}"#),
+            ScriptedResponse::text("Run 1 done."),
+            // Run 2: prose-wrapped again -> MUST nudge again (per-run guard reset)
+            ScriptedResponse::text(r#"Checking again: {"name":"file_read","arguments":{"path":"a.txt"}}"#),
+            ScriptedResponse::tool_call("c2", "file_read", r#"{"path":"a.txt"}"#),
+            ScriptedResponse::text("Run 2 done."),
+        ]));
+
+        let state = Arc::new(DaemonState::new(
+            Arc::new(PolicyEngine::new()),
+            Arc::new(ToolRegistry::with_default_tools()),
+            Arc::new(FailingTestBackend::default()),
+            mock,
+        ));
+        state.load_bot_folder(&bot_dir, ws.clone()).unwrap();
+
+        let r1 = run_bot_turn(Arc::clone(&state), "w1", "Read a.txt")
+            .await
+            .unwrap();
+        assert!(matches!(r1, TurnResult::Completed { .. }));
+        let r2 = run_bot_turn(Arc::clone(&state), "w1", "Read a.txt again")
+            .await
+            .unwrap();
+        assert!(matches!(r2, TurnResult::Completed { .. }));
+
+        let bot_arc = state.get_bot("w1").unwrap();
+        let bot = bot_arc.lock().unwrap();
+        let suppressed_count = bot
+            .tape
+            .events()
+            .iter()
+            .filter(|e| {
+                e.event_type == TapeEventType::ToolRepaired
+                    && e.payload.get("suppressed") == Some(&json!(true))
+            })
+            .count();
+        assert_eq!(suppressed_count, 2, "guard must reset for each new run");
+    }
+
 }
