@@ -2317,19 +2317,27 @@ async fn process_tool_calls(
                     continue;
                 }
 
-                // Forced-Ask (webhooks), taint-escalated, and JSON-repaired calls MUST always
-                // prompt for explicit human approval across all modes.
-                let auto_approve_mode: Option<&'static str> =
-                    if force_ask || is_tainted || was_repaired {
-                        None
-                    } else if rule_override == Some(true) {
-                    Some("allow_rule")
-                } else if !overnight_mode
+                // Forced-Ask (webhooks) and JSON-repaired calls MUST always prompt for explicit
+                // human approval across all modes. Under Turbo (not overnight), local no-network,
+                // no-write read-only tools (`file_read`, `search_files`, `load_skill`,
+                // `tool_search`) remain auto-approvable when tainted while path/workspace bounds
+                // stay enforced by policy. External, handoff, write, and shell tools stay at Ask.
+                let is_turbo_active = !overnight_mode
                     && (delegated_turbo_from.is_some()
-                        || approval_mode == crate::state::ApprovalMode::Turbo)
-                {
-                    Some("turbo")
-                } else if !overnight_mode && approval_mode == crate::state::ApprovalMode::Auto {
+                        || approval_mode == crate::state::ApprovalMode::Turbo);
+                let auto_approve_mode: Option<&'static str> =
+                    if let Some(mode) = evaluate_auto_approve_mode_before_intent_gate(
+                        force_ask,
+                        was_repaired,
+                        is_tainted,
+                        is_turbo_active,
+                        rule_override,
+                        &tool_name,
+                    ) {
+                        Some(mode)
+                    } else if force_ask || was_repaired || is_tainted {
+                        None
+                    } else if !overnight_mode && approval_mode == crate::state::ApprovalMode::Auto {
                     let (anchored_paths, allowed_hosts, proposer_model) = bot_arc
                         .lock()
                         .ok()
@@ -4724,6 +4732,40 @@ fn resolve_turn_context_budget(
     }
 }
 
+fn is_local_readonly_taint_exempt(tool_name: &str) -> bool {
+    matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "file_read" | "read_file" | "search_files" | "load_skill" | "tool_search"
+    )
+}
+
+fn evaluate_auto_approve_mode_before_intent_gate(
+    force_ask: bool,
+    was_repaired: bool,
+    is_tainted: bool,
+    is_turbo_active: bool,
+    rule_override: Option<bool>,
+    tool_name: &str,
+) -> Option<&'static str> {
+    if force_ask || was_repaired {
+        return None;
+    }
+    if is_tainted {
+        return if is_turbo_active && is_local_readonly_taint_exempt(tool_name) {
+            Some("turbo")
+        } else {
+            None
+        };
+    }
+    if rule_override == Some(true) {
+        Some("allow_rule")
+    } else if is_turbo_active {
+        Some("turbo")
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5489,5 +5531,55 @@ allowed_paths = ["{ws_escaped}"]
             synthesize_lead_reply_after_handoffs("ask forge", broken_tool_leak, &[&c1]),
             Some("Forge: Ready!".to_string())
         );
+    }
+
+    #[test]
+    fn turbo_taint_allows_only_local_readonly_tools_when_not_repaired_or_forced() {
+        // (a) The 4 local read-only tools auto-approve under active Turbo when tainted.
+        for tool in ["file_read", "read_file", "search_files", "load_skill", "tool_search"] {
+            assert_eq!(
+                evaluate_auto_approve_mode_before_intent_gate(false, false, true, true, None, tool),
+                Some("turbo"),
+                "expected Turbo auto-approve for tainted local read-only tool '{tool}'"
+            );
+            // Non-Turbo modes still stay at Ask when tainted.
+            assert_eq!(
+                evaluate_auto_approve_mode_before_intent_gate(false, false, true, false, Some(true), tool),
+                None,
+                "expected Ask for tainted '{tool}' outside Turbo (even with allow_rule)"
+            );
+        }
+
+        // (b) External, handoff, write, and shell tools stay at Ask when tainted under Turbo.
+        for tool in [
+            "web_fetch",
+            "web_search",
+            "browser_control",
+            "handoff",
+            "file_write",
+            "file_edit",
+            "shell",
+            "python",
+        ] {
+            assert_eq!(
+                evaluate_auto_approve_mode_before_intent_gate(false, false, true, true, None, tool),
+                None,
+                "expected Ask for tainted '{tool}' even under Turbo"
+            );
+        }
+
+        // (c) was_repaired=true or force_ask=true still forces Ask even for the 4 local tools.
+        for tool in ["file_read", "search_files", "load_skill", "tool_search"] {
+            assert_eq!(
+                evaluate_auto_approve_mode_before_intent_gate(false, true, true, true, None, tool),
+                None,
+                "expected Ask when was_repaired=true for '{tool}'"
+            );
+            assert_eq!(
+                evaluate_auto_approve_mode_before_intent_gate(true, false, true, true, None, tool),
+                None,
+                "expected Ask when force_ask=true for '{tool}'"
+            );
+        }
     }
 }
