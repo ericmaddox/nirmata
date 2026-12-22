@@ -4,6 +4,7 @@
 use std::net::{IpAddr, Ipv6Addr, SocketAddr};
 use std::str::FromStr;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
 use reqwest::Method;
@@ -24,6 +25,8 @@ use crate::vault::SecretVault;
 const MAX_HEADER_BYTES: usize = 64 * 1024;
 /// Maximum permitted HTTP request body size (16 MiB).
 const MAX_BODY_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum total time permitted to read an incoming HTTP request header block.
+const HTTP_HEAD_READ_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Structured JSON error payload returned by the proxy on denied or malformed requests.
 #[derive(Debug, Serialize)]
@@ -409,7 +412,9 @@ async fn handle_connection(
     vault: Arc<SecretVault>,
     rate_limiter: Arc<EgressRateLimiter>,
 ) -> Result<(), EgressError> {
-    let Some((head_bytes, leftover)) = read_http_head(&mut stream).await? else {
+    let Some((head_bytes, leftover)) =
+        read_http_head_with_timeout(&mut stream, HTTP_HEAD_READ_TIMEOUT).await?
+    else {
         return Ok(());
     };
 
@@ -951,7 +956,56 @@ async fn handle_http_forward(
     let status = resp.status();
     let reason = status.canonical_reason().unwrap_or("OK");
     let resp_headers = resp.headers().clone();
-    let resp_body = resp.bytes().await.unwrap_or_default();
+    let resp_body = match read_upstream_response_bounded(resp, MAX_BODY_BYTES).await {
+        Ok(body) => body,
+        Err(UpstreamBodyError::TooLarge { limit }) => {
+            let msg = format!(
+                "upstream response body exceeded the {limit} byte ({} MiB) limit",
+                limit / (1024 * 1024)
+            );
+            warn!(
+                decision = "deny",
+                error = "upstream_response_too_large",
+                target_host = %target_host,
+                target_port = ?target_port,
+                limit_bytes = limit,
+                "egress proxy rejected oversized upstream response"
+            );
+            write_json_error(
+                &mut client_stream,
+                502,
+                "Bad Gateway",
+                "upstream_response_too_large",
+                msg,
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+        Err(UpstreamBodyError::ReadFailed(err)) => {
+            let msg = format!("failed to read upstream response body: {err}");
+            warn!(
+                decision = "deny",
+                error = "upstream_response_read_failed",
+                target_host = %target_host,
+                target_port = ?target_port,
+                reason = %err,
+                "egress proxy failed while reading upstream response body"
+            );
+            write_json_error(
+                &mut client_stream,
+                502,
+                "Bad Gateway",
+                "upstream_response_read_failed",
+                msg,
+                Some(&target_host),
+                target_port,
+            )
+            .await?;
+            return Ok(());
+        }
+    };
 
     let mut response_head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
     for (name, value) in &resp_headers {
@@ -960,6 +1014,7 @@ async fn handle_http_forward(
             || key.eq_ignore_ascii_case("connection")
             || key.eq_ignore_ascii_case("keep-alive")
             || key.eq_ignore_ascii_case("content-length")
+            || key.eq_ignore_ascii_case("content-encoding")
         {
             continue;
         }
@@ -977,6 +1032,50 @@ async fn handle_http_forward(
     client_stream.flush().await?;
 
     Ok(())
+}
+
+enum UpstreamBodyError {
+    TooLarge { limit: usize },
+    ReadFailed(String),
+}
+
+async fn read_upstream_response_bounded(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<Vec<u8>, UpstreamBodyError> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(UpstreamBodyError::TooLarge { limit: max_bytes });
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| UpstreamBodyError::ReadFailed(e.to_string()))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(UpstreamBodyError::TooLarge { limit: max_bytes });
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
+async fn read_http_head_with_timeout(
+    stream: &mut TcpStream,
+    timeout: Duration,
+) -> Result<Option<(Vec<u8>, Vec<u8>)>, EgressError> {
+    match tokio::time::timeout(timeout, read_http_head(stream)).await {
+        Ok(res) => res,
+        Err(_) => {
+            debug!(
+                timeout_ms = timeout.as_millis() as u64,
+                "egress proxy timed out reading HTTP request headers"
+            );
+            Ok(None)
+        }
+    }
 }
 
 async fn read_http_head(stream: &mut TcpStream) -> Result<Option<(Vec<u8>, Vec<u8>)>, EgressError> {
@@ -2015,5 +2114,123 @@ mod tests {
         );
 
         target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_response_over_cap_returns_502_not_silent_200() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let target_handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let oversized_len = MAX_BODY_BYTES + 1;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n"
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut remaining = oversized_len;
+            while remaining > 0 {
+                let to_write = remaining.min(chunk.len());
+                if sock.write_all(&chunk[..to_write]).await.is_err() {
+                    break;
+                }
+                remaining -= to_write;
+            }
+        });
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", target_addr.port())]).unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        let proxy_req = format!(
+            "GET http://127.0.0.1:{}/huge HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let proxy_resp = send_raw_http(proxy.local_addr(), &proxy_req).await;
+        assert!(
+            proxy_resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "expected 502 Bad Gateway, got: {proxy_resp}"
+        );
+        assert!(
+            proxy_resp.contains("upstream_response_too_large"),
+            "expected upstream_response_too_large error code, got: {proxy_resp}"
+        );
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_mid_body_read_error_returns_502_not_silent_200() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let target_handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let head = "HTTP/1.1 200 OK\r\nContent-Length: 1000\r\nConnection: close\r\n\r\npartial";
+            let _ = sock.write_all(head.as_bytes()).await;
+            // Drop socket abruptly before sending remaining 993 bytes.
+            drop(sock);
+        });
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", target_addr.port())]).unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        let proxy_req = format!(
+            "GET http://127.0.0.1:{}/truncated HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let proxy_resp = send_raw_http(proxy.local_addr(), &proxy_req).await;
+        assert!(
+            proxy_resp.starts_with("HTTP/1.1 502 Bad Gateway\r\n"),
+            "expected 502 Bad Gateway, got: {proxy_resp}"
+        );
+        assert!(
+            proxy_resp.contains("upstream_response_read_failed"),
+            "expected upstream_response_read_failed error code, got: {proxy_resp}"
+        );
+
+        target_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn read_http_head_with_timeout_stops_slowloris_drip() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let client_handle = tokio::spawn(async move {
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            for _ in 0..20 {
+                if client.write_all(b"G").await.is_err() {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+        });
+
+        let (mut server_stream, _) = listener.accept().await.unwrap();
+        let started = tokio::time::Instant::now();
+        let res = read_http_head_with_timeout(&mut server_stream, Duration::from_millis(120)).await;
+        let elapsed = started.elapsed();
+
+        assert!(
+            matches!(res, Ok(None)),
+            "expected Ok(None) on head timeout, got: {res:?}"
+        );
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "timeout must be total (not reset per chunk), elapsed={elapsed:?}"
+        );
+
+        client_handle.abort();
     }
 }
