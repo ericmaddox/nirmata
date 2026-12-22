@@ -125,12 +125,17 @@ async fn action_handoff_nudges_once_strips_extracted_json_and_verifies_on_recove
     let (coord_dir, forge_dir, forge_ws) = setup_lead_and_worker(tmp.path());
 
     // Scripted sequence:
-    // 1. Coordinator emits bare JSON handoff in content (must be stripped from msg.content!).
-    // 2. Forge skips calling file_write and returns premature JSON/prose -> triggers one-shot nudge.
-    // 3. Forge responds to nudge by calling file_write -> succeeds under delegated Turbo.
-    // 4. Forge summarizes completion.
-    // 5. Coordinator summarizes to user.
+    // 1. Coordinator emits bare JSON handoff in content -> content-repaired- suppressed & nudged once.
+    // 2. Coordinator retries with bare JSON handoff again -> falls through to WaitingApproval under Turbo
+    //    (stripped from msg.content!).
+    // 3. Forge skips calling file_write and returns premature JSON/prose -> triggers one-shot nudge.
+    // 4. Forge responds to nudge by calling file_write -> succeeds under delegated Turbo.
+    // 5. Forge summarizes completion.
+    // 6. Coordinator summarizes to user.
     let mock = Arc::new(MockModelClient::new(vec![
+        ScriptedResponse::text(
+            r#"{"to_bot":"forge","assignment":"Write hello.py","allowed_paths":["."],"tool_scope":["file_write"]}"#,
+        ),
         ScriptedResponse::text(
             r#"{"to_bot":"forge","assignment":"Write hello.py","allowed_paths":["."],"tool_scope":["file_write"]}"#,
         ),
