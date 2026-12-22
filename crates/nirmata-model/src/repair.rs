@@ -92,7 +92,7 @@ pub const CONTENT_REPAIRED_CALL_PREFIX: &str = "content-repaired-";
 
 /// Prefix used on synthetic [`crate::types::ToolCall`] IDs extracted from `message.content`
 /// when the JSON is already structurally valid (only optional whitespace / markdown fence)
-/// and targets a safe read-only tool (`file_read` or `load_skill`).
+/// and targets a clean-extraction allowlisted tool (`file_read`, `load_skill`, `search_files`, `tool_search`, `handoff`, or `web_search`).
 /// Policy still enforces allowed-path containment and tainted-session escalation.
 pub const CONTENT_EXTRACTED_CALL_PREFIX: &str = "content-extracted-";
 
@@ -164,7 +164,12 @@ pub fn extract_content_tool_call(
             && args_already_object
             && matches!(
                 name,
-                "file_read" | "load_skill" | "search_files" | "tool_search" | "handoff"
+                "file_read"
+                    | "load_skill"
+                    | "search_files"
+                    | "tool_search"
+                    | "handoff"
+                    | "web_search"
             )
         {
             CONTENT_EXTRACTED_CALL_PREFIX
@@ -644,6 +649,39 @@ mod tests {
 
         // Plain prose without a tool call returns None.
         assert!(extract_content_tool_call("The README summarizes Nirmata.", &registered).is_none());
+    }
+
+    #[test]
+    fn web_search_clean_extraction_vs_prose_mutated_and_bare_handoff() {
+        let registered = vec![
+            "web_search".to_string(),
+            "handoff".to_string(),
+            "file_read".to_string(),
+        ];
+
+        // (a) Pure JSON and fenced web_search -> content-extracted-
+        let pure_ws = r#"{"name": "web_search", "arguments": {"query": "rust async"}}"#;
+        let tc_pure = extract_content_tool_call(pure_ws, &registered).expect("extract pure ws");
+        assert!(tc_pure.id.starts_with(CONTENT_EXTRACTED_CALL_PREFIX));
+        assert_eq!(tc_pure.function.name, "web_search");
+
+        let fenced_ws = "```json\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"rust async\"}}\n```";
+        let tc_fenced = extract_content_tool_call(fenced_ws, &registered).expect("extract fenced ws");
+        assert!(tc_fenced.id.starts_with(CONTENT_EXTRACTED_CALL_PREFIX));
+
+        // (b) Prose-wrapped JSON -> still content-repaired-
+        let prose_ws = "Searching now:\n```json\n{\"name\": \"web_search\", \"arguments\": {\"query\": \"rust async\"}}\n```";
+        let tc_prose = extract_content_tool_call(prose_ws, &registered).expect("extract prose ws");
+        assert!(tc_prose.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+
+        // (c) Mutated / trailing-comma JSON and bare handoff -> still content-repaired-
+        let trailing_comma = r#"{"name": "web_search", "arguments": {"query": "rust async",}}"#;
+        let tc_tc = extract_content_tool_call(trailing_comma, &registered).expect("extract trailing comma ws");
+        assert!(tc_tc.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
+
+        let bare_handoff = r#"{"to_bot": "scout", "assignment": "Check docs"}"#;
+        let tc_bare = extract_content_tool_call(bare_handoff, &registered).expect("extract bare handoff");
+        assert!(tc_bare.id.starts_with(CONTENT_REPAIRED_CALL_PREFIX));
     }
 
     #[test]
