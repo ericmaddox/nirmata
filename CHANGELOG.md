@@ -2,6 +2,13 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.4] - 2026-12-22
+
+### Fixed
+- **Clean content-extraction allowlist & UI toggle (`#66`):** Add `"web_search"` to `CONTENT_EXTRACTED_CALL_PREFIX` so structurally valid pure-JSON or fenced `web_search` calls emitted in `message.content` are no longer mislabeled `Repaired` or forced to `Ask` under Turbo (prose-wrapped, mutated-argument, and bare handoff calls remain `content-repaired-`). Align `CenterChat` `Ask`/`Auto` active checks with `approvalMode`.
+- **DuckDuckGo challenge/empty diagnostics & Scout fallback (`#67`):** Keep the honest `NirmataBot/0.1` `User-Agent`, detect HTTP `202`/non-2xx responses, empty bodies, bot/CAPTCHA challenge markers, and silent HTTP `200` pages with zero parseable results, returning `success: false` with structured diagnostic JSON instead of silent `[]`. Add a retry-once-then-`browser_control`/report-block rule to `bots/scout/skills/research-verification.md`.
+- **Turbo taint read-only local exception (`#68`, `#69`):** Under active non-overnight `Turbo` mode (when `!force_ask && !was_repaired`), allow local no-network, no-write read-only tools (`file_read`/`read_file`, `search_files`, `load_skill`, `tool_search`) on tainted sessions while keeping workspace path bounds enforced and keeping `web_fetch`, `web_search`, `browser_control`, `handoff`, write, and shell tools strictly at `Ask`. Documented in `README.md`.
+
 ## [1.2.3] - 2026-12-21
 
 ### Fixed
