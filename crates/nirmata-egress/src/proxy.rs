@@ -1010,11 +1010,13 @@ async fn handle_http_forward(
     let mut response_head = format!("HTTP/1.1 {} {}\r\n", status.as_u16(), reason);
     for (name, value) in &resp_headers {
         let key = name.as_str();
+        // Do NOT strip `content-encoding`: workspace reqwest has no decompression feature
+        // enabled, so `resp.chunk()` forwards the raw encoded bytes byte-identical while
+        // `Content-Length` is recomputed below.
         if key.eq_ignore_ascii_case("transfer-encoding")
             || key.eq_ignore_ascii_case("connection")
             || key.eq_ignore_ascii_case("keep-alive")
             || key.eq_ignore_ascii_case("content-length")
-            || key.eq_ignore_ascii_case("content-encoding")
         {
             continue;
         }
@@ -2232,5 +2234,71 @@ mod tests {
         );
 
         client_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn upstream_gzip_response_preserves_content_encoding_and_raw_bytes() {
+        // Minimal valid gzip member (empty payload or "hello"):
+        // Generated via standard RFC 1952 gzip bytes for "hello".
+        let gzip_bytes: Vec<u8> = vec![
+            0x1f, 0x8b, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x03,
+            0xcb, 0x48, 0xcd, 0xc9, 0xc9, 0x07, 0x00, 0x86, 0xa6, 0x10,
+            0x36, 0x05, 0x00, 0x00, 0x00,
+        ];
+        let body_for_server = gzip_bytes.clone();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = listener.local_addr().unwrap();
+        let target_handle = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let head = format!(
+                "HTTP/1.1 200 OK\r\nContent-Encoding: gzip\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body_for_server.len()
+            );
+            let _ = sock.write_all(head.as_bytes()).await;
+            let _ = sock.write_all(&body_for_server).await;
+        });
+
+        let allowlist =
+            HostAllowlist::new(&[format!("127.0.0.1:{}", target_addr.port())]).unwrap();
+        let proxy = EgressProxy::start(allowlist, SecretVault::new())
+            .await
+            .unwrap();
+
+        let proxy_req = format!(
+            "GET http://127.0.0.1:{}/gz HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAccept-Encoding: gzip\r\n\r\n",
+            target_addr.port(),
+            target_addr.port()
+        );
+        let mut client = TcpStream::connect(proxy.local_addr()).await.unwrap();
+        client.write_all(proxy_req.as_bytes()).await.unwrap();
+        let mut raw_resp = Vec::new();
+        client.read_to_end(&mut raw_resp).await.unwrap();
+
+        let sep = b"\r\n\r\n";
+        let split_pos = raw_resp
+            .windows(sep.len())
+            .position(|w| w == sep)
+            .expect("HTTP header separator");
+        let head_str = std::str::from_utf8(&raw_resp[..split_pos]).unwrap();
+        let body = &raw_resp[split_pos + sep.len()..];
+
+        assert!(
+            head_str.starts_with("HTTP/1.1 200 OK\r\n"),
+            "unexpected status line: {head_str}"
+        );
+        assert!(
+            head_str.to_ascii_lowercase().contains("content-encoding: gzip"),
+            "expected Content-Encoding: gzip to be preserved, got:\n{head_str}"
+        );
+        assert_eq!(
+            body,
+            gzip_bytes.as_slice(),
+            "expected exact raw gzip bytes to be preserved"
+        );
+
+        target_handle.abort();
     }
 }
