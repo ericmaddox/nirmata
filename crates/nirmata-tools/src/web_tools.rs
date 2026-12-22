@@ -604,15 +604,11 @@ impl Tool for WebSearchTool {
 
         let resp = egress.fetch("GET", &search_url, &headers, None).await?;
         let html = String::from_utf8_lossy(&resp.body);
-        let results = parse_duckduckgo_html(&html, max_results);
-
-        let json_payload = serde_json::to_string_pretty(&results).map_err(|e| {
-            ToolError::ExecutionFailed(format!("failed to serialize web_search results: {e}"))
-        })?;
-        let framed = wrap_untrusted_web(&search_url, &json_payload);
+        let (success, payload) = evaluate_duckduckgo_response(resp.status, &html, max_results)?;
+        let framed = wrap_untrusted_web(&search_url, &payload);
 
         Ok(ToolOutput {
-            success: (200..400).contains(&resp.status),
+            success,
             output: framed,
             exit_code: None,
             changed_files: Vec::new(),
@@ -620,6 +616,88 @@ impl Tool for WebSearchTool {
             screenshot_base64: None,
         })
     }
+}
+
+fn is_ddg_challenge_page(html: &str) -> bool {
+    let lower = html.to_ascii_lowercase();
+    lower.contains("anomaly-modal")
+        || lower.contains("challenge-form")
+        || lower.contains("cc=botnet")
+        || lower.contains("unusual traffic")
+        || lower.contains("bots use duckduckgo too")
+        || lower.contains("select all squares containing")
+        || (lower.contains("captcha") && !lower.contains("result__a"))
+}
+
+fn evaluate_duckduckgo_response(
+    status: u16,
+    html: &str,
+    max_results: usize,
+) -> Result<(bool, String), ToolError> {
+    let is_ok_status = (200..300).contains(&status) && status != 202;
+    if !is_ok_status {
+        let challenge = is_ddg_challenge_page(html);
+        let reason = if status == 202 || challenge {
+            "search_challenge_or_blocked"
+        } else {
+            "search_http_error"
+        };
+        let payload = serde_json::to_string_pretty(&json!({
+            "error": reason,
+            "http_status": status,
+            "body_bytes": html.len(),
+            "message": format!(
+                "DuckDuckGo search returned HTTP {status}{} ({} bytes). Retry once with a shorter/broader query, fall back to browser_control, or report the search block explicitly.",
+                if challenge { " (bot challenge detected)" } else { "" },
+                html.len()
+            ),
+            "results": [],
+        }))
+        .map_err(|e| ToolError::ExecutionFailed(format!("failed to serialize web_search error: {e}")))?;
+        return Ok((false, payload));
+    }
+
+    if html.trim().is_empty() {
+        let payload = serde_json::to_string_pretty(&json!({
+            "error": "search_empty_body",
+            "http_status": status,
+            "body_bytes": 0,
+            "message": "DuckDuckGo returned an empty HTTP 200 body. Retry once with a shorter/broader query, fall back to browser_control, or report the search block explicitly.",
+            "results": [],
+        }))
+        .map_err(|e| ToolError::ExecutionFailed(format!("failed to serialize web_search error: {e}")))?;
+        return Ok((false, payload));
+    }
+
+    if is_ddg_challenge_page(html) {
+        let payload = serde_json::to_string_pretty(&json!({
+            "error": "search_challenge_or_blocked",
+            "http_status": status,
+            "body_bytes": html.len(),
+            "message": "DuckDuckGo returned a bot/CAPTCHA challenge page instead of search results. Retry once with a shorter/broader query, fall back to browser_control, or report the search block explicitly.",
+            "results": [],
+        }))
+        .map_err(|e| ToolError::ExecutionFailed(format!("failed to serialize web_search error: {e}")))?;
+        return Ok((false, payload));
+    }
+
+    let results = parse_duckduckgo_html(html, max_results);
+    if results.is_empty() {
+        let payload = serde_json::to_string_pretty(&json!({
+            "error": "search_no_results",
+            "http_status": status,
+            "body_bytes": html.len(),
+            "message": "DuckDuckGo returned HTTP 200 with zero parseable results (possible markup change, bot block, or overly narrow query). Retry once with a shorter/broader query, fall back to browser_control, or report the empty response explicitly.",
+            "results": [],
+        }))
+        .map_err(|e| ToolError::ExecutionFailed(format!("failed to serialize web_search error: {e}")))?;
+        return Ok((false, payload));
+    }
+
+    let json_payload = serde_json::to_string_pretty(&results).map_err(|e| {
+        ToolError::ExecutionFailed(format!("failed to serialize web_search results: {e}"))
+    })?;
+    Ok((true, json_payload))
 }
 
 fn extract_search_args(proposal: &ToolProposal) -> Result<(String, usize), ToolError> {
@@ -1136,5 +1214,42 @@ mod tests {
         assert_eq!(parsed[1].url, "https://rust-lang.org/");
 
         server.await.unwrap();
+    }
+
+    #[test]
+    fn ddg_response_flags_challenge_empty_body_and_non_2xx() {
+        // Challenge HTML with HTTP 200 -> success=false, search_challenge_or_blocked
+        let challenge_html = r#"<html><body><div class="anomaly-modal">Please solve the captcha (cc=botnet)</div></body></html>"#;
+        let (ok, payload) = evaluate_duckduckgo_response(200, challenge_html, 5).unwrap();
+        assert!(!ok);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"], "search_challenge_or_blocked");
+        assert_eq!(v["http_status"], 200);
+
+        // Empty body with HTTP 200 -> success=false, search_empty_body
+        let (ok, payload) = evaluate_duckduckgo_response(200, "   \n\t ", 5).unwrap();
+        assert!(!ok);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"], "search_empty_body");
+
+        // HTTP 202 (bot throttle/accepted challenge) -> success=false
+        let (ok, payload) = evaluate_duckduckgo_response(202, "<html></html>", 5).unwrap();
+        assert!(!ok);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"], "search_challenge_or_blocked");
+        assert_eq!(v["http_status"], 202);
+
+        // HTTP 403 -> success=false, search_http_error
+        let (ok, payload) = evaluate_duckduckgo_response(403, "Forbidden", 5).unwrap();
+        assert!(!ok);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"], "search_http_error");
+        assert_eq!(v["http_status"], 403);
+
+        // HTTP 200 with zero parseable results -> success=false, search_no_results
+        let (ok, payload) = evaluate_duckduckgo_response(200, "<html><body><p>Nothing here</p></body></html>", 5).unwrap();
+        assert!(!ok);
+        let v: serde_json::Value = serde_json::from_str(&payload).unwrap();
+        assert_eq!(v["error"], "search_no_results");
     }
 }
