@@ -1108,8 +1108,9 @@ pub fn serve_with_listener(
                 tokio::select! {
                     () = tokio::time::sleep(wait) => {}
                     () = scheduler_state.scheduler.notified() => {
-                        // Preserve the prior 1s floor before ticking newly created schedules.
-                        tokio::time::sleep(MIN_SCHEDULER_SLEEP).await;
+                        // Loop back to recompute `duration_until_next_due` (clamped to
+                        // MIN_SCHEDULER_SLEEP) instead of falling through to `tick_due`.
+                        continue;
                     }
                 }
                 if scheduler_state.is_global_killed() {

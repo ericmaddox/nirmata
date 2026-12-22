@@ -181,6 +181,12 @@ impl BotSchedule {
                 "schedule interval_secs must be >= 1".to_string(),
             ));
         }
+        if self.interval_secs > i64::MAX as u64 {
+            return Err(DaemonError::InvalidRequest(format!(
+                "schedule interval_secs must be <= {}",
+                i64::MAX
+            )));
+        }
         if self.max_consecutive_failures == 0 {
             return Err(DaemonError::InvalidRequest(
                 "schedule max_consecutive_failures must be >= 1".to_string(),
@@ -974,6 +980,59 @@ allowed_paths = ["{ws_escaped}"]
         assert_eq!(
             scheduler.duration_until_next_due(now, cap),
             std::time::Duration::from_secs(12)
+        );
+    }
+
+    #[test]
+    fn add_schedule_rejects_oversized_interval_secs() {
+        let scheduler = Scheduler::new();
+        let sched = BotSchedule {
+            id: "huge-interval".to_string(),
+            bot_id: "bot-1".to_string(),
+            interval_secs: (i64::MAX as u64) + 1,
+            cron_expr: None,
+            prompt: "ping".to_string(),
+            enabled: true,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+            auto_paused: false,
+            last_run_utc: None,
+            trigger: ScheduleTrigger::Cron,
+            webhook_secret_sha256: None,
+            run_history: Vec::new(),
+        };
+        let err = scheduler.add_schedule(sched).unwrap_err();
+        assert!(
+            err.to_string().contains("interval_secs must be <="),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn already_due_schedule_reports_zero_wait_until_due() {
+        let scheduler = Scheduler::new();
+        let now = Utc::now();
+        let cap = std::time::Duration::from_secs(30);
+        let sched = BotSchedule {
+            id: "due-now".to_string(),
+            bot_id: "bot-1".to_string(),
+            interval_secs: 3600,
+            cron_expr: None,
+            prompt: "run immediately".to_string(),
+            enabled: true,
+            consecutive_failures: 0,
+            max_consecutive_failures: 3,
+            auto_paused: false,
+            last_run_utc: None,
+            trigger: ScheduleTrigger::Cron,
+            webhook_secret_sha256: None,
+            run_history: Vec::new(),
+        };
+        assert!(sched.is_due(now));
+        scheduler.add_schedule(sched).unwrap();
+        assert_eq!(
+            scheduler.duration_until_next_due(now, cap),
+            std::time::Duration::ZERO
         );
     }
 }
