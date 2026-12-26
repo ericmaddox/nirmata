@@ -2,6 +2,12 @@
 
 All notable changes to Nirmata are documented in this file.
 
+## [1.2.6] - 2026-12-26
+
+### Performance & Reliability
+- **RAM-Aware Ollama `num_ctx` Clamping & Batched `token_delta` Streaming (`#73`):** Automatically caps Ollama's `num_ctx` by detected host physical RAM (`8,192` on ≤10 GiB machines, `16,384` on ≤18 GiB, uncapped above or if undetectable; overridable via `NIRMATA_OLLAMA_MAX_CTX`, never affecting cloud providers) so starter configs no longer reserve multi-GB KV caches on 8–16 GB laptops. Added `TokenDeltaBatcher` in the desktop UI to coalesce incoming WebSocket `token_delta` chunks into a single React state flush every 50 ms (~20 Hz), with immediate clearing on `done`, `chat_message_added`, kill switch, and unmount.
+- **Rust 1.101 Clippy Compatibility (`#73`):** Replaced `or_else` with `or` in `crates/nirmata-cli/src/bench.rs` to satisfy Rust 1.101's `clippy::unnecessary_lazy_evaluations` lint.
+
 ## [1.2.5] - 2026-12-22
 
 ### Fixed
