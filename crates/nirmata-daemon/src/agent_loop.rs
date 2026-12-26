@@ -905,22 +905,29 @@ async fn drive_agent_loop(
             }
 
             // Recompute context budget from configured max_context_tokens every turn (clamped down
-            // for Ollama when /api/show reports a smaller window, restored when switching to a
-            // larger model or non-Ollama provider) so compaction fires before silent truncation
-            // without permanently locking the budget downward.
+            // for Ollama when /api/show reports a smaller window or when host RAM is constrained,
+            // restored when switching to a larger model or non-Ollama provider) so compaction
+            // fires before silent truncation without permanently locking the budget downward.
             let configured_max_ctx = bot.folder.config.model.max_context_tokens;
-            let (target_budget_ctx, effective_num_ctx) = resolve_turn_context_budget(
+            let host_ram_cap_ctx = if bot.folder.config.model.provider == ProviderKind::Ollama {
+                detected_ollama_ram_cap_ctx()
+            } else {
+                None
+            };
+            let (target_budget_ctx, effective_num_ctx) = resolve_turn_context_budget_with_ram(
                 bot.folder.config.model.provider,
                 configured_max_ctx,
                 ollama_model_ctx,
+                host_ram_cap_ctx,
             );
             if target_budget_ctx != bot.context_budget.max_context_tokens {
                 tracing::info!(
                     bot_id = %bot_id,
                     previous_max_ctx = bot.context_budget.max_context_tokens,
                     configured_max_ctx = configured_max_ctx,
+                    host_ram_cap_ctx = ?host_ram_cap_ctx,
                     effective_max_ctx = target_budget_ctx,
-                    "updating bot context budget for active model window"
+                    "updating bot context budget for active model window (override via NIRMATA_OLLAMA_MAX_CTX)"
                 );
                 bot.context_budget.max_context_tokens = target_budget_ctx;
                 bot.workbench.max_context_tokens = target_budget_ctx;
@@ -4759,18 +4766,68 @@ fn resolve_handoff_allowed_path(workspace_root: &Path, raw: &str) -> PathBuf {
     workspace_root.join(pb)
 }
 
+/// Computes a safe Ollama `num_ctx` upper bound based on host physical RAM (in GiB)
+/// so starter configs (`max_context_tokens = 131072`) do not reserve multi-GB KV caches
+/// and trigger swap thrashing on 8–16 GB laptops.
+///
+/// Operators may override the automatic RAM cap with `NIRMATA_OLLAMA_MAX_CTX` (minimum 1024).
+fn ram_capped_ollama_ctx(host_ram_gb: f64, env_override: Option<usize>) -> Option<usize> {
+    if let Some(override_ctx) = env_override {
+        if override_ctx >= 1024 {
+            return Some(override_ctx);
+        }
+    }
+    if host_ram_gb <= 0.0 {
+        None
+    } else if host_ram_gb <= 10.0 {
+        // 8 GB class machines: cap KV cache to 8K tokens to avoid OS swap thrashing.
+        Some(8_192)
+    } else if host_ram_gb <= 18.0 {
+        // 16 GB class machines: cap KV cache to 16K tokens.
+        Some(16_384)
+    } else {
+        // 24 GB+ machines: rely on bot.toml and Ollama /api/show window.
+        None
+    }
+}
+
+/// Returns the cached host-RAM Ollama `num_ctx` cap (re-reading `NIRMATA_OLLAMA_MAX_CTX` if set).
+#[must_use]
+pub fn detected_ollama_ram_cap_ctx() -> Option<usize> {
+    static HOST_RAM_GB: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let ram_gb = *HOST_RAM_GB.get_or_init(crate::onboarding::total_ram_gb);
+    let env_override = std::env::var("NIRMATA_OLLAMA_MAX_CTX")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok());
+    ram_capped_ollama_ctx(ram_gb, env_override)
+}
+
+fn resolve_turn_context_budget_with_ram(
+    provider: ProviderKind,
+    configured_max_ctx: usize,
+    ollama_reported_ctx: Option<usize>,
+    host_ram_cap_ctx: Option<usize>,
+) -> (usize, Option<usize>) {
+    if provider == ProviderKind::Ollama {
+        let model_clamped =
+            nirmata_model::ollama::clamp_context_window(configured_max_ctx, ollama_reported_ctx);
+        let clamped = match host_ram_cap_ctx {
+            Some(cap) if cap > 0 => model_clamped.min(cap),
+            _ => model_clamped,
+        };
+        (clamped, Some(clamped))
+    } else {
+        (configured_max_ctx, None)
+    }
+}
+
+#[cfg(test)]
 fn resolve_turn_context_budget(
     provider: ProviderKind,
     configured_max_ctx: usize,
     ollama_reported_ctx: Option<usize>,
 ) -> (usize, Option<usize>) {
-    if provider == ProviderKind::Ollama {
-        let clamped =
-            nirmata_model::ollama::clamp_context_window(configured_max_ctx, ollama_reported_ctx);
-        (clamped, Some(clamped))
-    } else {
-        (configured_max_ctx, None)
-    }
+    resolve_turn_context_budget_with_ram(provider, configured_max_ctx, ollama_reported_ctx, None)
 }
 
 fn is_local_readonly_taint_exempt(tool_name: &str) -> bool {
@@ -5482,6 +5539,75 @@ allowed_paths = ["{ws_escaped}"]
             resolve_turn_context_budget(ProviderKind::OpenAi, 64_000, Some(8_192));
         assert_eq!(cloud_budget, 64_000);
         assert_eq!(cloud_num_ctx, None);
+    }
+
+    #[test]
+    fn ram_aware_ollama_ctx_clamps_on_8gb_and_16gb_and_respects_override_and_cloud() {
+        // 8 GB host caps 131K/32K Ollama window to 8K.
+        let cap_8gb = ram_capped_ollama_ctx(8.0, None);
+        assert_eq!(cap_8gb, Some(8_192));
+        assert_eq!(
+            resolve_turn_context_budget_with_ram(
+                ProviderKind::Ollama,
+                131_072,
+                Some(32_768),
+                cap_8gb
+            ),
+            (8_192, Some(8_192))
+        );
+
+        // 16 GB host caps 131K/32K Ollama window to 16K.
+        let cap_16gb = ram_capped_ollama_ctx(16.0, None);
+        assert_eq!(cap_16gb, Some(16_384));
+        assert_eq!(
+            resolve_turn_context_budget_with_ram(
+                ProviderKind::Ollama,
+                131_072,
+                Some(32_768),
+                cap_16gb
+            ),
+            (16_384, Some(16_384))
+        );
+
+        // 32 GB host applies no RAM cap (keeps model's 32K).
+        let cap_32gb = ram_capped_ollama_ctx(32.0, None);
+        assert_eq!(cap_32gb, None);
+        assert_eq!(
+            resolve_turn_context_budget_with_ram(
+                ProviderKind::Ollama,
+                131_072,
+                Some(32_768),
+                cap_32gb
+            ),
+            (32_768, Some(32_768))
+        );
+
+        // Unknown RAM (0.0) does not guess or clamp.
+        assert_eq!(ram_capped_ollama_ctx(0.0, None), None);
+
+        // Explicit NIRMATA_OLLAMA_MAX_CTX override wins over automatic 8 GB cap.
+        let override_cap = ram_capped_ollama_ctx(8.0, Some(12_288));
+        assert_eq!(override_cap, Some(12_288));
+        assert_eq!(
+            resolve_turn_context_budget_with_ram(
+                ProviderKind::Ollama,
+                131_072,
+                Some(32_768),
+                override_cap
+            ),
+            (12_288, Some(12_288))
+        );
+
+        // Cloud providers are never clamped by host RAM.
+        assert_eq!(
+            resolve_turn_context_budget_with_ram(
+                ProviderKind::OpenAi,
+                131_072,
+                Some(32_768),
+                cap_8gb
+            ),
+            (131_072, None)
+        );
     }
 
     #[test]

@@ -148,13 +148,13 @@ pub async fn bench_context(endpoint: &str, model: &str, sizes: &[usize]) -> Cont
         match client.chat(&req).await {
             Ok(resp) => {
                 let elapsed_ms = start.elapsed().as_millis() as u64;
-                let tps = resp.tokens_per_sec.or_else(|| {
+                let tps = resp.tokens_per_sec.or(
                     if elapsed_ms > 0 && resp.usage.completion_tokens > 0 {
                         Some((resp.usage.completion_tokens as f64) / (elapsed_ms as f64 / 1000.0))
                     } else {
                         None
-                    }
-                });
+                    },
+                );
                 probes.push(ContextProbeResult {
                     target_tokens,
                     prompt_chars,

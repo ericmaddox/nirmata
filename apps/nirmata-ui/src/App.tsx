@@ -6,6 +6,7 @@ import {
   normalizeBaseUrl,
   setDaemonToken,
 } from "./api";
+import { TokenDeltaBatcher } from "./tokenBatcher";
 import { CenterChat } from "./components/CenterChat";
 import { LeftRoster } from "./components/LeftRoster";
 import { RightWorkbench } from "./components/RightWorkbench";
@@ -118,6 +119,24 @@ export function App() {
 
   const refreshInFlightRef = useRef<Promise<void> | null>(null);
   const hasBootstrappedRef = useRef(false);
+  const tokenBatcherRef = useRef<TokenDeltaBatcher | null>(null);
+  if (tokenBatcherRef.current === null) {
+    tokenBatcherRef.current = new TokenDeltaBatcher((batch) => {
+      setStreamingReplies((prev) => {
+        const next = { ...prev };
+        for (const [botId, chunk] of Object.entries(batch)) {
+          next[botId] = (next[botId] ?? "") + chunk;
+        }
+        return next;
+      });
+    }, 50);
+  }
+  useEffect(() => {
+    const batcher = tokenBatcherRef.current;
+    return () => {
+      batcher?.clearAll();
+    };
+  }, []);
 
   const api = useMemo(() => new DaemonApiClient(daemonUrl), [daemonUrl]);
 
@@ -277,6 +296,7 @@ export function App() {
           break;
         }
         case "chat_message_added": {
+          tokenBatcherRef.current?.clearBot(event.bot_id);
           setStreamingReplies((prev) => {
             if (!(event.bot_id in prev)) return prev;
             const next = { ...prev };
@@ -297,19 +317,17 @@ export function App() {
           break;
         }
         case "token_delta": {
-          setStreamingReplies((prev) => {
-            if (event.done) {
+          if (event.done) {
+            tokenBatcherRef.current?.clearBot(event.bot_id);
+            setStreamingReplies((prev) => {
               if (!(event.bot_id in prev)) return prev;
               const next = { ...prev };
               delete next[event.bot_id];
               return next;
-            }
-            if (!event.delta) return prev;
-            return {
-              ...prev,
-              [event.bot_id]: (prev[event.bot_id] ?? "") + event.delta,
-            };
-          });
+            });
+          } else if (event.delta) {
+            tokenBatcherRef.current?.push(event.bot_id, event.delta);
+          }
           break;
         }
         case "tool_card_updated": {
@@ -388,6 +406,8 @@ export function App() {
         }
         case "kill_switch_triggered": {
           if (event.bot_id === null) {
+            tokenBatcherRef.current?.clearAll();
+            setStreamingReplies({});
             setHealth((prev) => (prev ? { ...prev, global_killed: true } : prev));
             setBots((prev) => prev.map((b) => ({ ...b, status: "killed" })));
             setSessions((prev) => {
@@ -403,6 +423,13 @@ export function App() {
             });
           } else {
             const targetId = event.bot_id;
+            tokenBatcherRef.current?.clearBot(targetId);
+            setStreamingReplies((prev) => {
+              if (!(targetId in prev)) return prev;
+              const next = { ...prev };
+              delete next[targetId];
+              return next;
+            });
             setBots((prev) =>
               prev.map((b) =>
                 b.id === targetId ? { ...b, status: "killed" } : b,

@@ -4166,7 +4166,12 @@ allowed_paths = ["{ws_escaped}"]
         matches!(turn, TurnResult::Completed { ref reply, .. } if reply == "Context ok."),
         "expected Completed turn, got {turn:?}"
     );
-    assert_eq!(*captured_num_ctx.lock().unwrap(), vec![json!(24_576)]);
+    let expected_num_ctx = nirmata_daemon::agent_loop::detected_ollama_ram_cap_ctx()
+        .map_or(24_576, |cap| 24_576usize.min(cap));
+    assert_eq!(
+        *captured_num_ctx.lock().unwrap(),
+        vec![json!(expected_num_ctx)]
+    );
 
     // 2. Fail-closed guard: if Ollama silently clamped context_length below the prompt size,
     //    the daemon must reject the turn instead of accepting a silently truncated response.
